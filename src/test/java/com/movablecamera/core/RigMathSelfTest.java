@@ -40,6 +40,9 @@ public final class RigMathSelfTest
         test("cameraBasisMatchesBbsConventions", RigMathSelfTest::cameraBasisMatchesBbsConventions);
         test("eulerRoundTripAndGimbalPoles", RigMathSelfTest::eulerRoundTripAndGimbalPoles);
         test("wrapDegrees", RigMathSelfTest::wrapDegrees);
+        test("overlayVisibilityAndClickPriority", RigMathSelfTest::overlayVisibilityAndClickPriority);
+        test("viewDepthAcrossCameraAngles", RigMathSelfTest::viewDepthAcrossCameraAngles);
+        test("adaptiveRebaseCurveFit", RigMathSelfTest::adaptiveRebaseCurveFit);
 
         System.out.println();
         System.out.println("RigMath self-test: " + passed + " passed, " + failed + " failed.");
@@ -642,6 +645,175 @@ public final class RigMathSelfTest
         }
     }
 
+    private static void overlayVisibilityAndClickPriority()
+    {
+        /* Clean paused edit preview in free/orbit view: allowed. */
+        assertTrue(OverlayMath.allowOverlays(false, false, false, false, false, false, false, false), "clean edit preview allows overlays");
+
+        /* Every forbidden state individually hides overlays: flying, running, paused playback preview,
+         * camera-POV (CAMERA_MODE_CAMERA), actor first-person (CAMERA_MODE_FIRST_PERSON), take recording,
+         * video capture, video export (including warm-up). */
+        for (int i = 0; i < 8; i++)
+        {
+            boolean f = i == 0, r = i == 1, pl = i == 2, cp = i == 3, fp = i == 4, tr = i == 5, vr = i == 6, ex = i == 7;
+
+            assertTrue(!OverlayMath.allowOverlays(f, r, pl, cp, fp, tr, vr, ex), "forbidden flag #" + i + " must hide overlays");
+        }
+
+        /* Toggles are independent: turning gizmo off leaves trajectory on, and vice versa. */
+        assertTrue(OverlayMath.showPath(true, true) && OverlayMath.showGizmo(true, true), "both on -> both shown");
+        assertTrue(OverlayMath.showPath(true, true) && !OverlayMath.showGizmo(true, false), "gizmo off must not hide trajectory");
+        assertTrue(!OverlayMath.showPath(true, false) && OverlayMath.showGizmo(true, true), "path off must not hide gizmo");
+        assertTrue(!OverlayMath.showPath(false, true) && !OverlayMath.showGizmo(false, true), "forbidden view hides both regardless of flags");
+
+        /* Click routing: left click inside button goes to button, right click or outside goes on. */
+        assertTrue(OverlayMath.buttonClickFirst(0, true), "LMB on button claims button");
+        assertTrue(!OverlayMath.buttonClickFirst(1, true), "right click does not trigger button");
+        assertTrue(!OverlayMath.buttonClickFirst(0, false), "LMB outside button reaches gizmo");
+    }
+
+    private static void viewDepthAcrossCameraAngles()
+    {
+        double[][] angles = {
+            {0D, 0D, 0D},
+            {45D, 0D, 0D},
+            {-137D, 32D, 0D},
+            {73D, -55D, 28D},
+            {-25D, 78D, -64D},
+            {159D, -12D, 115D},
+            {310D, 65D, -95D}
+        };
+
+        for (int a = 0; a < angles.length; a++)
+        {
+            double[] b = RigMath.basis(angles[a][0], angles[a][1], angles[a][2]);
+
+            /* Basis columns in camera convention: col0 right, col1 up, col2 back (+Z_view). */
+            double[] right = {b[0], b[3], b[6]};
+            double[] up = {b[1], b[4], b[7]};
+            double[] forward = {-b[2], -b[5], -b[8]};
+
+            for (int sample = 0; sample < 5; sample++)
+            {
+                double depth = 2D + sample * 13D;
+                double lateralX = -19D + sample * 9D;
+                double lateralY = 14D - sample * 6D;
+
+                /* World-space displacement (point - camera) in front of the camera: Batch passes
+                 * (wx - camX, wy - camY, wz - camZ) to depthOf(), and view rotates world -> view. */
+                double rx = forward[0] * depth + right[0] * lateralX + up[0] * lateralY;
+                double ry = forward[1] * depth + right[1] * lateralX + up[1] * lateralY;
+                double rz = forward[2] * depth + right[2] * lateralX + up[2] * lateralY;
+
+                /* JOML m02, m12, m22 of the view rotation B^T are row 2 of R, i.e. R[6], R[7], R[8]. */
+                double[] view = RigMath.view(angles[a][0], angles[a][1], angles[a][2]);
+                double gotDepth = OverlayMath.viewDepth(view[6], view[7], view[8], rx, ry, rz);
+                double expectedAlongForward = forward[0] * rx + forward[1] * ry + forward[2] * rz;
+
+                assertSame("view depth at angle set " + a + " sample " + sample, depth, gotDepth, 1E-8D);
+                assertSame("forward projection depth", depth, expectedAlongForward, 1E-8D);
+
+                /* Pixel-scaled width: after converting pixels -> world at this depth, the screen width
+                 * is independent of depth. */
+                double worldA = 3D * OverlayMath.worldPerPixel(depth, 480D, 2.4D);
+                double worldB = 3D * OverlayMath.worldPerPixel(depth * 4D, 480D, 2.4D);
+                assertSame("pixel thickness scales with view depth", worldA * 4D, worldB, 1E-9D);
+            }
+        }
+    }
+
+    private static void adaptiveRebaseCurveFit()
+    {
+        /* Straight translation: midpoint equals linear midpoint -> zero extra keys. */
+        java.util.TreeMap<Float, Rig> straight = new java.util.TreeMap<>();
+        Rig s0 = new Rig(0D, 0D, 0D, 0D, 0D, 0D);
+        Rig s1 = new Rig(100D, 20D, -40D, 10D, 5D, 0D);
+        straight.put(0F, CurveFit.lerp(s0, s1, 0D));
+        straight.put(50F, CurveFit.lerp(s0, s1, 0.5D));
+        straight.put(100F, CurveFit.lerp(s0, s1, 1D));
+        java.util.TreeMap<Float, Rig> straightFit = CurveFit.fit(straight, (t) -> CurveFit.lerp(s0, s1, t / 100D), CurveFit.DEFAULT_POS_TOLERANCE, CurveFit.DEFAULT_ANGLE_TOLERANCE_DEG, CurveFit.DEFAULT_MAX_DEPTH, CurveFit.DEFAULT_MAX_SAMPLES);
+        assertTrue(straightFit.size() == 3, "straight translation adds zero adaptive keys");
+
+        /* Curved position and rotation trajectory: coarse 3-point chord is far off, adaptive fit converges. */
+        CurveFit.PoseFunction fn = (t) -> new Rig(
+            40D * Math.sin(Math.toRadians(t * 3.2D)),
+            12D * Math.cos(Math.toRadians(t * 2.4D)),
+            0.3D * t,
+            2.5D * t,
+            25D * Math.sin(Math.toRadians(t * 3D)),
+            0D
+        );
+        java.util.TreeMap<Float, Rig> coarse = new java.util.TreeMap<>();
+        coarse.put(0F, fn.at(0F));
+        coarse.put(50F, fn.at(50F));
+        coarse.put(100F, fn.at(100F));
+        double coarseWorst = maxLinearError(coarse, fn);
+        assertTrue(coarseWorst > 2D, "curved target must actually bend beyond coarse chord, got " + coarseWorst);
+
+        java.util.TreeMap<Float, Rig> fitted = CurveFit.fit(coarse, fn, CurveFit.DEFAULT_POS_TOLERANCE, CurveFit.DEFAULT_ANGLE_TOLERANCE_DEG, CurveFit.DEFAULT_MAX_DEPTH, CurveFit.DEFAULT_MAX_SAMPLES);
+        assertTrue(fitted.containsKey(0F) && fitted.containsKey(50F) && fitted.containsKey(100F), "base sample ticks preserved");
+        assertTrue(fitted.size() > 3 && fitted.size() <= CurveFit.DEFAULT_MAX_SAMPLES, "adaptive sample count bounded, got " + fitted.size());
+
+        double fittedWorst = maxLinearError(fitted, fn);
+        assertTrue(fittedWorst < 0.2D, "adaptive fit error must shrink below 0.2 blocks (was " + coarseWorst + "), got " + fittedWorst);
+
+        for (int i = 0; i <= 20; i++)
+        {
+            float t = i * 5F;
+            Rig exact = fn.at(t);
+            Rig approx = interpSamples(fitted, t);
+            double angleErr = CurveFit.orientationAngleDeg(exact, approx);
+            assertTrue(angleErr < 5D, "orientation stays close to target at t=" + t + ", angleErr=" + angleErr);
+        }
+    }
+
+    private static double maxLinearError(java.util.TreeMap<Float, Rig> samples, CurveFit.PoseFunction fn)
+    {
+        double worst = 0D;
+
+        for (int i = 0; i <= 200; i++)
+        {
+            float t = i * 0.5F;
+            Rig exact = fn.at(t);
+            Rig approx = interpSamples(samples, t);
+            double dx = exact.x - approx.x;
+            double dy = exact.y - approx.y;
+            double dz = exact.z - approx.z;
+            double err = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+            if (err > worst)
+            {
+                worst = err;
+            }
+        }
+
+        return worst;
+    }
+
+    private static Rig interpSamples(java.util.TreeMap<Float, Rig> s, float t)
+    {
+        if (s.containsKey(t))
+        {
+            return s.get(t);
+        }
+
+        java.util.Map.Entry<Float, Rig> floor = s.floorEntry(t);
+        java.util.Map.Entry<Float, Rig> ceil = s.ceilingEntry(t);
+
+        if (floor == null)
+        {
+            return ceil.getValue();
+        }
+        if (ceil == null)
+        {
+            return floor.getValue();
+        }
+
+        double span = ceil.getKey() - floor.getKey();
+        double f = span <= 0D ? 0D : (t - floor.getKey()) / span;
+
+        return CurveFit.lerp(floor.getValue(), ceil.getValue(), f);
+    }
     private static void wrapDegrees()
     {
         assertSame("180", 180D, RigMath.wrapDegrees(180D), 0D);

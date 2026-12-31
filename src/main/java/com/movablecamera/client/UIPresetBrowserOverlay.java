@@ -55,7 +55,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
     private String targetEntityId = "";
     private String query = "";
     private int kindIndex;
-    private int categoryIndex;
+    private String categoryName = "";
     private boolean favoritesOnly;
     private final List<String> categories = new java.util.ArrayList<>();
 
@@ -112,7 +112,11 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
          * folders stored in each preset's metadata. */
         this.categoryFilter = new UICirculate((b) ->
         {
-            this.categoryIndex = b.getValue();
+            int index = b.getValue();
+
+            this.categoryName = index > 0 && index <= this.categories.size()
+                ? this.categories.get(index - 1)
+                : "";
 
             this.refreshList();
         });
@@ -160,7 +164,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.categories.clear();
         this.categories.addAll(this.store.categories());
 
-        java.util.List<IKey> labels = this.categoryFilter.getLabels();
+        List<IKey> labels = this.categoryFilter.getLabels();
 
         labels.clear();
         this.categoryFilter.addLabel(MCKeys.FILTER_ALL_CATEGORIES);
@@ -170,19 +174,28 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             this.categoryFilter.addLabel(IKey.constant(category));
         }
 
-        if (this.categoryIndex > this.categories.size())
+        int index = 0;
+
+        if (!this.categoryName.isEmpty())
         {
-            this.categoryIndex = 0;
+            int found = this.categories.indexOf(this.categoryName);
+
+            if (found >= 0)
+            {
+                index = found + 1;
+            }
+            else
+            {
+                this.categoryName = "";
+            }
         }
 
-        this.categoryFilter.setValue(this.categoryIndex);
+        this.categoryFilter.setValue(index);
     }
 
     private String selectedCategory()
     {
-        return this.categoryIndex > 0 && this.categoryIndex <= this.categories.size()
-            ? this.categories.get(this.categoryIndex - 1)
-            : null;
+        return this.categoryName.isEmpty() ? null : this.categoryName;
     }
 
     private void refreshList()
@@ -210,6 +223,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         if (entries.isEmpty())
         {
             this.selectedId = "";
+            this.targetEntityId = "";
             this.list.add(UI.label(MCKeys.BROWSE_EMPTY));
             this.list.resize();
             this.rebuildDetails();
@@ -520,8 +534,16 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
         entry.source = film.getId();
 
-        this.store.create(entry);
-        this.selectedId = entry.id;
+        PresetEntry created = this.store.create(entry);
+
+        if (created == null)
+        {
+            PresetUi.notify(context, true, MCKeys.MSG_STORE_ERROR.get());
+
+            return;
+        }
+
+        this.selectedId = created.id;
         this.targetEntityId = "";
         this.refreshList();
         this.rebuildDetails();
@@ -572,8 +594,15 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
                 return;
             }
 
-            this.store.create(entry);
-            this.selectedId = entry.id;
+            PresetEntry created = this.store.create(entry);
+
+            if (created == null)
+            {
+                PresetUi.notify(this.getContext(), true, MCKeys.MSG_STORE_ERROR.get());
+                return;
+            }
+
+            this.selectedId = created.id;
             this.targetEntityId = "";
             this.refreshList();
             this.rebuildDetails();

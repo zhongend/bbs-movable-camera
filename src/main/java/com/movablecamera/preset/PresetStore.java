@@ -12,7 +12,6 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -109,7 +108,7 @@ public final class PresetStore
 
     private void notifyListeners()
     {
-        for (Runnable listener : this.listeners)
+        for (Runnable listener : new ArrayList<>(this.listeners))
         {
             try
             {
@@ -201,10 +200,21 @@ public final class PresetStore
         return PresetEntry.fromData(type.asMap());
     }
 
-    /** Adds a new preset. A fresh id and timestamps are assigned. */
+    /** Adds a new preset. A fresh id and timestamps are assigned; returns null if writing fails. */
     public PresetEntry create(PresetEntry entry)
     {
-        if (entry.id.isEmpty() || !validId(entry.id) || this.entries.containsKey(entry.id))
+        if (entry == null)
+        {
+            return null;
+        }
+
+        String oldId = entry.id;
+        long oldCreated = entry.createdAt;
+        long oldUpdated = entry.updatedAt;
+        int oldUsage = entry.usageCount;
+        long oldLastUsed = entry.lastUsedAt;
+
+        if (entry.id == null || !validId(entry.id) || this.entries.containsKey(entry.id) || this.fileOf(entry.id).exists())
         {
             entry.id = this.newId();
         }
@@ -216,8 +226,19 @@ public final class PresetStore
         entry.usageCount = 0;
         entry.lastUsedAt = 0L;
 
+        /* Disk first: do not publish into entries or fire listeners until the file exists. */
+        if (!this.write(entry, false))
+        {
+            entry.id = oldId;
+            entry.createdAt = oldCreated;
+            entry.updatedAt = oldUpdated;
+            entry.usageCount = oldUsage;
+            entry.lastUsedAt = oldLastUsed;
+
+            return null;
+        }
+
         this.entries.put(entry.id, entry);
-        this.write(entry, false);
         this.notifyListeners();
 
         return entry;
@@ -231,13 +252,21 @@ public final class PresetStore
             return false;
         }
 
-        entry.updatedAt = System.currentTimeMillis();
-        this.entries.put(entry.id, entry);
-        boolean ok = this.write(entry, true);
+        long previousUpdated = entry.updatedAt;
 
+        entry.updatedAt = System.currentTimeMillis();
+
+        if (!this.write(entry, true))
+        {
+            entry.updatedAt = previousUpdated;
+
+            return false;
+        }
+
+        this.entries.put(entry.id, entry);
         this.notifyListeners();
 
-        return ok;
+        return true;
     }
 
     private boolean write(PresetEntry entry, boolean keepHistory)
@@ -246,9 +275,9 @@ public final class PresetStore
 
         try
         {
-            if (keepHistory && target.isFile())
+            if (keepHistory && target.isFile() && !this.backup(target, entry.id))
             {
-                this.backup(target, entry.id);
+                return false;
             }
 
             File tmp = new File(this.presetsDir, entry.id + ".json.tmp");
@@ -277,47 +306,144 @@ public final class PresetStore
         }
     }
 
-    private void backup(File target, String id)
+    private boolean backup(File target, String id)
     {
         File dir = new File(this.historyDir, id);
 
         dir.mkdirs();
 
-        File backup = new File(dir, System.currentTimeMillis() + ".json");
+        long stamp = System.currentTimeMillis();
 
         try
         {
-            Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            /* Never REPLACE_EXISTING: same-millisecond revisions get a numeric suffix instead of
+             * overwriting each other. */
+            for (int attempt = 0; ; attempt++)
+            {
+                File backup = nextHistoryFile(dir, stamp);
+
+                try
+                {
+                    Files.copy(target.toPath(), backup.toPath());
+
+                    break;
+                }
+                catch (java.nio.file.FileAlreadyExistsException sameName)
+                {
+                    /* Pick the next suffix. */
+                }
+            }
         }
         catch (IOException e)
         {
             LOGGER.warn("Could not back up preset {} before overwrite", id, e);
 
-            return;
+            return false;
         }
 
         File[] history = dir.listFiles();
 
-        if (history != null && history.length > MAX_HISTORY)
+        if (history != null)
         {
             List<File> sorted = new ArrayList<>();
 
             for (File file : history)
             {
-                if (file.isFile())
+                if (file.isFile() && file.getName().toLowerCase(Locale.ROOT).endsWith(".json"))
                 {
                     sorted.add(file);
                 }
             }
 
-            sorted.sort(Comparator.comparingLong(File::lastModified));
-
-            for (int i = 0; i < sorted.size() - MAX_HISTORY; i++)
+            if (sorted.size() > MAX_HISTORY)
             {
-                //noinspection ResultOfMethodCallIgnored
-                sorted.get(i).delete();
+                sorted.sort((a, b) ->
+                {
+                    long ta = historyTimestamp(a);
+                    long tb = historyTimestamp(b);
+
+                    if (ta != tb)
+                    {
+                        return Long.compare(ta, tb);
+                    }
+
+                    return Integer.compare(historySequence(a), historySequence(b));
+                });
+
+                for (int i = 0; i < sorted.size() - MAX_HISTORY; i++)
+                {
+                    File old = sorted.get(i);
+
+                    if (!old.delete())
+                    {
+                        LOGGER.warn("Could not prune old history revision {}", old.getName());
+                    }
+                }
             }
         }
+
+        return true;
+    }
+
+    /** Next free history revision file for {@code stamp}; never collides with an existing file. */
+    static File nextHistoryFile(File dir, long stamp)
+    {
+        for (int seq = 0; ; seq++)
+        {
+            String name = seq == 0
+                ? Long.toString(stamp) + ".json"
+                : String.format(Locale.ROOT, "%d-%04d.json", stamp, seq);
+            File candidate = new File(dir, name);
+
+            if (!candidate.exists())
+            {
+                return candidate;
+            }
+        }
+    }
+
+    private static long historyTimestamp(File file)
+    {
+        String stem = stemOf(file);
+
+        int dash = stem.indexOf('-');
+
+        try
+        {
+            return Long.parseLong(dash >= 0 ? stem.substring(0, dash) : stem);
+        }
+        catch (NumberFormatException e)
+        {
+            return 0L;
+        }
+    }
+
+    private static int historySequence(File file)
+    {
+        String stem = stemOf(file);
+        int dash = stem.indexOf('-');
+
+        if (dash < 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return Integer.parseInt(stem.substring(dash + 1));
+        }
+        catch (NumberFormatException e)
+        {
+            return 0;
+        }
+    }
+
+    private static String stemOf(File file)
+    {
+        String name = file.getName();
+        int dot = name.lastIndexOf('.');
+
+        return dot >= 0 ? name.substring(0, dot) : name;
     }
 
     /* ------------------------------------------------------------ read / search */
@@ -471,7 +597,7 @@ public final class PresetStore
     /** Removes a preset from the library, keeping the file in the trash folder. */
     public boolean delete(String id)
     {
-        PresetEntry entry = this.entries.remove(id);
+        PresetEntry entry = this.entries.get(id);
 
         if (entry == null)
         {
@@ -482,23 +608,38 @@ public final class PresetStore
 
         if (file.isFile())
         {
-            File trash = new File(this.trashDir, id + "-" + System.currentTimeMillis() + ".json");
+            long stamp = System.currentTimeMillis();
 
             try
             {
-                Files.move(file.toPath(), trash.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                for (int seq = 0; ; seq++)
+                {
+                    String name = seq == 0
+                        ? id + "-" + stamp + ".json"
+                        : id + "-" + stamp + "-" + seq + ".json";
+                    File trash = new File(this.trashDir, name);
+
+                    try
+                    {
+                        Files.move(file.toPath(), trash.toPath());
+
+                        break;
+                    }
+                    catch (java.nio.file.FileAlreadyExistsException collision)
+                    {
+                        /* Next suffix. */
+                    }
+                }
             }
             catch (IOException e)
             {
-                LOGGER.warn("Could not move preset {} to trash", id, e);
+                LOGGER.warn("Could not move preset {} to trash; keeping it in the library", id, e);
 
-                if (!file.delete())
-                {
-                    LOGGER.warn("Could not remove preset file {}", file.getName());
-                }
+                return false;
             }
         }
 
+        this.entries.remove(id);
         this.notifyListeners();
 
         return true;
@@ -514,14 +655,25 @@ public final class PresetStore
             return;
         }
 
+        int oldUsage = entry.usageCount;
+        long oldLastUsed = entry.lastUsedAt;
+
         entry.usageCount += 1;
         entry.lastUsedAt = System.currentTimeMillis();
 
         /* Write without bumping updatedAt, so "recently edited" sorting stays about edits. */
         long updated = entry.updatedAt;
 
-        this.write(entry, false);
-        entry.updatedAt = updated;
+        if (this.write(entry, false))
+        {
+            entry.updatedAt = updated;
+        }
+        else
+        {
+            entry.usageCount = oldUsage;
+            entry.lastUsedAt = oldLastUsed;
+            entry.updatedAt = updated;
+        }
     }
 
     /** Number of earlier revisions kept for a preset. */
@@ -590,7 +742,14 @@ public final class PresetStore
             entry.category = folder;
         }
 
-        return this.create(entry);
+        PresetEntry created = this.create(entry);
+
+        if (created == null)
+        {
+            throw new IOException("Failed to write imported preset to disk: " + entry.name);
+        }
+
+        return created;
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.movablecamera.clip;
 
+import com.movablecamera.core.CurveFit;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
@@ -13,6 +14,8 @@ import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.forms.entities.IEntity;
 import mchorse.bbs_mod.resources.Link;
+import mchorse.bbs_mod.settings.values.IValueListener;
+import mchorse.bbs_mod.settings.values.base.BaseValue;
 import mchorse.bbs_mod.settings.values.core.ValueString;
 import mchorse.bbs_mod.settings.values.numeric.ValueBoolean;
 import mchorse.bbs_mod.settings.values.numeric.ValueDouble;
@@ -113,6 +116,15 @@ public class MovableCameraClip extends KeyframeClip
     /* Filled by applyClip() so the additive edit path can ask what the camera was underneath. */
     private final Position underneath = new Position();
     private boolean evaluated;
+
+    /** Client-injected provider of live editor context (null on servers / headless). */
+    private static volatile java.util.function.Supplier<mchorse.bbs_mod.camera.clips.CameraClipContext> liveContextProvider;
+
+    /** Registers a provider for the active film editor's live clip context; null disables it. */
+    public static void setLiveContextProvider(java.util.function.Supplier<mchorse.bbs_mod.camera.clips.CameraClipContext> supplier)
+    {
+        liveContextProvider = supplier;
+    }
 
     public MovableCameraClip()
     {
@@ -393,6 +405,100 @@ public class MovableCameraClip extends KeyframeClip
         return this.segments.activeAt(time, false);
     }
 
+    /** Reference tick for no-jump segment editing: cursor tick if cursor is inside the segment, else start. */
+    public float segmentReferenceTime(AnchorSegment segment, float cursorLocalTime)
+    {
+        if (segment == null)
+        {
+            return cursorLocalTime;
+        }
+
+        return cursorLocalTime >= 0F && this.segmentAt(cursorLocalTime) == segment ? cursorLocalTime : segment.start.get();
+    }
+
+    /**
+     * Solves the offset in {@code entityId}'s frame that keeps {@code oldAnchorWorld} unchanged:
+     * {@code O_new = E_new^-1 o A_old}. The new frame comes from {@code frames} with {@code followNew};
+     * returns null when {@code entityId} cannot be resolved.
+     */
+    private static Rig characterOffsetFrom(Rig oldAnchorWorld, FrameLookup frames, String entityId, boolean followNew)
+    {
+        if (entityId == null || entityId.isEmpty() || frames == null || oldAnchorWorld == null)
+        {
+            return null;
+        }
+
+        Rig newFrame = frames.frame(entityId, followNew);
+
+        return newFrame == null ? null : RigMath.relative(newFrame, oldAnchorWorld);
+    }
+
+    /**
+     * Shared no-jump base character switch: converts the base binding to {@code entityId} and writes
+     * mode, entity, slot and offset in one batched value edit. Returns false without changing anything
+     * when the target character frame cannot be resolved.
+     */
+    public boolean rebindBaseToCharacter(String entityId, FrameLookup frames, boolean followNew)
+    {
+        Rig offset = characterOffsetFrom(this.baseAnchorWorldAt(frames), frames, entityId, followNew);
+
+        if (offset == null)
+        {
+            return false;
+        }
+
+        BaseValue.edit(this, (c) ->
+        {
+            this.anchorMode.set(ANCHOR_ENTITY);
+            this.anchorEntity.set(entityId);
+            this.anchorSlot.set(0);
+            this.setBaseOffset(offset);
+        });
+
+        return true;
+    }
+
+    /** World pose produced by one schedule segment's own binding (ignores which segment is active). */
+    public Rig segmentWorldAnchor(AnchorSegment segment, FrameLookup frames)
+    {
+        if (segment == null)
+        {
+            return null;
+        }
+
+        return resolveBinding(segment.mode.get(), segment.entity.get(), segment.offset(), segment.followPitch.get(), frames);
+    }
+
+    /**
+     * Shared no-jump segment character switch: converts {@code segment}'s own world anchor into
+     * {@code entityId}'s frame and writes mode, entity and offset in one batched edit. Used by both
+     * the segment's character picker and its world-to-character mode switch.
+     */
+    public boolean rebindSegmentToCharacter(AnchorSegment segment, String entityId, FrameLookup frames, boolean followNew)
+    {
+        if (segment == null)
+        {
+            return false;
+        }
+
+        Rig oldWorld = this.segmentWorldAnchor(segment, frames);
+        Rig offset = characterOffsetFrom(oldWorld, frames, entityId, followNew);
+
+        if (offset == null)
+        {
+            return false;
+        }
+
+        BaseValue.edit(this, (c) ->
+        {
+            segment.mode.set(ANCHOR_ENTITY);
+            segment.entity.set(entityId);
+            segment.setOffset(offset);
+        });
+
+        return true;
+    }
+
     /* ------------------------------------------------------------ evaluation */
 
     @Override
@@ -495,9 +601,50 @@ public class MovableCameraClip extends KeyframeClip
     @Override
     public void fromCamera(Camera camera)
     {
+        mchorse.bbs_mod.camera.clips.CameraClipContext live = liveContextProvider != null ? liveContextProvider.get() : null;
+
+        if (live != null && live.entities != null)
+        {
+            this.fromCamera(camera, 0F, contextLookup(live));
+        }
+        else
+        {
+            this.fromCamera(camera, (FrameLookup) null);
+        }
+    }
+
+    /**
+     * Captures the camera using live entity frames from a clip context (needed when the layer is
+     * character-referenced, where a null lookup would treat the anchor offset as world space).
+     */
+    public void fromCamera(Camera camera, ClipContext context)
+    {
+        float localTime = context == null ? 0F : context.relativeTick + context.transition;
+
+        this.fromCamera(camera, localTime, context == null ? null : contextLookup(context));
+    }
+
+    /** Captures the camera into keyframe 0 with an explicit character frame lookup. */
+    public void fromCamera(Camera camera, FrameLookup frames)
+    {
+        this.fromCamera(camera, 0F, frames);
+    }
+
+    /**
+     * Captures the camera at clip-local {@code localTime} with an explicit frame lookup. The anchor
+     * and the stored local key are evaluated at the same timestamp so character reference cannot
+     * skew the local pose.
+     */
+    public void fromCamera(Camera camera, float localTime, FrameLookup frames)
+    {
+        if (camera == null)
+        {
+            return;
+        }
+
         Position pos = new Position(camera);
         Rig cam = poseOf(pos);
-        Rig anchor = this.anchorWorldAt(0F, false, null);
+        Rig anchor = this.anchorWorldAt(localTime, false, frames);
 
         if (this.anchorMode.get() == ANCHOR_WORLD && this.segments.all().isEmpty() && anchor.isIdentity())
         {
@@ -507,13 +654,13 @@ public class MovableCameraClip extends KeyframeClip
 
         Rig local = RigMath.relative(anchor, cam);
 
-        this.x.insert(0, local.x);
-        this.y.insert(0, local.y);
-        this.z.insert(0, local.z);
-        this.yaw.insert(0, local.yaw);
-        this.pitch.insert(0, local.pitch);
-        this.roll.insert(0, local.roll);
-        this.fov.insert(0, (double) pos.angle.fov);
+        this.x.insert(localTime, local.x);
+        this.y.insert(localTime, local.y);
+        this.z.insert(localTime, local.z);
+        this.yaw.insert(localTime, local.yaw);
+        this.pitch.insert(localTime, local.pitch);
+        this.roll.insert(localTime, local.roll);
+        this.fov.insert(localTime, (double) pos.angle.fov);
     }
 
     /* ------------------------------------------------------------ editing operations */
@@ -540,9 +687,8 @@ public class MovableCameraClip extends KeyframeClip
     {
         @SuppressWarnings("unchecked")
         KeyframeChannel<Double>[] channels = new KeyframeChannel[] {this.x, this.y, this.z, this.yaw, this.pitch, this.roll};
-
-        /* Pass 1 — sample every keyed tick BEFORE touching any key. Sampling after writing would
-         * read curves whose auto tangents already depend on the rewritten neighbours. */
+        boolean hadDistance = !this.distance.isEmpty();
+        final boolean hadSchedule = !this.segments.all().isEmpty();
         java.util.TreeSet<Float> ticks = new java.util.TreeSet<>();
 
         for (KeyframeChannel<Double> channel : channels)
@@ -553,40 +699,110 @@ public class MovableCameraClip extends KeyframeClip
             }
         }
 
-        java.util.Map<Float, Rig> rebased = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < this.distance.getKeyframes().size(); i++)
+        {
+            ticks.add(this.distance.getKeyframes().get(i).getTick());
+        }
+
+        float dur = this.duration.get();
+
+        for (AnchorSegment segment : this.segments.all())
+        {
+            float startTick = segment.start.get();
+
+            if (startTick > 0F && (dur <= 0F || startTick <= dur))
+            {
+                ticks.add(startTick);
+            }
+        }
+
+        if (hadSchedule && dur > 0F)
+        {
+            ticks.add(dur);
+        }
+
+        FrameLookup staticLookup = film == null ? contextLookup(context) : null;
+        java.util.function.Function<Float, FrameLookup> lookupAt = film != null
+            ? (t) -> curveFrames(film, this.tick.get() + t)
+            : (t) -> staticLookup;
+        java.util.TreeMap<Float, Rig> initial = new java.util.TreeMap<>();
 
         for (float tick : ticks)
         {
-            /* World pose of this key under whichever binding covers its tick. */
-            FrameLookup lookup = film != null ? curveFrames(film, this.tick.get() + tick) : contextLookup(context);
-            Rig world = RigMath.compose(this.anchorWorldAt(tick, false, lookup), this.localPoseAt(tick));
-
-            rebased.put(tick, RigMath.relative(newAnchorWorld, world));
+            initial.put(tick, this.rebasedLocalPoseAt(tick, lookupAt.apply(tick), newAnchorWorld));
         }
 
-        /* Pass 2 — write the re-expressed keys where a key already exists at that tick. */
-        for (java.util.Map.Entry<Float, Rig> entry : rebased.entrySet())
+        /* CurveFit samples only before writing: target sees original curves and auto tangents. */
+        java.util.TreeMap<Float, Rig> rebased = CurveFit.fit(
+            initial,
+            (t) -> this.rebasedLocalPoseAt(t, lookupAt.apply(t), newAnchorWorld),
+            CurveFit.DEFAULT_POS_TOLERANCE,
+            CurveFit.DEFAULT_ANGLE_TOLERANCE_DEG,
+            CurveFit.DEFAULT_MAX_DEPTH,
+            CurveFit.DEFAULT_MAX_SAMPLES
+        );
+
+        this.preNotify(IValueListener.FLAG_UNMERGEABLE);
+
+        try
         {
-            float tick = entry.getKey();
-            Rig local = entry.getValue();
+            for (java.util.Map.Entry<Float, Rig> entry : rebased.entrySet())
+            {
+                float tick = entry.getKey();
+                Rig local = entry.getValue();
 
-            this.setKeyAt(this.x, tick, local.x);
-            this.setKeyAt(this.y, tick, local.y);
-            this.setKeyAt(this.z, tick, local.z);
-            this.setKeyAt(this.yaw, tick, local.yaw);
-            this.setKeyAt(this.pitch, tick, local.pitch);
-            this.setKeyAt(this.roll, tick, local.roll);
+                if (!this.x.isEmpty() || hadDistance)
+                {
+                    this.x.insertInheriting(tick, local.x);
+                }
+                if (!this.y.isEmpty() || hadDistance)
+                {
+                    this.y.insertInheriting(tick, local.y);
+                }
+                if (!this.z.isEmpty() || hadDistance)
+                {
+                    this.z.insertInheriting(tick, local.z);
+                }
+                if (!this.yaw.isEmpty())
+                {
+                    this.yaw.insertInheriting(tick, local.yaw);
+                }
+                if (!this.pitch.isEmpty())
+                {
+                    this.pitch.insertInheriting(tick, local.pitch);
+                }
+                if (!this.roll.isEmpty())
+                {
+                    this.roll.insertInheriting(tick, local.roll);
+                }
+            }
+
+            if (hadDistance)
+            {
+                this.distance.removeAll();
+            }
+
+            if (hadSchedule)
+            {
+                this.segments.clearSegments();
+            }
+
+            this.setAnchor(newAnchorWorld);
+            this.anchorEntity.set("");
+            this.anchorMode.set(ANCHOR_WORLD);
+            this.anchorSlot.set(0);
         }
-
-        if (!this.segments.all().isEmpty())
+        finally
         {
-            this.segments.clearSegments();
+            this.postNotify(IValueListener.FLAG_UNMERGEABLE);
         }
+    }
 
-        this.setAnchor(newAnchorWorld);
-        this.anchorEntity.set("");
-        this.anchorMode.set(ANCHOR_WORLD);
-        this.anchorSlot.set(0);
+    private Rig rebasedLocalPoseAt(float localTime, FrameLookup lookup, Rig newAnchorWorld)
+    {
+        Rig world = RigMath.compose(this.anchorWorldAt(localTime, false, lookup), this.localPoseAt(localTime));
+
+        return RigMath.relative(newAnchorWorld, world);
     }
 
     /** Legacy overload (no film curves available): behaves like the film-less path above. */
@@ -598,21 +814,6 @@ public class MovableCameraClip extends KeyframeClip
     private static double valueAt(KeyframeChannel<Double> channel, float tick)
     {
         return channel.isEmpty() ? 0D : channel.interpolate(tick);
-    }
-
-    /** Overwrites the value of an existing key at {@code tick}; never adds a key to a channel that
-     * has none there, so per-channel timing survives the rebase untouched. */
-    private void setKeyAt(KeyframeChannel<Double> channel, float tick, double value)
-    {
-        for (int i = 0; i < channel.getKeyframes().size(); i++)
-        {
-            if (channel.getKeyframes().get(i).getTick() == tick)
-            {
-                channel.insert(tick, value);
-
-                return;
-            }
-        }
     }
 
     @Override

@@ -17,8 +17,10 @@ import mchorse.bbs_mod.ui.utils.UI;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Dialog that creates a character-camera preset (or a pure character preset when no movable camera
@@ -41,7 +43,7 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
     private final CaptureCallback callback;
 
     private final Map<String, Boolean> chosen = new LinkedHashMap<>();
-    private final String boundReplayId;
+    private final Set<String> lockedIds = new LinkedHashSet<>();
     private final UITextbox name;
     private final UITextbox category;
     private final UITextbox tags;
@@ -55,19 +57,24 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
         this.clip = clip;
         this.callback = callback;
 
-        String bound = null;
+        String primaryId = null;
 
-        if (clip != null && clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        if (clip != null)
         {
-            String id = clip.anchorEntity.get();
-
-            if (id != null && !id.isEmpty() && film.replays.getById(id) != null)
+            /* Lock the reference character plus every character used by binding switches. */
+            for (String id : clip.referencedCharacterIds())
             {
-                bound = id;
+                if (id != null && !id.isEmpty() && film.replays.getById(id) != null)
+                {
+                    this.lockedIds.add(id);
+
+                    if (primaryId == null)
+                    {
+                        primaryId = id;
+                    }
+                }
             }
         }
-
-        this.boundReplayId = bound;
 
         UILabel hint = new UILabel(clip != null ? MCKeys.BROWSE_CAPTURE_SCENE_HINT : MCKeys.BROWSE_CAPTURE_CHARS_HINT, 0xaaaaaa);
         hint.relative(this.content).xy(8, 6).w(1F, -16).h(18);
@@ -88,7 +95,7 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
         {
             String id = replay.getId();
 
-            if (id.equals(this.boundReplayId))
+            if (this.lockedIds.contains(id))
             {
                 this.chosen.put(id, true);
                 list.add(UI.label(IKey.constant("● " + replay.getName() + "  ·  " + MCKeys.ENTITY_BOUND_TOOLTIP.get()), 20, 0x8fd3ff));
@@ -109,7 +116,7 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
 
         /* Borrowed from BBS replay presets: the character's replay folder travels with it, so a
          * bundled character seeds the preset's category field (editable). */
-        Replay referenceForCategory = clip != null && bound != null ? film.replays.getById(bound) : null;
+        Replay referenceForCategory = primaryId != null ? film.replays.getById(primaryId) : null;
 
         if (referenceForCategory != null && referenceForCategory.category.get() != null)
         {
@@ -172,7 +179,7 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
         {
             String id = replay.getId();
 
-            if (id.equals(this.boundReplayId) || Boolean.TRUE.equals(this.chosen.get(id)))
+            if (this.lockedIds.contains(id) || Boolean.TRUE.equals(this.chosen.get(id)))
             {
                 selected.add(replay);
             }

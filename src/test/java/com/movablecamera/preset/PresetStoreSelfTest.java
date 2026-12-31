@@ -13,7 +13,8 @@ import java.util.List;
 
 /**
  * Plain-JVM self test for the preset library (no Minecraft client, no Fabric Loader). Run with
- * {@code gradlew storeTest}. Uses only the BBS data classes, which are plain Java.
+ * {@code gradlew storeTest}. Uses BBS data/camera-value classes that work on a plain JVM (never
+ * instantiates Replay or bootstraps Minecraft registries).
  */
 public final class PresetStoreSelfTest
 {
@@ -33,6 +34,16 @@ public final class PresetStoreSelfTest
         test("bbsReplayPresetImportExport", PresetStoreSelfTest::bbsReplayPresetImportExport);
         test("dependencyAnalysisAndFixes", PresetStoreSelfTest::dependencyAnalysisAndFixes);
         test("anchorScheduleSegments", PresetStoreSelfTest::anchorScheduleSegments);
+        test("jomlDepthIndicesAcrossAngles", PresetStoreSelfTest::jomlDepthIndicesAcrossAngles);
+        test("rebaseDistanceBakedClearedAndNotifiedOnce", PresetStoreSelfTest::rebaseDistanceBakedClearedAndNotifiedOnce);
+        test("characterRebindKeepsWorldAnchorContinuous", PresetStoreSelfTest::characterRebindKeepsWorldAnchorContinuous);
+        test("fromCameraUsesSuppliedLookupAndContext", PresetStoreSelfTest::fromCameraUsesSuppliedLookupAndContext);
+        test("removeAtNotifiesAndSyncsOnce", PresetStoreSelfTest::removeAtNotifiesAndSyncsOnce);
+        test("presetDependenciesEdgeCases", PresetStoreSelfTest::presetDependenciesEdgeCases);
+        test("bbsReplayOriginSortedAtTickZero", PresetStoreSelfTest::bbsReplayOriginSortedAtTickZero);
+        test("presetStoreWriteFirstAndListenerSafety", PresetStoreSelfTest::presetStoreWriteFirstAndListenerSafety);
+        test("defaultFromCameraUsesLiveContextHook", PresetStoreSelfTest::defaultFromCameraUsesLiveContextHook);
+        test("segmentReferenceTimeSelection", PresetStoreSelfTest::segmentReferenceTimeSelection);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -808,6 +819,736 @@ public final class PresetStoreSelfTest
         check(segments.all().isEmpty(), "clearSegments empties the schedule");
     }
 
+    private static void assertClose(String what, double expected, double actual, double eps)
+    {
+        check(Math.abs(expected - actual) <= eps, what + ": expected " + expected + " but got " + actual);
+    }
+
+    private static void assertRigClose(String what, com.movablecamera.core.Rig expected, com.movablecamera.core.Rig actual)
+    {
+        check(expected != null && expected.approximately(actual, 1E-5D), what + ": expected " + expected + " but got " + actual);
+    }
+
+    private static mchorse.bbs_mod.camera.Camera cameraForRig(com.movablecamera.core.Rig rig)
+    {
+        mchorse.bbs_mod.camera.data.Position pos = new mchorse.bbs_mod.camera.data.Position();
+
+        pos.point.set(rig.x, rig.y, rig.z);
+        pos.angle.set((float) rig.yaw, (float) rig.pitch, (float) rig.roll, 70F);
+
+        mchorse.bbs_mod.camera.Camera cam = new mchorse.bbs_mod.camera.Camera();
+        pos.apply(cam);
+
+        return cam;
+    }
+
+    private static void bbsReplayOriginSortedAtTickZero()
+    {
+        MapType k1 = new MapType();
+        k1.put("x", channel(key(10F, 130D), key(0F, 100D), key(-5F, 90D)));
+        k1.put("y", channel(key(10F, 50D), key(0F, 40D)));
+        k1.put("z", channel(key(5F, -8D), key(0F, -10D)));
+
+        MapType r1 = new MapType();
+        r1.put("keyframes", k1);
+        r1.putString("label", "First");
+
+        MapType k2 = new MapType();
+        k2.put("x", channel(key(10F, 17D), key(0F, 7D)));
+        MapType r2 = new MapType();
+        r2.put("keyframes", k2);
+        r2.putString("label", "Second");
+
+        MapType bbs = new MapType();
+        mchorse.bbs_mod.data.types.ListType list = new mchorse.bbs_mod.data.types.ListType();
+        list.add(r1);
+        list.add(r2);
+        bbs.put("replays", list);
+
+        PresetEntry entry = BbsReplayPresets.toCharacterPreset(bbs, "Origin");
+        mchorse.bbs_mod.data.types.ListType stored = entry.payload.getList("replays");
+
+        mchorse.bbs_mod.data.types.ListType sx = stored.get(0).asMap().getMap("keyframes").getMap("x").getList("keyframes");
+        check(sx.size() == 3, "first x keeps all 3 keys");
+        check(sx.get(0).asMap().getFloat("tick") == -5F && sx.get(1).asMap().getFloat("tick") == 0F && sx.get(2).asMap().getFloat("tick") == 10F,
+            "stored keys sorted by tick ascending");
+        assertClose("key at tick -5 shifted by origin x=100", -10D, sx.get(0).asMap().getDouble("value"), 1E-9D);
+        assertClose("key at tick 0 sits at origin (value 0)", 0D, sx.get(1).asMap().getDouble("value"), 1E-9D);
+        assertClose("key at tick 10 shifted by origin x=100 (not list[0]=130)", 30D, sx.get(2).asMap().getDouble("value"), 1E-9D);
+
+        mchorse.bbs_mod.data.types.ListType sy = stored.get(0).asMap().getMap("keyframes").getMap("y").getList("keyframes");
+        assertClose("y origin at tick 0 = 40", 0D, sy.get(0).asMap().getDouble("value"), 1E-9D);
+        assertClose("y at tick 10 = 10 relative", 10D, sy.get(1).asMap().getDouble("value"), 1E-9D);
+
+        mchorse.bbs_mod.data.types.ListType sz = stored.get(0).asMap().getMap("keyframes").getMap("z").getList("keyframes");
+        assertClose("z origin at tick 0 = -10", 0D, sz.get(0).asMap().getDouble("value"), 1E-9D);
+        assertClose("z at tick 5 relative = 2", 2D, sz.get(1).asMap().getDouble("value"), 1E-9D);
+
+        mchorse.bbs_mod.data.types.ListType secondX = stored.get(1).asMap().getMap("keyframes").getMap("x").getList("keyframes");
+        assertClose("second character shifted by first character's tick-0 origin", 7D - 100D, secondX.get(0).asMap().getDouble("value"), 1E-9D);
+
+        /* Straddling tick 0 with no key at 0: interpolates at 0 (20), not list[0] value 30. */
+        MapType sk = new MapType();
+        sk.put("x", channel(key(10F, 30D), key(-10F, 10D)));
+        MapType sr = new MapType();
+        sr.put("keyframes", sk);
+        MapType bbs2 = new MapType();
+        mchorse.bbs_mod.data.types.ListType l2 = new mchorse.bbs_mod.data.types.ListType();
+        l2.add(sr);
+        bbs2.put("replays", l2);
+
+        PresetEntry entry2 = BbsReplayPresets.toCharacterPreset(bbs2, "Straddle");
+        mchorse.bbs_mod.data.types.ListType kOut = entry2.payload.getList("replays").get(0).asMap().getMap("keyframes").getMap("x").getList("keyframes");
+        check(kOut.size() == 2 && kOut.get(0).asMap().getFloat("tick") == -10F, "straddling keys sorted");
+        assertClose("straddling left key = 10 - 20 = -10", -10D, kOut.get(0).asMap().getDouble("value"), 1E-9D);
+        assertClose("straddling right key = 30 - 20 = 10", 10D, kOut.get(1).asMap().getDouble("value"), 1E-9D);
+    }
+
+    private static void characterRebindKeepsWorldAnchorContinuous()
+    {
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+
+        clip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        clip.anchorEntity.set("A");
+        clip.followPitch.set(false);
+        clip.setBaseOffset(new com.movablecamera.core.Rig(3D, 1D, -2D, 15D, 0D, 0D));
+
+        java.util.Map<String, com.movablecamera.core.Rig> framesMap = new java.util.HashMap<>();
+        framesMap.put("A", new com.movablecamera.core.Rig(10D, 64D, 20D, 35D, 0D, 0D));
+        framesMap.put("B", new com.movablecamera.core.Rig(-40D, 70D, 90D, -110D, 12D, 0D));
+        framesMap.put("C", new com.movablecamera.core.Rig(130D, 50D, -15D, 170D, 20D, 0D));
+
+        com.movablecamera.clip.MovableCameraClip.FrameLookup lookup = (id, follow) -> framesMap.get(id);
+
+        com.movablecamera.core.Rig baseWorldBefore = clip.baseAnchorWorldAt(lookup);
+
+        check(clip.rebindBaseToCharacter("B", lookup, false), "base rebind to B succeeds");
+        check("B".equals(clip.anchorEntity.get()), "base binding now points to B");
+        check(clip.anchorMode.get() == com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY, "base mode stays entity");
+        assertRigClose("base world anchor unchanged after switching A -> B", baseWorldBefore, clip.baseAnchorWorldAt(lookup));
+
+        check(!clip.rebindBaseToCharacter("missing", lookup, false), "missing base character rejected");
+        check("B".equals(clip.anchorEntity.get()), "failed base rebind leaves entity untouched");
+
+        com.movablecamera.clip.AnchorSegment seg = new com.movablecamera.clip.AnchorSegment("0");
+        seg.start.set(0F);
+        seg.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        seg.entity.set("B");
+        seg.followPitch.set(false);
+        seg.setOffset(new com.movablecamera.core.Rig(4D, -1D, 5D, 8D, 0D, 0D));
+        clip.segments.addSegment(seg);
+
+        com.movablecamera.core.Rig segWorldBefore = clip.segmentWorldAnchor(seg, lookup);
+
+        check(clip.rebindSegmentToCharacter(seg, "C", lookup, false), "segment character rebind B -> C succeeds");
+        check("C".equals(seg.entity.get()), "segment entity updated to C");
+        assertRigClose("segment world anchor unchanged after B -> C", segWorldBefore, clip.segmentWorldAnchor(seg, lookup));
+        assertRigClose("active schedule world anchor at cursor unchanged", segWorldBefore, clip.anchorWorldAt(5F, false, lookup));
+
+        check(!clip.rebindSegmentToCharacter(seg, "nope", lookup, false), "missing segment character rejected");
+        check("C".equals(seg.entity.get()), "failed segment rebind leaves entity untouched");
+
+        /* Also cover world-anchored segment -> character. */
+        com.movablecamera.clip.AnchorSegment wSeg = new com.movablecamera.clip.AnchorSegment("1");
+        wSeg.start.set(20F);
+        wSeg.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        wSeg.setOffset(new com.movablecamera.core.Rig(5D, 80D, -3D, 0D, 0D, 0D));
+        clip.segments.addSegment(wSeg);
+
+        com.movablecamera.core.Rig wBefore = clip.segmentWorldAnchor(wSeg, lookup);
+
+        check(clip.rebindSegmentToCharacter(wSeg, "A", lookup, false), "world segment -> character succeeds");
+        assertRigClose("world segment anchor unchanged after world -> A", wBefore, clip.segmentWorldAnchor(wSeg, lookup));
+
+        clip.showGizmo.set(false);
+        check(clip.showPath.get(), "showPath stays true when showGizmo turned off");
+        clip.showGizmo.set(true);
+        clip.showPath.set(false);
+        check(clip.showGizmo.get(), "showGizmo stays true when showPath turned off");
+    }
+
+    private static void fromCameraUsesSuppliedLookupAndContext() throws Exception
+    {
+        com.movablecamera.core.Rig camRig = new com.movablecamera.core.Rig(33D, 72D, -4D, 12D, 25D, 5D);
+        mchorse.bbs_mod.camera.Camera cam = cameraForRig(camRig);
+        com.movablecamera.core.Rig capturedPose = com.movablecamera.clip.MovableCameraClip.poseOf(new mchorse.bbs_mod.camera.data.Position(cam));
+
+        com.movablecamera.core.Rig frameA = new com.movablecamera.core.Rig(20D, 65D, -10D, 40D, 10D, 0D);
+        com.movablecamera.clip.MovableCameraClip.FrameLookup lookup = (id, follow) -> "A".equals(id) ? frameA : null;
+
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+        clip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        clip.anchorEntity.set("A");
+        clip.setBaseOffset(new com.movablecamera.core.Rig(2D, 1D, 3D, 10D, 5D, 0D));
+
+        clip.fromCamera(cam, lookup);
+
+        assertRigClose("fromCamera(camera, FrameLookup) stores local = Anchor^-1 o Camera",
+            com.movablecamera.core.RigMath.relative(clip.baseAnchorWorldAt(lookup), capturedPose), clip.localPoseAt(0F));
+        assertRigClose("fromCamera with FrameLookup reproduces camera world pose",
+            capturedPose, com.movablecamera.core.RigMath.compose(clip.baseAnchorWorldAt(lookup), clip.localPoseAt(0F)));
+
+        /* Old default overload (null lookup) miscomputes in character reference: prove test catches it. */
+        com.movablecamera.clip.MovableCameraClip legacy = new com.movablecamera.clip.MovableCameraClip();
+        legacy.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        legacy.anchorEntity.set("A");
+        legacy.setBaseOffset(new com.movablecamera.core.Rig(2D, 1D, 3D, 10D, 5D, 0D));
+        legacy.fromCamera(cam);
+
+        check(!capturedPose.approximately(
+            com.movablecamera.core.RigMath.compose(legacy.baseAnchorWorldAt(lookup), legacy.localPoseAt(0F)), 1E-5D),
+            "null FrameLookup in character mode is expected to misplace camera (test discriminates bug)");
+
+        /* ClipContext overload backed by live entity proxies (no Minecraft bootstrap needed). */
+        final double ex = 20D, ey = 65D, ez = -10D;
+        final float eyaw = -140F, epitch = 10F;
+        mchorse.bbs_mod.forms.entities.IEntity entityProxy = (mchorse.bbs_mod.forms.entities.IEntity) java.lang.reflect.Proxy.newProxyInstance(
+            mchorse.bbs_mod.forms.entities.IEntity.class.getClassLoader(),
+            new Class<?>[] {mchorse.bbs_mod.forms.entities.IEntity.class},
+            (proxy, method, args) ->
+            {
+                switch (method.getName())
+                {
+                    case "getX": return ex;
+                    case "getY": return ey;
+                    case "getZ": return ez;
+                    case "getYaw": return eyaw;
+                    case "getPitch": return epitch;
+                    case "hashCode": return 42;
+                    case "equals": return proxy == args[0];
+                    case "toString": return "EntityProxy";
+                    default:
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) return false;
+                        if (rt == double.class) return 0D;
+                        if (rt == float.class) return 0F;
+                        if (rt == int.class) return 0;
+                        if (rt == long.class) return 0L;
+                        return null;
+                }
+            }
+        );
+
+        mchorse.bbs_mod.camera.clips.CameraClipContext context = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+        context.setup(0, 0, 0F, 0);
+        context.entities.put("A", entityProxy);
+
+        com.movablecamera.clip.MovableCameraClip ctxClip = new com.movablecamera.clip.MovableCameraClip();
+        ctxClip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        ctxClip.anchorEntity.set("A");
+        ctxClip.setBaseOffset(new com.movablecamera.core.Rig(2D, 1D, 3D, 10D, 5D, 0D));
+
+        ctxClip.fromCamera(cam, (mchorse.bbs_mod.utils.clips.ClipContext) context);
+
+        com.movablecamera.clip.MovableCameraClip.FrameLookup ctxLookup = com.movablecamera.clip.MovableCameraClip.contextLookup(context);
+        check(ctxLookup.frame("A", false) != null, "context lookup resolves proxy entity");
+        assertRigClose("fromCamera(camera, ClipContext) reproduces camera world pose",
+            capturedPose, com.movablecamera.core.RigMath.compose(ctxClip.anchorWorldAt(0F, false, ctxLookup), ctxClip.localPoseAt(0F)));
+    }
+
+    private static void jomlDepthIndicesAcrossAngles()
+    {
+        double[][] angles = {
+            {0D, 0D, 0D},
+            {33D, 0D, 0D},
+            {67D, 38D, 0D},
+            {-129D, -24D, 41D},
+            {215D, 63D, -17D}
+        };
+
+        for (int i = 0; i < angles.length; i++)
+        {
+            double yaw = angles[i][0];
+            double pitch = angles[i][1];
+            double roll = angles[i][2];
+            org.joml.Matrix4f view = new org.joml.Matrix4f().identity()
+                .rotateZ((float) Math.toRadians(roll))
+                .rotateX((float) Math.toRadians(pitch))
+                .rotateY((float) Math.toRadians(yaw));
+
+            for (int k = 0; k < 4; k++)
+            {
+                float dx = (float) (3D + k * 4.5D - 6D);
+                float dy = (float) (-2D + k * 3D);
+                float dz = (float) (-5D - k * 7D);
+
+                org.joml.Vector4f transformed = new org.joml.Vector4f(dx, dy, dz, 1F);
+                view.transform(transformed);
+
+                double expectedDepth = -transformed.z;
+                double actualDepth = com.movablecamera.core.OverlayMath.viewDepth(
+                    view.m02(), view.m12(), view.m22(), dx, dy, dz
+                );
+
+                assertClose("JOML transform depth angle #" + i + " sample #" + k, expectedDepth, actualDepth, 1E-5D);
+
+                if (i > 0)
+                {
+                    double oldWrong = com.movablecamera.core.OverlayMath.viewDepth(
+                        view.m20(), view.m21(), view.m22(), dx, dy, dz
+                    );
+                    check(Math.abs(oldWrong - expectedDepth) > 1E-3D, "rotated view must expose old wrong-column formula");
+                }
+            }
+        }
+    }
+
+    private static void presetDependenciesEdgeCases()
+    {
+        MapType payload = new MapType();
+        mchorse.bbs_mod.data.types.ListType replays = new mchorse.bbs_mod.data.types.ListType();
+        MapType replay = new MapType();
+        MapType form = new MapType();
+
+        /* id present but empty must fall back to "type". */
+        form.putString("id", "");
+        form.putString("type", "bbs:model");
+        form.putString("title", "assets:models/hero.json");
+        form.putString("model", "assets:models/hero.json");
+
+        mchorse.bbs_mod.data.types.ListType parts = new mchorse.bbs_mod.data.types.ListType();
+        MapType part = new MapType();
+        MapType childA = new MapType();
+        childA.putString("id", "bbs:missing_part");
+        childA.putString("model", "assets:models/hero.json");
+        part.putString("bone", "arm");
+        part.putString("stable_part_key", "aB3k9xYz");
+        part.put("transform", new MapType());
+        part.put("form", childA);
+        parts.add(part);
+        form.put("parts", parts);
+
+        mchorse.bbs_mod.data.types.ListType bodyParts = new mchorse.bbs_mod.data.types.ListType();
+        MapType bareChild = new MapType();
+        bareChild.putString("type", "bbs:missing_bare");
+        bodyParts.add(bareChild);
+        form.put("body_parts", bodyParts);
+
+        replay.put("form", form);
+        replay.putString("label", "assets:models/hero.json");
+        replays.add(replay);
+        payload.put("replays", replays);
+
+        mchorse.bbs_mod.data.types.ListType cameras = new mchorse.bbs_mod.data.types.ListType();
+        MapType camEntry = new MapType();
+        MapType clip = new MapType();
+        clip.putString("title", "assets:models/hero.json");
+        clip.putInt("anchor_mode", 1);
+        camEntry.put("clip", clip);
+        camEntry.putInt("bind", 0);
+        cameras.add(camEntry);
+        payload.put("cameras", cameras);
+
+        PresetEntry preset = new PresetEntry();
+        preset.kind = PresetKind.SCENE;
+        preset.name = "assets:models/hero.json";
+        preset.payload = payload;
+
+        java.util.function.Predicate<String> known = (type) -> "bbs:model".equals(type);
+        PresetDependencies.Report report = PresetDependencies.analyze(preset, (link) -> true, (link) -> null, known);
+
+        java.util.Set<String> formIssueLinks = new java.util.HashSet<>();
+        for (PresetDependencies.Issue issue : report.issues)
+        {
+            if (PresetDependencies.KIND_FORM.equals(issue.kind))
+            {
+                formIssueLinks.add(issue.link);
+            }
+        }
+
+        check(formIssueLinks.size() == 2 && formIssueLinks.contains("bbs:missing_part") && formIssueLinks.contains("bbs:missing_bare"),
+            "child forms (body_parts / parts) type checked while root empty id falls back to type; got " + formIssueLinks);
+        check(!formIssueLinks.contains("aB3k9xYz") && !formIssueLinks.contains("") && !formIssueLinks.contains("arm"),
+            "part stable id / bone / empty type never misreported as form type");
+
+        int replaced = PresetDependencies.replaceLink(preset, "assets:models/hero.json", "assets:models/fixed.json");
+        check(replaced == 2, "replaceLink replaces form links (including nested form) only, replaced=" + replaced);
+        check("assets:models/hero.json".equals(preset.name), "replaceLink does not touch preset name");
+        check("assets:models/hero.json".equals(replay.getString("label")), "replaceLink does not touch replay label");
+        check("assets:models/hero.json".equals(form.getString("title")), "replaceLink does not touch form title");
+        check("assets:models/hero.json".equals(clip.getString("title")), "replaceLink does not touch camera clip title");
+        check("assets:models/fixed.json".equals(form.getString("model")), "form model replaced");
+        check("assets:models/fixed.json".equals(childA.getString("model")), "nested child form model replaced");
+
+        /* reassignBinding newSlot bounds and segmentIndex guards. */
+        check(!PresetDependencies.reassignBinding(preset, 0, -1, 1), "newSlot >= character count rejected for base binding");
+        check(camEntry.getInt("bind", -1) == 0, "invalid base reassign leaves bind unchanged");
+        check(!PresetDependencies.reassignBinding(preset, 0, -1, -1), "negative newSlot rejected");
+        check(!PresetDependencies.reassignBinding(preset, 0, -2, 0), "segmentIndex < -1 rejected");
+        check(PresetDependencies.reassignBinding(preset, 0, -1, 0), "valid base reassign accepted");
+
+        mchorse.bbs_mod.data.types.ListType segs = new mchorse.bbs_mod.data.types.ListType();
+        MapType segData = new MapType();
+        segData.putInt("mode", 1);
+        segData.putInt("slot", 0);
+        segs.add(segData);
+        clip.put("segments", segs);
+        check(!PresetDependencies.reassignBinding(preset, 0, 0, 5), "segment newSlot out of bounds rejected");
+        check(segData.getInt("slot", -1) == 0, "failed segment reassign leaves slot unchanged");
+        check(!PresetDependencies.reassignBinding(preset, 0, 5, 0), "segmentIndex out of range rejected");
+        check(PresetDependencies.reassignBinding(preset, 0, 0, 0), "valid segment reassign accepted");
+    }
+
+    private static void presetStoreWriteFirstAndListenerSafety()
+    {
+        File root = freshDir("store-write-first");
+        PresetStore store = new PresetStore(root);
+
+        /* 1. Listener removes itself and adds a listener mid-callback: must not throw CME and must
+         * not visit the newly added listener until the next notification. */
+        int[] calls = {0, 0, 0};
+        final Runnable[] selfRef = new Runnable[1];
+        selfRef[0] = () ->
+        {
+            calls[0]++;
+            store.removeListener(selfRef[0]);
+            store.addListener(() -> calls[2]++);
+        };
+        Runnable second = () -> calls[1]++;
+
+        store.addListener(selfRef[0]);
+        store.addListener(second);
+        store.reload();
+        check(calls[0] == 1 && calls[1] == 1 && calls[2] == 0, "listener copy iteration: first round calls A,B but not newly added C");
+        store.reload();
+        check(calls[0] == 1 && calls[1] == 2 && calls[2] == 1, "listener self-removal took effect and C runs on second round");
+        store.removeListener(second);
+
+        int[] notified = {0};
+        Runnable counter = () -> notified[0]++;
+        store.addListener(counter);
+
+        /* 2. create(): force failure without triggering create()'s id-collision branch:
+         * occupy the <id>.json.tmp path with a non-empty directory (leave <id>.json absent). */
+        PresetEntry blocked = cameraEntry("Blocked");
+        blocked.id = "blockedCreate";
+        File tmpBlock = new File(store.getPresetsDir(), "blockedCreate.json.tmp");
+        tmpBlock.mkdirs();
+
+        try
+        {
+            Files.write(new File(tmpBlock, "block.txt").toPath(), "x".getBytes(StandardCharsets.UTF_8));
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+
+        int sizeBefore = store.size();
+        notified[0] = 0;
+        PresetEntry failedCreate = store.create(blocked);
+
+        check(failedCreate == null, "create returns null when write fails");
+        check(store.size() == sizeBefore && store.get("blockedCreate") == null, "failed create does not enter in-memory entries");
+        check(notified[0] == 0, "failed create does not notify listeners");
+        check(blocked.createdAt == 0L && blocked.updatedAt == 0L && blocked.usageCount == 0, "failed create restores mutated fields");
+
+        deleteRecursively(tmpBlock);
+
+        /* Failed Files.move after tmp written (Windows file lock on target, no delete sharing). */
+        /* 3. save() and touch(): force failure writing tmp file. */
+        PresetEntry saved = store.create(cameraEntry("Saved"));
+        check(saved != null, "baseline preset created");
+
+        File tmpDir = new File(store.getPresetsDir(), saved.id + ".json.tmp");
+        tmpDir.mkdirs();
+        try
+        {
+            Files.write(new File(tmpDir, "block").toPath(), new byte[] {1});
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+
+        PresetEntry candidate = saved.copy();
+        candidate.name = "Should not publish";
+        long candidateOldUpdated = candidate.updatedAt;
+        notified[0] = 0;
+
+        check(!store.save(candidate), "save returns false when write fails");
+        check("Saved".equals(store.get(candidate.id).name), "failed save leaves in-memory preset unchanged");
+        check(candidate.updatedAt == candidateOldUpdated, "failed save restores candidate.updatedAt");
+        check(notified[0] == 0, "failed save does not notify listeners");
+
+        store.touch(saved.id);
+        check(store.get(saved.id).usageCount == 0, "failed touch rolls back usageCount in memory");
+
+        deleteRecursively(tmpDir);
+
+        new File(store.getPresetsDir(), saved.id + ".json.tmp.tmp").delete();
+        File targetFile = new File(store.getPresetsDir(), saved.id + ".json");
+        byte[] savedBytes;
+
+        try
+        {
+            savedBytes = Files.readAllBytes(targetFile.toPath());
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+
+        check(targetFile.delete(), "temporarily remove target file for move-failure simulation");
+        targetFile.mkdirs();
+
+        try
+        {
+            Files.write(new File(targetFile, "keep.txt").toPath(), new byte[] {1});
+
+            PresetEntry moveCand = saved.copy();
+            moveCand.name = "Blocked move";
+            long moveUpdated = moveCand.updatedAt;
+            notified[0] = 0;
+
+            boolean moveResult = store.save(moveCand);
+
+            check(!moveResult, "save returns false when Files.move fails on non-empty target directory");
+            check(new File(store.getPresetsDir(), saved.id + ".json.tmp").isFile(), "tmp file was written before Files.move failed");
+            check("Saved".equals(store.get(saved.id).name), "failed Files.move leaves in-memory entry unchanged");
+            check(moveCand.updatedAt == moveUpdated, "failed Files.move restores candidate.updatedAt");
+            check(notified[0] == 0, "failed Files.move does not notify listeners");
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+        finally
+        {
+            new File(store.getPresetsDir(), saved.id + ".json.tmp").delete();
+            deleteRecursively(targetFile);
+            try
+            {
+                Files.write(targetFile.toPath(), savedBytes);
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
+
+        store.removeListener(counter);
+
+        /* 4. History filename helper never returns an existing name for the same millisecond stamp. */
+        File histDir = new File(store.getRootDir(), "hist-collision");
+        histDir.mkdirs();
+
+        try
+        {
+            long stamp = 1735689600000L;
+            File f1 = PresetStore.nextHistoryFile(histDir, stamp);
+            Files.write(f1.toPath(), new byte[] {1});
+            File f2 = PresetStore.nextHistoryFile(histDir, stamp);
+            Files.write(f2.toPath(), new byte[] {2});
+            File f3 = PresetStore.nextHistoryFile(histDir, stamp);
+
+            check(f1.isFile() && f2.isFile(), "two same-millisecond backups created distinct files");
+            check(!f1.getName().equals(f2.getName()) && !f2.getName().equals(f3.getName()), "history file names unique for same millisecond");
+            check(Files.readAllBytes(f1.toPath())[0] == 1 && Files.readAllBytes(f2.toPath())[0] == 2, "earlier same-ms backup was not overwritten");
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+
+        for (int i = 0; i < PresetStore.MAX_HISTORY + 2; i++)
+        {
+            PresetEntry live = store.get(saved.id);
+            live.name = "Rev " + i;
+            check(store.save(live), "rapid consecutive save #" + i + " succeeds");
+        }
+
+        File realHistDir = new File(store.getPresetsDir(), ".history/" + saved.id);
+        String[] names = realHistDir.list((dir, name) -> name.endsWith(".json"));
+        check(names != null && names.length == PresetStore.MAX_HISTORY, "history pruned to MAX_HISTORY distinct json files");
+        check(store.historyCount(saved.id) == PresetStore.MAX_HISTORY, "historyCount reports MAX_HISTORY");
+    
+
+    }
+    private static void rebaseDistanceBakedClearedAndNotifiedOnce()
+    {
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+
+        clip.setAnchor(new com.movablecamera.core.Rig(10D, 20D, 30D, 0D, 0D, 0D));
+        clip.x.insert(0F, 1D);
+        clip.x.insert(10F, 11D);
+        clip.y.insert(0F, 2D);
+        clip.y.insert(10F, 6D);
+        clip.z.insert(0F, 3D);
+        clip.z.insert(10F, 15D);
+
+        /* Non-aligned distance keys: tick 4 has no position key of its own. */
+        clip.distance.insert(0F, 4D);
+        clip.distance.insert(4F, 9D);
+        clip.distance.insert(10F, 2D);
+
+        /* Continuous world-anchored switch (same anchor pose as base, so curve has no step). */
+        com.movablecamera.clip.AnchorSegment seg = new com.movablecamera.clip.AnchorSegment("0");
+        seg.start.set(5F);
+        seg.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        seg.setOffset(new com.movablecamera.core.Rig(10D, 20D, 30D, 0D, 0D, 0D));
+        clip.segments.addSegment(seg);
+
+        float[] samples = {0F, 2.5F, 4F, 5F, 7.5F, 10F};
+        java.util.Map<Float, com.movablecamera.core.Rig> before = new java.util.HashMap<>();
+
+        for (float t : samples)
+        {
+            before.put(t, clip.cameraWorldAt(t, null));
+        }
+
+        int[] selfPre = {0};
+        int[] selfPost = {0};
+        int[] unmergeablePre = {0};
+
+        clip.preCallback((value, flag) ->
+        {
+            if (value == clip)
+            {
+                selfPre[0]++;
+
+                if ((flag & mchorse.bbs_mod.settings.values.IValueListener.FLAG_UNMERGEABLE) != 0)
+                {
+                    unmergeablePre[0]++;
+                }
+            }
+        });
+        clip.postCallback((value, flag) ->
+        {
+            if (value == clip)
+            {
+                selfPost[0]++;
+            }
+        });
+
+        com.movablecamera.core.Rig newAnchor = new com.movablecamera.core.Rig(-5D, 70D, 12D, 0D, 0D, 0D);
+        clip.rebaseAnchor(null, null, newAnchor);
+
+        check(clip.distance.isEmpty(), "distance channel must be cleared after rebase");
+        check(clip.anchorMode.get() == com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD, "anchor mode reset to world");
+        check(clip.anchorEntity.get().isEmpty() && clip.anchorSlot.get() == 0, "entity binding cleared on rebase");
+        check(clip.segments.all().isEmpty(), "schedule segments cleared on rebase");
+        check(selfPre[0] == 1 && selfPost[0] == 1 && unmergeablePre[0] == 1,
+            "rebase must emit exactly one outer unmergeable notification pair, got pre=" + selfPre[0] + " post=" + selfPost[0]);
+
+        for (float t : samples)
+        {
+            assertRigClose("world camera pose preserved at local t=" + t, before.get(t), clip.cameraWorldAt(t, null));
+        }
+    }
+
+    private static void removeAtNotifiesAndSyncsOnce()
+    {
+        com.movablecamera.clip.AnchorSegments segments = new com.movablecamera.clip.AnchorSegments("segments");
+        com.movablecamera.clip.AnchorSegment a = new com.movablecamera.clip.AnchorSegment("0");
+        com.movablecamera.clip.AnchorSegment b = new com.movablecamera.clip.AnchorSegment("1");
+        com.movablecamera.clip.AnchorSegment c = new com.movablecamera.clip.AnchorSegment("2");
+
+        a.start.set(10F);
+        b.start.set(10F);
+        c.start.set(20F);
+
+        segments.addSegment(a);
+        segments.addSegment(b);
+        segments.addSegment(c);
+
+        int[] pre = {0};
+        int[] post = {0};
+        int[] flags = {0};
+
+        segments.preCallback((value, flag) ->
+        {
+            if (value == segments)
+            {
+                pre[0]++;
+            }
+        });
+        segments.postCallback((value, flag) ->
+        {
+            if (value == segments)
+            {
+                post[0]++;
+                flags[0] = flag;
+            }
+        });
+
+        segments.removeAt(99F);
+        check(pre[0] == 0 && post[0] == 0, "removeAt with no matching segment emits no notifications");
+
+        segments.removeAt(10F);
+
+        check(pre[0] == 1 && post[0] == 1, "removeAt removes batch in one pre/post notification, got pre=" + pre[0] + " post=" + post[0]);
+        check(segments.all().size() == 1 && segments.all().get(0) == c, "both segments at tick 10 removed, tick 20 kept");
+        check("0".equals(c.getId()), "remaining child id re-synced to index 0 after removeAt");
+        check(c.getParent() == segments, "remaining child parent is the list");
+        check(segments.toData().asList().size() == 1, "serialized list matches removed size");
+    }
+
+    private static void defaultFromCameraUsesLiveContextHook()
+    {
+        final double ex = 15D, ey = 64D, ez = -30D;
+        final float yaw = 25F, pitch = -10F;
+        mchorse.bbs_mod.forms.entities.IEntity proxy = (mchorse.bbs_mod.forms.entities.IEntity) java.lang.reflect.Proxy.newProxyInstance(
+            mchorse.bbs_mod.forms.entities.IEntity.class.getClassLoader(),
+            new Class<?>[] {mchorse.bbs_mod.forms.entities.IEntity.class},
+            (p, m, args) ->
+            {
+                switch (m.getName())
+                {
+                    case "getX": return ex;
+                    case "getY": return ey;
+                    case "getZ": return ez;
+                    case "getYaw": return yaw;
+                    case "getPitch": return pitch;
+                    case "hashCode": return 7;
+                    case "equals": return p == args[0];
+                    default: return m.getReturnType() == boolean.class ? false : null;
+                }
+            }
+        );
+        mchorse.bbs_mod.camera.clips.CameraClipContext context = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+        context.setup(20, 20, 0F, 0);
+        context.entities.put("A", proxy);
+        mchorse.bbs_mod.camera.Camera cam = cameraForRig(new com.movablecamera.core.Rig(30D, 80D, 10D, 20D, 15D, 0D));
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+        clip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        clip.anchorEntity.set("A");
+        clip.setBaseOffset(new com.movablecamera.core.Rig(2D, 1D, 3D, 0D, 0D, 0D));
+        com.movablecamera.clip.MovableCameraClip.setLiveContextProvider(() -> context);
+        try
+        {
+            clip.fromCamera(cam);
+        }
+        finally
+        {
+            com.movablecamera.clip.MovableCameraClip.setLiveContextProvider(null);
+        }
+        com.movablecamera.clip.MovableCameraClip.FrameLookup ctxLookup = com.movablecamera.clip.MovableCameraClip.contextLookup(context);
+        com.movablecamera.core.Rig expectedCam = com.movablecamera.clip.MovableCameraClip.poseOf(new mchorse.bbs_mod.camera.data.Position(cam));
+        assertRigClose("BBS default fromCamera(Camera) resolves live entity frame via hook", expectedCam, com.movablecamera.core.RigMath.compose(clip.anchorWorldAt(0F, false, ctxLookup), clip.localPoseAt(0F)));
+    }
+
+    private static void segmentReferenceTimeSelection()
+    {
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+        com.movablecamera.clip.AnchorSegment seg1 = new com.movablecamera.clip.AnchorSegment("0");
+        com.movablecamera.clip.AnchorSegment seg2 = new com.movablecamera.clip.AnchorSegment("1");
+        seg1.start.set(10F);
+        seg2.start.set(30F);
+        seg1.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        seg1.entity.set("A");
+        seg1.setOffset(new com.movablecamera.core.Rig(1D, 0D, 0D, 0D, 0D, 0D));
+        clip.segments.addSegment(seg2);
+        clip.segments.addSegment(seg1);
+        clip.duration.set(60);
+        check(clip.segmentReferenceTime(seg1, -5F) == 10F, "cursor before clip falls back to segment start");
+        check(clip.segmentReferenceTime(seg1, 5F) == 10F, "cursor outside segment falls back to segment start");
+        check(clip.segmentReferenceTime(seg1, 15F) == 15F, "cursor inside segment uses cursor local time");
+        check(clip.segmentReferenceTime(seg1, 30F) == 10F, "at next switch tick old segment is no longer active");
+        check(clip.segmentReferenceTime(seg2, 30F) == 30F, "new segment active at exact boundary uses cursor");
+        check(clip.segmentReferenceTime(seg2, 45F) == 45F, "cursor inside second segment uses cursor");
+        check(clip.segmentReferenceTime(null, 12F) == 12F, "null segment is safe");
+    }
     private static MapType key(float tick, double value)
     {
         MapType key = new MapType();

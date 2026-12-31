@@ -3,7 +3,6 @@ package com.movablecamera.client;
 import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Rig;
-import com.movablecamera.core.RigMath;
 import mchorse.bbs_mod.camera.data.Point;
 import mchorse.bbs_mod.camera.values.ValuePoint;
 import mchorse.bbs_mod.film.Film;
@@ -40,6 +39,7 @@ public class UISegmentEditOverlay extends UIOverlayPanel
     private final MovableCameraClip clip;
     private final AnchorSegment segment;
     private final Runnable onChanged;
+    private final java.util.function.DoubleSupplier cursorTicks;
 
     private UIButton entityButton;
     private UIToggle followPitch;
@@ -47,12 +47,18 @@ public class UISegmentEditOverlay extends UIOverlayPanel
 
     public UISegmentEditOverlay(Film film, MovableCameraClip clip, AnchorSegment segment, Runnable onChanged)
     {
+        this(film, clip, segment, onChanged, null);
+    }
+
+    public UISegmentEditOverlay(Film film, MovableCameraClip clip, AnchorSegment segment, Runnable onChanged, java.util.function.DoubleSupplier cursorTicks)
+    {
         super(MCKeys.SEG_EDIT_TITLE);
 
         this.film = film;
         this.clip = clip;
         this.segment = segment;
         this.onChanged = onChanged;
+        this.cursorTicks = cursorTicks;
 
         UIElement body = new UIElement();
         body.relative(this.content).xy(8, 6).w(1F, -16).h(1F, -12);
@@ -130,6 +136,19 @@ public class UISegmentEditOverlay extends UIOverlayPanel
         return replay == null ? "#" + id : replay.getName();
     }
 
+    /** Reference local tick for no-jump conversion: cursor tick inside segment, else switch tick. */
+    private float referenceTime()
+    {
+        if (this.cursorTicks == null)
+        {
+            return this.segment.start.get();
+        }
+
+        float cursorLocal = (float) this.cursorTicks.getAsDouble() - this.clip.tick.get();
+
+        return this.clip.segmentReferenceTime(this.segment, cursorLocal);
+    }
+
     private void onModeChanged(int value)
     {
         int old = this.segment.mode.get();
@@ -141,56 +160,41 @@ public class UISegmentEditOverlay extends UIOverlayPanel
             return;
         }
 
-        float filmTime = this.clip.tick.get() + this.segment.start.get();
-        Rig offset = this.segment.offset();
-        String entityId = this.segment.entity.get();
+        float segTime = this.referenceTime();
+        float filmTime = this.clip.tick.get() + segTime;
+        MovableCameraClip.FrameLookup frames = MovableCameraClip.curveFrames(this.film, filmTime);
 
         if (value == MovableCameraClip.ANCHOR_WORLD)
         {
-            /* Character -> world: freeze the world anchor at the switch tick,
-             * A_world = E(T) o Offset, so the switch keeps its world pose. */
-            Replay replay = entityId == null || entityId.isEmpty() || this.film == null ? null : this.film.replays.getById(entityId);
+            /* Character -> world: freeze the segment's world anchor A_world = E(T) o Offset. */
+            Rig world = this.clip.segmentWorldAnchor(this.segment, frames);
 
-            if (replay != null)
-            {
-                offset = RigMath.compose(MovableCameraClip.replayEntityFrame(replay, filmTime, this.segment.followPitch.get()), offset);
-            }
-
-            Rig converted = offset;
             BaseValue.edit(this.clip, (c) ->
             {
                 this.segment.mode.set(MovableCameraClip.ANCHOR_WORLD);
-                this.segment.setOffset(converted);
+                this.segment.setOffset(world);
                 this.segment.entity.set("");
             });
         }
         else
         {
-            /* World -> character: O = E(T)^-1 o A_world(T); the first available replay is used when
-             * none is bound yet (the user can pick another one right after). */
-            Replay replay = entityId == null || entityId.isEmpty() || this.film == null ? null : this.film.replays.getById(entityId);
+            /* World -> character: O = E(T)^-1 o A_world(T), via the shared no-jump conversion. */
+            String entityId = this.segment.entity.get();
+            Replay replay = entityId == null || entityId.isEmpty() || this.film == null
+                ? null
+                : this.film.replays.getById(entityId);
 
             if (replay == null && this.film != null && !this.film.replays.getList().isEmpty())
             {
                 replay = this.film.replays.getList().get(0);
             }
 
-            if (replay == null)
+            if (replay == null || !this.clip.rebindSegmentToCharacter(this.segment, replay.getId(), frames, this.segment.followPitch.get()))
             {
                 this.refreshLabels();
 
                 return;
             }
-
-            Rig converted = RigMath.relative(MovableCameraClip.replayEntityFrame(replay, filmTime, this.segment.followPitch.get()), offset);
-            String chosenId = replay.getId();
-
-            BaseValue.edit(this.clip, (c) ->
-            {
-                this.segment.mode.set(MovableCameraClip.ANCHOR_ENTITY);
-                this.segment.entity.set(chosenId);
-                this.segment.setOffset(converted);
-            });
         }
 
         this.refreshLabels();
@@ -216,9 +220,22 @@ public class UISegmentEditOverlay extends UIOverlayPanel
 
             if (id != null)
             {
-                BaseValue.edit(this.segment.entity, (v) -> v.set(id));
-                BaseValue.edit(this.segment.mode, (v) -> v.set(MovableCameraClip.ANCHOR_ENTITY));
+                float segTime = this.referenceTime();
+                MovableCameraClip.FrameLookup frames = MovableCameraClip.curveFrames(this.film, this.clip.tick.get() + segTime);
+
+                if (!this.clip.rebindSegmentToCharacter(this.segment, id, frames, this.segment.followPitch.get()))
+                {
+                    this.refreshLabels();
+
+                    return;
+                }
+
                 this.refreshLabels();
+
+                if (this.onChanged != null)
+                {
+                    this.onChanged.run();
+                }
             }
         });
 
@@ -251,13 +268,13 @@ public class UISegmentEditOverlay extends UIOverlayPanel
     {
         return this.bindTrackpad(new UITrackpad((v) -> BaseValue.edit(point, (value) ->
         {
-            Point p = value.get();
+            Point current = value.get();
 
-            if (axis == 0) p.x = v;
-            else if (axis == 1) p.y = v;
-            else p.z = v;
-
-            value.set(p);
+            value.set(new Point(
+                axis == 0 ? v : current.x,
+                axis == 1 ? v : current.y,
+                axis == 2 ? v : current.z
+            ));
         })), () ->
         {
             Point p = point.get();

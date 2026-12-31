@@ -45,7 +45,7 @@ public class UIPresetManagerPanel extends UIDashboardPanel
 
     private String query = "";
     private int kindIndex;
-    private int categoryIndex;
+    private String categoryName = "";
     private boolean favoritesOnly;
     private String selectedId = "";
     private PresetEntry draft;
@@ -94,7 +94,11 @@ public class UIPresetManagerPanel extends UIDashboardPanel
 
         this.categoryFilter = new UICirculate((b) ->
         {
-            this.categoryIndex = b.getValue();
+            int index = b.getValue();
+
+            this.categoryName = index > 0 && index <= this.categories.size()
+                ? this.categories.get(index - 1)
+                : "";
 
             this.refreshList();
         });
@@ -166,19 +170,28 @@ public class UIPresetManagerPanel extends UIDashboardPanel
             this.categoryFilter.addLabel(IKey.constant(category));
         }
 
-        if (this.categoryIndex > this.categories.size())
+        int index = 0;
+
+        if (!this.categoryName.isEmpty())
         {
-            this.categoryIndex = 0;
+            int found = this.categories.indexOf(this.categoryName);
+
+            if (found >= 0)
+            {
+                index = found + 1;
+            }
+            else
+            {
+                this.categoryName = "";
+            }
         }
 
-        this.categoryFilter.setValue(this.categoryIndex);
+        this.categoryFilter.setValue(index);
     }
 
     private String selectedCategory()
     {
-        return this.categoryIndex > 0 && this.categoryIndex <= this.categories.size()
-            ? this.categories.get(this.categoryIndex - 1)
-            : null;
+        return this.categoryName.isEmpty() ? null : this.categoryName;
     }
 
     private void ensureSelection()
@@ -217,8 +230,13 @@ public class UIPresetManagerPanel extends UIDashboardPanel
 
         if (entries.isEmpty())
         {
+            /* A filter that hides everything must not leave a hidden preset selected/editable. */
+            this.selectedId = "";
+            this.draft = null;
+            this.draftTags = "";
             this.list.add(UI.label(this.store.size() == 0 ? MCKeys.EMPTY_LIBRARY : MCKeys.BROWSE_EMPTY));
             this.list.resize();
+            this.rebuildDetails();
 
             return;
         }
@@ -393,14 +411,18 @@ public class UIPresetManagerPanel extends UIDashboardPanel
             return;
         }
 
-        saved.name = this.draft.name.trim();
-        saved.description = this.draft.description == null ? "" : this.draft.description.trim();
-        saved.category = this.draft.category == null ? "" : this.draft.category.trim();
-        saved.favorite = this.draft.favorite;
-        saved.tags.clear();
-        saved.tags.addAll(PresetEntry.parseTags(this.draftTags));
+        /* Apply metadata onto a fresh copy of the latest saved entry: if disk write fails,
+         * the stored entry stays untouched (and dependency fixes on payload stay intact). */
+        PresetEntry candidate = saved.copy();
 
-        if (this.store.save(saved))
+        candidate.name = this.draft.name.trim();
+        candidate.description = this.draft.description == null ? "" : this.draft.description.trim();
+        candidate.category = this.draft.category == null ? "" : this.draft.category.trim();
+        candidate.favorite = this.draft.favorite;
+        candidate.tags.clear();
+        candidate.tags.addAll(PresetEntry.parseTags(this.draftTags));
+
+        if (this.store.save(candidate))
         {
             this.draft = null;
             this.refreshList();

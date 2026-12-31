@@ -2,6 +2,7 @@ package com.movablecamera.client;
 
 import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.OverlayMath;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import mchorse.bbs_mod.camera.Camera;
@@ -82,24 +83,65 @@ public class AnchorGizmo
         return this.dragAxis >= 0;
     }
 
-    /** The movable camera layer the manipulator edits, or null when it should stay hidden. */
+    /**
+     * The movable camera layer eligible for preview overlays at all, or null when overlays must
+     * stay hidden (playback, paused playback preview, camera/actor first-person, recording/export,
+     * flying or hidden camera timeline). Deliberately independent of {@code showGizmo} and
+     * {@code showPath} so the two overlays are toggled independently.
+     */
     public MovableCameraClip activeClip()
     {
         UIFilmPanel panel = this.panel();
 
-        if (panel == null || panel.isFlying() || !panel.cameraEditor.isVisible() || panel.getData() == null)
+        if (panel == null || !this.overlaysAllowed() || panel.cameraEditor == null || !panel.cameraEditor.isVisible() || panel.getData() == null)
         {
             return null;
         }
 
         Clip clip = panel.cameraEditor.getClip();
 
-        if (clip instanceof MovableCameraClip movable && movable.enabled.get() && movable.showGizmo.get())
+        if (clip instanceof MovableCameraClip movable && movable.enabled.get())
         {
             return movable;
         }
 
         return null;
+    }
+
+    /** True when the current view state is an editable preview that permits tool overlays. */
+    public boolean overlaysAllowed()
+    {
+        return previewOverlaysAllowed(this.controller, this.panel());
+    }
+
+    /** Shared BBS-state mapping for the pure {@link OverlayMath#allowOverlays} rule. */
+    public static boolean previewOverlaysAllowed(UIFilmController controller, UIFilmPanel panel)
+    {
+        if (controller == null || panel == null || panel.getData() == null)
+        {
+            return false;
+        }
+
+        int pov = controller.getPovMode();
+
+        return OverlayMath.allowOverlays(
+            panel.isFlying(),
+            panel.isRunning(),
+            controller.isPlaying(),
+            pov == UIFilmController.CAMERA_MODE_CAMERA,
+            pov == UIFilmController.CAMERA_MODE_FIRST_PERSON,
+            controller.isRecording(),
+            panel.recorder != null && panel.recorder.isRecording(),
+            panel.recorder != null && panel.recorder.isExporting()
+        );
+    }
+
+    /** The layer whose manipulator handles may currently be drawn and clicked. */
+    private MovableCameraClip activeGizmoClip()
+    {
+        MovableCameraClip clip = this.activeClip();
+
+        return clip != null && OverlayMath.showGizmo(this.overlaysAllowed(), clip.showGizmo.get()) ? clip : null;
     }
 
     private float localTimeAtCursor(MovableCameraClip clip)
@@ -310,7 +352,7 @@ public class AnchorGizmo
         }
 
         UIFilmPanel panel = this.panel();
-        MovableCameraClip clip = this.activeClip();
+        MovableCameraClip clip = this.activeGizmoClip();
 
         if (panel == null || clip == null)
         {
@@ -385,7 +427,7 @@ public class AnchorGizmo
     public void update(UIContext context)
     {
         UIFilmPanel panel = this.panel();
-        MovableCameraClip clip = this.activeClip();
+        MovableCameraClip clip = this.activeGizmoClip();
 
         if (panel == null || clip == null || (this.isDragging() && panel.isRunning()))
         {
@@ -606,7 +648,7 @@ public class AnchorGizmo
     {
         UIFilmPanel panel = this.panel();
 
-        if (panel == null || clip == null)
+        if (panel == null || clip == null || !OverlayMath.showGizmo(this.overlaysAllowed(), clip.showGizmo.get()))
         {
             return;
         }

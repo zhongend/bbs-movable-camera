@@ -31,7 +31,7 @@ import java.util.function.Predicate;
  * {@link AssetProvider} and form registry.</p>
  *
  * <p>Rebinding: a missing link that appears literally inside the payload (a model field, a texture
- * field, ...) is fixed by {@link #replaceLink} which replaces every occurrence in the payload. A
+ * field, ...) is fixed by {@link #replaceLink} which replaces matching strings inside character form data. A
  * missing resource that is only referenced <i>inside</i> a model file cannot be changed in the
  * preset; the fix offered there is replacing the parent model reference instead (see
  * {@link Issue#parent}). Broken character bindings are fixed by {@link #reassignBinding} which
@@ -53,6 +53,10 @@ public final class PresetDependencies
 
     private static final Set<String> IMAGE_EXTENSIONS = new HashSet<>(Arrays.asList(
         "png", "jpg", "jpeg", "gif", "tga", "webp"
+    ));
+
+    private static final Set<String> NON_LINK_KEYS = new HashSet<>(Arrays.asList(
+        "name", "label", "title", "description", "category"
     ));
 
     private PresetDependencies()
@@ -224,15 +228,23 @@ public final class PresetDependencies
             }
 
             MapType formMap = form.asMap();
-            String typeId = formMap.has("id") ? formMap.getString("id", "") : formMap.getString("type", "");
+            List<MapType> forms = new ArrayList<>();
+            Set<MapType> visitedForms = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 
-            if (typeId.isEmpty())
+            collectFormTree(formMap, forms, visitedForms, 0);
+
+            for (MapType formNode : forms)
             {
-                report.add(new Issue(KIND_FORM, "", null, "Character #" + i + " has a form without a type.", -1, -1, -1));
-            }
-            else if (formTypeKnown != null && !formTypeKnown.test(typeId))
-            {
-                report.add(new Issue(KIND_FORM, typeId, null, "Character #" + i + " uses a form type that is not installed.", -1, -1, -1));
+                String typeId = formTypeId(formNode);
+
+                if (typeId.isEmpty())
+                {
+                    report.add(new Issue(KIND_FORM, "", null, "Character #" + i + " has a form without a type.", -1, -1, -1));
+                }
+                else if (formTypeKnown != null && !formTypeKnown.test(typeId))
+                {
+                    report.add(new Issue(KIND_FORM, typeId, null, "Character #" + i + " uses a form type that is not installed.", -1, -1, -1));
+                }
             }
 
             Set<String> links = new LinkedHashSet<>();
@@ -299,6 +311,105 @@ public final class PresetDependencies
         }
 
         return report;
+    }
+
+    /** Form type id: non-empty string "id" wins, otherwise fallback to legacy "type". */
+    static String formTypeId(MapType form)
+    {
+        String id = stringField(form, "id");
+
+        return id.isEmpty() ? stringField(form, "type") : id;
+    }
+
+    private static String stringField(MapType map, String key)
+    {
+        BaseType value = map.get(key);
+
+        return value != null && value.isString() ? value.asString().trim() : "";
+    }
+
+    /**
+     * Collects this form and nested child forms (body part "form" fields, parts / body_parts /
+     * legacy bodyParts.parts lists). Never treats a part descriptor's stable id as a form type.
+     */
+    private static void collectFormTree(MapType form, List<MapType> out, Set<MapType> visited, int depth)
+    {
+        if (form == null || depth > 32 || !visited.add(form))
+        {
+            return;
+        }
+
+        out.add(form);
+
+        if (form.has("form", BaseType.TYPE_MAP))
+        {
+            collectFormTree(form.getMap("form"), out, visited, depth + 1);
+        }
+
+        collectPartForms(form.get("parts"), false, out, visited, depth);
+        collectPartForms(form.get("body_parts"), true, out, visited, depth);
+        collectPartForms(form.get("bodyParts"), false, out, visited, depth);
+    }
+
+    private static void collectPartForms(BaseType node, boolean allowBare, List<MapType> out, Set<MapType> visited, int depth)
+    {
+        if (node == null || depth > 32)
+        {
+            return;
+        }
+
+        if (node.isList())
+        {
+            for (BaseType item : node.asList())
+            {
+                if (!item.isMap())
+                {
+                    continue;
+                }
+
+                MapType part = item.asMap();
+
+                if (part.has("form", BaseType.TYPE_MAP))
+                {
+                    collectFormTree(part.getMap("form"), out, visited, depth + 1);
+                }
+                else if (allowBare && looksLikeFormMap(part))
+                {
+                    collectFormTree(part, out, visited, depth + 1);
+                }
+            }
+        }
+        else if (node.isMap())
+        {
+            MapType map = node.asMap();
+
+            if (map.has("parts", BaseType.TYPE_LIST))
+            {
+                collectPartForms(map.get("parts"), allowBare, out, visited, depth);
+            }
+            else
+            {
+                for (BaseType value : map.elements.values())
+                {
+                    if (value != null && value.isMap() && looksLikeFormMap(value.asMap()))
+                    {
+                        collectFormTree(value.asMap(), out, visited, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean looksLikeFormMap(MapType map)
+    {
+        if (map.has("keyframes") || (map.has("bone") && map.has("transform")))
+        {
+            return false;
+        }
+
+        String id = stringField(map, "id");
+
+        return !stringField(map, "type").isEmpty() || id.contains(":");
     }
 
     private static void analyzeLink(String linkString, String source, String parentModel, Predicate<Link> exists, Function<Link, String> textReader, Report report, Set<String> checkedLinks, int depth)
@@ -475,8 +586,9 @@ public final class PresetDependencies
     /* ------------------------------------------------------------ fixes */
 
     /**
-     * Replaces every payload string equal to {@code oldLink} with {@code newLink}. Used to rebind a
-     * missing model/texture/resource to an existing one. Returns the number of replaced occurrences.
+     * Replaces string values equal to {@code oldLink} with {@code newLink} inside replays' form data
+     * (including nested child forms). Names, titles and labels are never modified. Returns the number
+     * of replaced occurrences.
      */
     public static int replaceLink(PresetEntry entry, String oldLink, String newLink)
     {
@@ -485,7 +597,30 @@ public final class PresetDependencies
             return 0;
         }
 
-        return replaceInNode(entry.payload, oldLink, newLink);
+        if (!entry.payload.has("replays", BaseType.TYPE_LIST))
+        {
+            return 0;
+        }
+
+        /* Resource links only live in form data: never touch preset names, clip titles or labels. */
+        int count = 0;
+
+        for (BaseType replayType : entry.payload.getList("replays"))
+        {
+            if (!replayType.isMap())
+            {
+                continue;
+            }
+
+            BaseType form = replayType.asMap().get("form");
+
+            if (form != null && form.isMap())
+            {
+                count += replaceInNode(form, oldLink, newLink);
+            }
+        }
+
+        return count;
     }
 
     private static int replaceInNode(BaseType node, String oldLink, String newLink)
@@ -498,6 +633,11 @@ public final class PresetDependencies
 
             for (String key : new ArrayList<>(map.keys()))
             {
+                if (NON_LINK_KEYS.contains(key))
+                {
+                    continue;
+                }
+
                 BaseType value = map.get(key);
 
                 if (value.isString())
@@ -551,6 +691,18 @@ public final class PresetDependencies
     public static boolean reassignBinding(PresetEntry entry, int cameraIndex, int segmentIndex, int newSlot)
     {
         if (entry == null || entry.kind != PresetKind.SCENE || entry.payload == null)
+        {
+            return false;
+        }
+
+        if (newSlot < 0 || segmentIndex < -1 || !entry.payload.has("replays", BaseType.TYPE_LIST))
+        {
+            return false;
+        }
+
+        ListType replays = entry.payload.getList("replays");
+
+        if (newSlot >= replays.size())
         {
             return false;
         }

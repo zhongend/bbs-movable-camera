@@ -226,13 +226,13 @@ public class UIMovableCameraClip extends UIKeyframeClip
     {
         UITrackpad trackpad = new UITrackpad((v) -> this.editor.editMultiple(point, (value) ->
         {
-            Point p = value.get();
+            Point current = value.get();
 
-            if (axis == 0) p.x = v;
-            else if (axis == 1) p.y = v;
-            else p.z = v;
-
-            value.set(p);
+            value.set(new Point(
+                axis == 0 ? v : current.x,
+                axis == 1 ? v : current.y,
+                axis == 2 ? v : current.z
+            ));
         }));
 
         return this.bind(trackpad, () ->
@@ -458,7 +458,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
             return;
         }
 
-        UIOverlay.addOverlay(context, new UISegmentEditOverlay(this.editor.getFilm(), (MovableCameraClip) this.clip, segment, this::fillData), 300, 0.78F);
+        UIOverlay.addOverlay(context, new UISegmentEditOverlay(this.editor.getFilm(), (MovableCameraClip) this.clip, segment, this::fillData, () -> (double) this.editor.getCursor()), 300, 0.78F);
     }
 
     private void clearSwitches()
@@ -553,8 +553,9 @@ public class UIMovableCameraClip extends UIKeyframeClip
         Rig target = MovableCameraClip.poseOf(new Position(camera));
 
         /* The film is passed so that, with binding switches present, every key's world pose is
-         * evaluated under the binding active at that key's tick before re-expressing it. */
-        BaseValue.edit(clip, (c) -> clip.rebaseAnchor(this.editor.getFilm(), this.clipContext(), target));
+         * evaluated under the binding active at that key's tick before re-expressing it.
+         * rebaseAnchor wraps its own writes in a single notification transaction. */
+        clip.rebaseAnchor(this.editor.getFilm(), this.clipContext(), target);
 
         this.fillData();
         this.notify(MCKeys.MSG_REBASED.get(), false);
@@ -565,67 +566,34 @@ public class UIMovableCameraClip extends UIKeyframeClip
         return film == null || id == null || id.isEmpty() ? null : film.replays.getById(id);
     }
 
-    /**
-     * The layer anchor's world pose at the cursor tick, evaluated from the clip's own data and the
-     * bound replay's keyframe curves (no live entity map required).
-     */
-    private Rig anchorWorldAtCursor(MovableCameraClip clip)
+    /** Cursor position in clip-local time, clamped to the layer duration. */
+    private float cursorLocalTime(MovableCameraClip clip)
     {
-        Rig offset = clip.anchorOffset();
+        float t = (float) (this.editor.getCursor() - clip.tick.get());
 
-        if (clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
-        {
-            Replay replay = this.boundReplay(this.editor.getFilm(), clip.anchorEntity.get());
-
-            if (replay != null)
-            {
-                Rig frame = MovableCameraClip.replayEntityFrame(replay, this.editor.getCursor(), clip.followPitch.get());
-
-                return RigMath.compose(frame, offset);
-            }
-        }
-
-        return offset;
+        return Math.max(0F, Math.min(t, Math.max(0, clip.duration.get())));
     }
 
-    private static void setAnchorValues(MovableCameraClip clip, Rig rig)
+    /** Frame lookup backed by replay curves at the given clip-local time. */
+    private MovableCameraClip.FrameLookup curveFramesAt(MovableCameraClip clip, float localTime)
     {
-        clip.anchorPos.set(new Point(rig.x, rig.y, rig.z));
-        clip.anchorYaw.set(rig.yaw);
-        clip.anchorPitch.set(rig.pitch);
-        clip.anchorRoll.set(rig.roll);
+        return MovableCameraClip.curveFrames(this.editor.getFilm(), clip.tick.get() + localTime);
     }
 
     /**
-     * Re-roots a character-referenced layer on {@code entityId} while keeping its world anchor pose
-     * at the cursor tick: {@code O_new = E_new(t)^-1 o A_world(t)}. This is the no-jump conversion
-     * from world mode to character reference and the no-jump way to re-shoot the same framing with
-     * another character.
+     * Re-roots the base binding on {@code entityId} while keeping its world anchor pose at the
+     * cursor tick. Delegates to the shared no-jump character conversion on the clip.
      */
     private void rebindToCharacter(String entityId)
     {
         MovableCameraClip clip = (MovableCameraClip) this.clip;
         Film film = this.editor.getFilm();
-        Replay target = this.boundReplay(film, entityId);
 
-        if (target == null)
+        if (this.boundReplay(film, entityId) == null
+            || !clip.rebindBaseToCharacter(entityId, this.curveFramesAt(clip, this.cursorLocalTime(clip)), clip.followPitch.get()))
         {
             this.notify(MCKeys.MSG_ENTITY_MISSING.get(), true);
-
-            return;
         }
-
-        Rig worldBefore = this.anchorWorldAtCursor(clip);
-        Rig frame = MovableCameraClip.replayEntityFrame(target, this.editor.getCursor(), clip.followPitch.get());
-        Rig offset = RigMath.relative(frame, worldBefore);
-
-        BaseValue.edit(clip, (c) ->
-        {
-            clip.anchorMode.set(MovableCameraClip.ANCHOR_ENTITY);
-            clip.anchorEntity.set(entityId);
-            clip.anchorSlot.set(0);
-            setAnchorValues(clip, offset);
-        });
     }
 
     /**
@@ -667,13 +635,14 @@ public class UIMovableCameraClip extends UIKeyframeClip
         }
         else
         {
-            Rig worldAtCursor = this.anchorWorldAtCursor(clip);
+            float localTime = this.cursorLocalTime(clip);
+            Rig worldAtCursor = clip.anchorWorldAt(localTime, false, this.curveFramesAt(clip, localTime));
 
             BaseValue.edit(clip, (c) ->
             {
                 clip.anchorMode.set(MovableCameraClip.ANCHOR_WORLD);
                 clip.anchorSlot.set(0);
-                setAnchorValues(clip, worldAtCursor);
+                clip.setBaseOffset(worldAtCursor);
             });
         }
 

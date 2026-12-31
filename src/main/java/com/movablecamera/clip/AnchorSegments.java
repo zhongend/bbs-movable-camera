@@ -92,10 +92,30 @@ public class AnchorSegments extends ValueList<AnchorSegment>
         return null;
     }
 
-    /** Removes every segment that starts exactly at {@code time}. */
+    /** Removes every segment that starts at {@code time}, notifying listeners with synced child ids. */
     public void removeAt(float time)
     {
+        boolean found = false;
+
+        for (AnchorSegment segment : this.list)
+        {
+            if (segment.start.get() == time)
+            {
+                found = true;
+
+                break;
+            }
+        }
+
+        if (!found)
+        {
+            return;
+        }
+
+        this.preNotify();
         this.list.removeIf((segment) -> segment.start.get() == time);
+        this.sync();
+        this.postNotify();
     }
 
     public void clearSegments()

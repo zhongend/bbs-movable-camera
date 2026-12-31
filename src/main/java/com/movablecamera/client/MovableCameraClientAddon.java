@@ -11,6 +11,10 @@ import mchorse.bbs_mod.api.client.events.RegisterFilmToolsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterL10nEvent;
 import mchorse.bbs_mod.api.events.RegisterCameraClipsEvent;
 import mchorse.bbs_mod.camera.clips.ClipFactoryData;
+import mchorse.bbs_mod.ui.dashboard.UIDashboard;
+import mchorse.bbs_mod.ui.film.UIFilmPanel;
+import mchorse.bbs_mod.ui.framework.UIBaseMenu;
+import mchorse.bbs_mod.ui.framework.UIScreen;
 import mchorse.bbs_mod.resources.Link;
 import mchorse.bbs_mod.ui.utils.icons.Icons;
 import org.slf4j.Logger;
@@ -23,6 +27,27 @@ import org.slf4j.LoggerFactory;
 public class MovableCameraClientAddon implements BBSAddonMod
 {
     public static final Logger LOGGER = LoggerFactory.getLogger("movablecamera");
+
+    public MovableCameraClientAddon()
+    {
+        /* Give BBS's default fromCamera(Camera) access to the active film editor's live entities. */
+        MovableCameraClip.setLiveContextProvider(() ->
+        {
+            UIBaseMenu menu = UIScreen.getCurrentMenu();
+
+            if (!(menu instanceof UIDashboard dashboard))
+            {
+                return null;
+            }
+
+            if (!(dashboard.getPanels().panel instanceof UIFilmPanel panel) || panel.getRunner() == null)
+            {
+                return null;
+            }
+
+            return panel.getRunner().getContext();
+        });
+    }
 
     @Subscribe
     public void onL10n(RegisterL10nEvent event)

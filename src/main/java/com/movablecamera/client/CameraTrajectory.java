@@ -1,6 +1,7 @@
 package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.OverlayMath;
 import com.movablecamera.core.Rig;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
@@ -21,8 +22,6 @@ import java.util.TreeSet;
  */
 public final class CameraTrajectory
 {
-    private static final int MAX_SAMPLES = 200;
-
     private static final float[] PAST = {0.36F, 0.55F, 0.75F};
     private static final float[] FUTURE = {0.20F, 0.86F, 1.00F};
     private static final float[] START = {0.30F, 1.00F, 0.45F};
@@ -35,9 +34,14 @@ public final class CameraTrajectory
 
     public static void render(WorldRenderContext context, UIFilmPanel panel, MovableCameraClip clip, int cursorTick)
     {
+        if (panel == null || !AnchorGizmo.previewOverlaysAllowed(panel.getController(), panel))
+        {
+            return;
+        }
+
         Film film = panel.getData();
 
-        if (film == null || clip == null || !clip.showPath.get())
+        if (film == null || clip == null || !OverlayMath.showPath(true, clip.showPath.get()))
         {
             return;
         }

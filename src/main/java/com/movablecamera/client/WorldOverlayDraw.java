@@ -1,5 +1,6 @@
 package com.movablecamera.client;
 
+import com.movablecamera.core.OverlayMath;
 import com.mojang.blaze3d.systems.RenderSystem;
 import mchorse.bbs_mod.camera.Camera;
 import mchorse.bbs_mod.graphics.Draw;
@@ -94,7 +95,7 @@ public final class WorldOverlayDraw
         /** View-space depth (distance along the view axis) of a camera-relative point. */
         private double depthOf(double rx, double ry, double rz)
         {
-            return -(this.view.m20() * rx + this.view.m21() * ry + this.view.m22() * rz);
+            return OverlayMath.viewDepth(this.view.m02(), this.view.m12(), this.view.m22(), rx, ry, rz);
         }
 
         private void begin()

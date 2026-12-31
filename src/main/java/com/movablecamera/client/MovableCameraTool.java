@@ -1,6 +1,7 @@
 package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.OverlayMath;
 import mchorse.bbs_mod.api.client.editor.FilmEditorTool;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.film.controller.UIFilmController;
@@ -70,21 +71,17 @@ public class MovableCameraTool extends FilmEditorTool
     @Override
     public boolean click(UIContext context)
     {
-        /* Gizmo handles first: they live inside the preview area, the button in its corner. */
-        if (this.gizmo.click(context))
+        /* The button is a screen-space control: test it before depth-less gizmo axes so an axis
+         * passing behind the button never steals its click. */
+        if (OverlayMath.buttonClickFirst(context.mouseButton, this.layoutButton() && this.button.isInside(context.mouseX, context.mouseY)))
         {
+            UIUtils.playClick();
+            UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(this.controller.panel, MovableCameraStore.get()), 580, 0.82F);
+
             return true;
         }
 
-        if (context.mouseButton != 0 || !this.layoutButton() || !this.button.isInside(context.mouseX, context.mouseY))
-        {
-            return false;
-        }
-
-        UIUtils.playClick();
-        UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(this.controller.panel, MovableCameraStore.get()), 580, 0.82F);
-
-        return true;
+        return this.gizmo.click(context);
     }
 
     @Override
@@ -116,9 +113,17 @@ public class MovableCameraTool extends FilmEditorTool
         }
 
         int cursor = this.controller.panel.getCursor();
+        boolean allowed = this.gizmo.overlaysAllowed();
 
-        CameraTrajectory.render(context, this.controller.panel, clip, cursor);
-        this.gizmo.render(context, clip);
+        if (OverlayMath.showPath(allowed, clip.showPath.get()))
+        {
+            CameraTrajectory.render(context, this.controller.panel, clip, cursor);
+        }
+
+        if (OverlayMath.showGizmo(allowed, clip.showGizmo.get()))
+        {
+            this.gizmo.render(context, clip);
+        }
     }
 
     @Override
