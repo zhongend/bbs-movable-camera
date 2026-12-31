@@ -18,7 +18,6 @@ import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.settings.values.base.BaseValue;
 import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
 import mchorse.bbs_mod.ui.film.UIClipsPanel;
-import mchorse.bbs_mod.ui.film.controller.UIFilmController;
 import mchorse.bbs_mod.ui.film.clips.UIKeyframeClip;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.elements.UISection;
@@ -29,7 +28,6 @@ import mchorse.bbs_mod.ui.framework.elements.input.UITrackpad;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIListOverlayPanel;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
 import mchorse.bbs_mod.ui.utils.UI;
-import mchorse.bbs_mod.ui.utils.UIUtils;
 import mchorse.bbs_mod.utils.clips.ClipContext;
 
 import java.util.ArrayList;
@@ -51,10 +49,6 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIButton entityButton;
     private UIToggle followPitch;
     private UIButton rebaseButton;
-    private UIButton presetBrowserButton;
-    private UIButton presetCaptureButton;
-    private UIButton calibrationButton;
-    private UIButton viewModeButton;
     private UIButton resetButton;
     private UIToggle showPathToggle;
     private UIToggle showGizmoToggle;
@@ -134,11 +128,6 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.resetButton = new UIButton(MCKeys.BTN_RESET, (b) -> this.resetAnchor());
         this.resetButton.tooltip(MCKeys.BTN_RESET_TOOLTIP);
 
-        /* Layer preset actions sit with this layer's own controls, not over the 3D preview. */
-        this.presetBrowserButton = new UIButton(MCKeys.TOOL_BUTTON, (b) -> this.openPresetBrowser());
-        this.presetCaptureButton = new UIButton(MCKeys.BROWSE_CAPTURE_CAMERA, (b) -> this.captureLayerToPreset());
-        this.presetCaptureButton.tooltip(MCKeys.BROWSE_CAPTURE_CAMERA_TOOLTIP);
-
         /* Preview visualization toggles (stored on the clip, so they travel with it). */
         this.showPathToggle = this.toggle(MCKeys.SHOW_PATH, clip.showPath);
         this.showPathToggle.tooltip(MCKeys.SHOW_PATH_TOOLTIP);
@@ -152,12 +141,6 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
 
-        this.calibrationButton = new UIButton(MCKeys.CAL_OPEN_FROM_LAYER, (b) -> this.openCalibration());
-        this.calibrationButton.tooltip(MCKeys.CAL_OPEN_FROM_LAYER_TIP);
-
-        this.viewModeButton = new UIButton(MCKeys.VIEW_SWITCH_TO_ORBIT, (b) -> this.toggleLensOrbitView());
-        this.viewModeButton.tooltip(MCKeys.VIEW_SWITCH_TOOLTIP);
-
         return this.section(
             MCKeys.SECTION_ANCHOR,
             this.mode,
@@ -167,9 +150,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
             UI.row(yaw, pitch, roll),
             UI.row(this.rebaseButton, this.resetButton),
             this.showPathToggle,
-            this.showGizmoToggle,
-            UI.row(this.calibrationButton, this.viewModeButton),
-            UI.row(this.presetBrowserButton, this.presetCaptureButton)
+            this.showGizmoToggle
         );
     }
 
@@ -298,7 +279,6 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.entityButton.setVisible(entityMode);
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
-        this.updateViewModeButton();
 
         this.refreshSwitchRows();
     }
@@ -581,104 +561,6 @@ public class UIMovableCameraClip extends UIKeyframeClip
         {
             context.notifySuccess(IKey.constant(key));
         }
-    }
-
-    private mchorse.bbs_mod.ui.film.UIFilmPanel filmPanel()
-    {
-        return this.editor instanceof UIClipsPanel panel ? panel.filmPanel : null;
-    }
-
-    /** Opens the preset browser from the layer's own button row (replaces the old preview button). */
-    private void openPresetBrowser()
-    {
-        mchorse.bbs_mod.ui.film.UIFilmPanel filmPanel = this.filmPanel();
-        UIContext context = this.getContext();
-
-        if (filmPanel != null && context != null)
-        {
-            UIUtils.playClick();
-            UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(filmPanel, MovableCameraStore.get()), 660, 0.86F);
-        }
-    }
-
-    private void openCalibration()
-    {
-        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
-        UIContext context = this.getContext();
-
-        if (panel != null && context != null)
-        {
-            UIUtils.playClick();
-            UIOverlay.addOverlay(context, new UICalibrationOverlay(panel, (MovableCameraClip) this.clip), 580, 0.86F);
-        }
-    }
-
-    private void updateViewModeButton()
-    {
-        if (this.viewModeButton == null)
-        {
-            return;
-        }
-
-        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
-        boolean lens = panel == null || panel.getController().getPovMode() == UIFilmController.CAMERA_MODE_CAMERA;
-
-        this.viewModeButton.label = IKey.constant((lens ? MCKeys.VIEW_SWITCH_TO_ORBIT : MCKeys.VIEW_SWITCH_TO_LENS).get());
-    }
-
-    /** Switches between lens view (layer drives screen) and orbit view (external inspection + gizmo). */
-    private void toggleLensOrbitView()
-    {
-        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
-
-        if (panel == null || panel.getController() == null)
-        {
-            return;
-        }
-
-        panel.setFlight(false);
-
-        int pov = panel.getController().getPovMode();
-        int target = pov == UIFilmController.CAMERA_MODE_CAMERA ? UIFilmController.CAMERA_MODE_ORBIT : UIFilmController.CAMERA_MODE_CAMERA;
-
-        panel.getController().setPov(target);
-        this.updateViewModeButton();
-    }
-
-    /** One-click capture of this layer into the preset library with the shared bundling rule. */
-    private void captureLayerToPreset()
-    {
-        MovableCameraClip clip = (MovableCameraClip) this.clip;
-        Film film = this.editor.getFilm();
-
-        if (film == null || clip == null)
-        {
-            this.notify(MCKeys.BROWSE_CAPTURE_NEED_CLIP.get(), true);
-
-            return;
-        }
-
-        PresetEntry entry;
-
-        try
-        {
-            entry = PresetUi.captureAndStore(MovableCameraStore.get(), film, clip);
-        }
-        catch (Exception e)
-        {
-            PresetUi.notify(this.getContext(), true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + e.getMessage());
-
-            return;
-        }
-
-        if (entry == null)
-        {
-            this.notify(MCKeys.MSG_STORE_ERROR.get(), true);
-
-            return;
-        }
-
-        this.notify(MCKeys.BROWSE_CAPTURED.get(), false);
     }
 
     /**

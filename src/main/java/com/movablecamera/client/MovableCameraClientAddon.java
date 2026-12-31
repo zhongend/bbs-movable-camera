@@ -2,21 +2,24 @@ package com.movablecamera.client;
 
 import com.movablecamera.MovableCameraAddon;
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.preset.PresetLibraryValue;
 import mchorse.bbs_mod.api.BBSAddonMod;
 import mchorse.bbs_mod.api.Subscribe;
 import mchorse.bbs_mod.api.client.events.BBSClientReadyEvent;
 import mchorse.bbs_mod.api.client.events.RegisterClipPanelsEvent;
-import mchorse.bbs_mod.api.client.events.RegisterDashboardPanelsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterFilmToolsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterL10nEvent;
-import mchorse.bbs_mod.ui.dashboard.UIDashboard;
+import mchorse.bbs_mod.api.client.events.RegisterPreviewOverlaysEvent;
+import mchorse.bbs_mod.api.client.events.RegisterValueWidgetsEvent;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIBaseMenu;
 import mchorse.bbs_mod.ui.framework.UIScreen;
 import mchorse.bbs_mod.resources.Link;
-import mchorse.bbs_mod.ui.utils.icons.Icons;
+import mchorse.bbs_mod.ui.framework.elements.UIElement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
 
 /**
  * Client entry point. Everything that touches BBS client classes is wired here so the dedicated
@@ -33,7 +36,7 @@ public class MovableCameraClientAddon implements BBSAddonMod
         {
             UIBaseMenu menu = UIScreen.getCurrentMenu();
 
-            if (!(menu instanceof UIDashboard dashboard))
+            if (!(menu instanceof mchorse.bbs_mod.ui.dashboard.UIDashboard dashboard))
             {
                 return null;
             }
@@ -52,8 +55,8 @@ public class MovableCameraClientAddon implements BBSAddonMod
     {
         /* Only languages we actually ship files for; other languages fall back to en_us. */
         event.l10n.register((lang) -> ("en_us".equals(lang) || "zh_cn".equals(lang))
-            ? java.util.Collections.singletonList(new Link(MovableCameraAddon.MOD_ID, "lang/" + lang + ".json"))
-            : java.util.Collections.emptyList());
+            ? Collections.singletonList(new Link(MovableCameraAddon.MOD_ID, "lang/" + lang + ".json"))
+            : Collections.emptyList());
     }
 
     @Subscribe
@@ -61,6 +64,7 @@ public class MovableCameraClientAddon implements BBSAddonMod
     {
         /* Touch the store early so its folders exist before the first capture. */
         MovableCameraStore.get();
+        PresetSettingsLabels.warmUp();
         LOGGER.info("Movable Camera Layer ready ({} presets in library).", MovableCameraStore.get().size());
     }
 
@@ -71,17 +75,25 @@ public class MovableCameraClientAddon implements BBSAddonMod
         event.register(MovableCameraClip.class, (clip, delegate) -> new UIMovableCameraClip(clip, delegate));
     }
 
-    /** Adds the floating "presets" button to the film editor preview. */
+    /** Registers the preview tool: layer gizmo/trajectory normally, placement-stage gizmo while placing. */
     @Subscribe
     public void onFilmTools(RegisterFilmToolsEvent event)
     {
         event.register(MovableCameraTool::new);
     }
 
-    /** Adds the addon's own preset library manager to the dashboard taskbar. */
+    /** Renders the embedded preset library widget inside our BBS settings section. */
     @Subscribe
-    public void onDashboardPanels(RegisterDashboardPanelsEvent event)
+    public void onValueWidgets(RegisterValueWidgetsEvent event)
     {
-        event.dashboard.getPanels().registerPanel(new UIPresetManagerPanel(event.dashboard, MovableCameraStore.get()), MCKeys.MANAGER_TITLE, Icons.CAMERA);
+        event.register(PresetLibraryValue.class, (value, element) ->
+            Collections.<UIElement>singletonList(new UIPresetLibrarySettingsView()));
+    }
+
+    /** Adds the non-modal Cities: Skylines placement HUD layer over every film preview. */
+    @Subscribe
+    public void onPreviewOverlays(RegisterPreviewOverlaysEvent event)
+    {
+        event.register(PlacementOverlayElement::new);
     }
 }

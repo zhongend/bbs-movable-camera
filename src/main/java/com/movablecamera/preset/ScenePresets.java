@@ -502,38 +502,65 @@ public final class ScenePresets
         return map;
     }
 
-    private static void applyScene(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, ApplyResult result)
+    /**
+     * Pure data-tree transformation of bundled replays for placement/apply at {@code placement} and
+     * start tick {@code tick}: spatial translation, tick shift (keyframes, loops, properties, actions)
+     * and normalized categories. Shared by the placement preview and the real apply so what you
+     * position on screen is byte-for-byte what gets loaded on confirm.
+     */
+    public static List<MapType> prepareReplays(MapType payload, Vec3 placement, int tick)
     {
-        ListType replayList = payload.getList("replays");
-        ListType cameraList = payload.getList("cameras");
-        List<String> createdIds = new ArrayList<>();
+        List<MapType> out = new ArrayList<>();
 
+        if (payload == null || !payload.has("replays", BaseType.TYPE_LIST))
+        {
+            return out;
+        }
+
+        Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
+        ListType replayList = payload.getList("replays");
         float originTick = payload.has("time_origin") && payload.get("time_origin").isNumeric()
             ? payload.getFloat("time_origin")
             : packageTimeOrigin(replayList);
         float timeShift = (float) tick - originTick;
 
-        for (int i = 0; i < replayList.size(); i++)
+        for (BaseType type : replayList)
         {
-            BaseType type = replayList.get(i);
+            if (!type.isMap())
+            {
+                throw new IllegalArgumentException("Scene preset contains a malformed character entry.");
+            }
+
             MapType data = (MapType) type.copy();
 
-            shiftReplayMap(data, placement.x, placement.y, placement.z);
+            shiftReplayMap(data, safePlacement.x, safePlacement.y, safePlacement.z);
 
             if (timeShift != 0F)
             {
                 shiftReplayTimeMap(data, timeShift);
             }
 
-            String category = Replay.normalizeCategory(data.getString("category", ""));
+            data.putString("category", Replay.normalizeCategory(data.getString("category", "")));
+            out.add(data);
+        }
 
-            data.putString("category", category);
+        return out;
+    }
 
+    private static void applyScene(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, ApplyResult result)
+    {
+        ListType cameraList = payload.getList("cameras");
+        List<String> createdIds = new ArrayList<>();
+
+        for (MapType data : prepareReplays(payload, placement, tick))
+        {
             Replay replay = film.replays.addReplay();
 
             replay.fromData(data);
 
-            if (!category.isEmpty())
+            String category = replay.category.get();
+
+            if (category != null && !category.isEmpty())
             {
                 film.replayCategories.ensure(category);
             }

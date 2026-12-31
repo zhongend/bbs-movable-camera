@@ -131,13 +131,13 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.statusLine1.relative(this.right).x(0).y(1F, -80).w(1F).h(15);
         this.statusLine2.relative(this.right).x(0).y(1F, -64).w(1F).h(14);
 
-        this.applyButton = new UIButton(MCKeys.BROWSE_APPLY, (b) -> this.applySelected(false));
+        this.applyButton = new UIButton(MCKeys.BROWSE_PLACE_APPLY, (b) -> this.applySelected(false));
         this.applyButton.color(0x2f7d4f, 0x3c9963);
-        this.applyButton.tooltip(MCKeys.BROWSE_APPLY_TOOLTIP);
+        this.applyButton.tooltip(MCKeys.BROWSE_PLACE_APPLY_TIP);
 
-        this.applyCalibrateButton = new UIButton(MCKeys.BROWSE_APPLY_CAL, (b) -> this.applySelected(true));
+        this.applyCalibrateButton = new UIButton(MCKeys.BROWSE_PLACE_CALIB, (b) -> this.applySelected(true));
         this.applyCalibrateButton.color(0x2c5d7d, 0x38769e);
-        this.applyCalibrateButton.tooltip(MCKeys.BROWSE_APPLY_CAL_TIP);
+        this.applyCalibrateButton.tooltip(MCKeys.BROWSE_PLACE_CALIB_TIP);
 
         UIElement primaryRow = UI.row(5, 0, 22, this.applyButton, this.applyCalibrateButton);
 
@@ -778,32 +778,23 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
         try
         {
-            PresetUi.ApplyOptions options = new PresetUi.ApplyOptions();
+            UIFilmPanel panel = this.filmPanel;
+            String targetId = this.targetEntityId;
+            Vec3 placement = new Vec3(this.placeX, this.placeY, this.placeZ);
+            boolean autoPlay = !andCalibrate && this.autoPlay;
 
-            options.placement = new Vec3(this.placeX, this.placeY, this.placeZ);
-            options.tick = Math.max(0, this.filmPanel.getCursor());
-            options.targetEntityId = this.targetEntityId;
-            options.autoPlay = andCalibrate ? false : this.autoPlay;
-            options.switchToCameraPov = true;
+            /* Close browser first, ensure film editor is active, then open non-committal placement stage. */
+            this.close();
 
-            PresetUi.ApplyOutcome outcome = PresetUi.applyWithOptions(this.filmPanel, entry, options);
-
-            this.store.touch(entry.id);
-
-            String summary = PresetUi.formatApplySummary(entry, outcome);
-
-            PresetUi.notify(context, false, summary);
-
-            if (andCalibrate && outcome.mainClip != null)
+            if (panel.dashboard != null && panel.dashboard.getPanels().panel != panel)
             {
-                /* Close this modal first so the calibration overlay is not stacked over a blocking window. */
-                this.close();
-                UIOverlay.addOverlay(context, new UICalibrationOverlay(this.filmPanel, outcome.mainClip), 580, 0.86F);
-
-                return;
+                panel.dashboard.setPanel(panel);
             }
 
-            this.close();
+            PlacementStage stage = PlacementStage.start(panel, entry, targetId, placement);
+
+            stage.autoPlayOnConfirm = autoPlay;
+            stage.setCalibrateAfterConfirm(andCalibrate);
         }
         catch (Exception e)
         {

@@ -27,30 +27,72 @@ public class MovableCameraTool extends FilmEditorTool
     @Override
     public boolean click(UIContext context)
     {
+        if (PlacementStage.isActive())
+        {
+            return PlacementStage.get().handleToolClick(context);
+        }
+
         return this.gizmo.click(context);
     }
 
     @Override
     public boolean release(UIContext context)
     {
+        if (PlacementStage.isActive())
+        {
+            return PlacementStage.get().handleToolRelease(context);
+        }
+
         return this.gizmo.release(context);
+    }
+
+    @Override
+    public boolean key(UIContext context)
+    {
+        if (PlacementStage.isActive())
+        {
+            return PlacementStage.get().handleToolKey(context);
+        }
+
+        return false;
     }
 
     @Override
     public void updateTool(UIContext context)
     {
+        if (PlacementStage.isActive())
+        {
+            this.gizmo.cancel();
+            PlacementStage stage = PlacementStage.get();
+
+            if (stage.filmPanel.preview != null && stage.filmPanel.preview.getViewport() != null)
+            {
+                stage.update(context, stage.filmPanel.preview.getViewport());
+            }
+
+            return;
+        }
+
         this.gizmo.update(context);
     }
 
     @Override
     public void stopTool()
     {
+        PlacementStage.cancelCurrent(false);
         this.gizmo.cancel();
     }
 
     @Override
     public void renderTool(WorldRenderContext context)
     {
+        if (PlacementStage.isActive())
+        {
+            PlacementStage.get().renderWorld(context);
+
+            return;
+        }
+
         MovableCameraClip clip = this.gizmo.activeClip();
 
         if (clip == null)

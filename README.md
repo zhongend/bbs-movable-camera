@@ -2,7 +2,7 @@
 
 一个 BBS Mod（Minecraft 1.20.1，BBS 2.7）插件：新增一种**可以整体移动、旋转、可以绑定到「随预设一起打包的角色」**的相机图层，以及一套**插件自带的、跨存档可用的预设库（相机预设 / 角色镜头组 / 角色预设）**。
 
-- 构建产物：`build/libs/bbs-movable-camera-1.4.0.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1；请删除旧的 1.2.x / 1.3.x jar，避免两个版本同时加载）
+- 构建产物：`build/libs/bbs-movable-camera-1.5.0.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1；请删除旧的 1.4.x 及更早版本 jar，避免两个版本同时加载）
 - 参考源码：`../reference/bbs-fs`（master / 1.20.4）与 `../reference/bbs-fs-1.20.1`（编译对齐的 1.20.1 分支）
 - 仅使用 BBS 官方插件 API（`RegisterCameraClipsEvent`、`RegisterClipPanelsEvent`、`RegisterFilmToolsEvent`、`RegisterDashboardPanelsEvent`、`RegisterL10nEvent` 等），**没有修改 BBS 本身**。
 
@@ -24,6 +24,43 @@
 > - **3D 空间操纵器**：选中可移动相机图层后，预览视口中图层根节点（当前游标处的活动锚点）显示 Blender 风格的三轴箭头 + 三轴旋转环；直接拖动即可整体移动/旋转图层（或当前切换段），无需手输坐标。三轴移动用「鼠标射线与轴线的最近点」求解，三轴旋转用屏幕角度累积（可连续多圈），在实体参考模式下会自动换算回角色坐标系偏移。
 > - **相机轨迹可视化**：在 3D 视口绘制采样轨迹（过去/未来双色）、每个关键帧位置（黄）、起点（绿）、终点（红）与当前游标处相机位置（洋红）；移动/旋转图层、拖动操纵器、编辑绑定切换时实时更新。
 > - **预设依赖检查**：导入/应用/手动检查时分析角色数据、形态类型、模型及模型内部引用的贴图/声音/视频等资源与角色绑定槽位；缺失时弹出报告，逐项「重新绑定…」（替换资源链接，模型内部缺失则改绑模型）或为失效绑定选择新的打包角色槽位，也可选择「仍然应用」。
+
+---
+
+## v1.5 重大交互重构：城市天际线式放置舞台 + 预设栏迁入 BBS 设置
+
+### 1. 第一性原理：把「挑选预设」与「提交到影片」彻底分开
+
+预设的本质是「一组带相对关系的角色回放轨道 + 相机轨迹」。加载预设时，用户在拍的是当前手里的片子，贸然把整包角色和相机写进 `film` 再事后撤销/挪动既污染撤销栈又触发服务端同步。因此 v1.5 把加载拆成两个阶段：
+
+1. **非提交放置阶段（Placement Stage）**：确认前**绝不修改目标影片的任何数据**（`film.replays` 与 `film.camera` 一个字节不动，不进撤销栈、不触发服务端 `RESTART`）。
+2. **确认提交阶段（Confirm）**：只有点击 **「确认加载到影片」**（或回车，输入框内回车除外）才真正调用 v1.4 已验证的 `PresetUi.applyWithOptions` 写入影片（图层置顶、镜头视角、重建实体、一次 Ctrl+Z 完整撤销）；点击 **「取消（不加载）」**（或 `Esc`）直接销毁临时预览，影片保持原样。
+
+### 2. 预设栏的新家：BBS 设置里的独立一栏（下部栏已全部移除）
+
+- **移除了 Dashboard 下部任务栏的预设库面板**：删除了 `RegisterDashboardPanelsEvent` 面板注册与旧 `UIPresetManagerPanel` 类（代码引用全仓为 0），任务栏不再多出本插件面板。
+- **移除了图层属性面板下部的预设调整按钮两排**：`UIMovableCameraClip` 锚点分组底部的「镜头与校准 / 视角切换 / 镜头预设 / 保存预设」两排按钮已移除，只保留图层自身的锚点、参考模式、轨迹/操纵器开关属性。
+- **新增 BBS 官方设置模块**：通过官方 `RegisterSettingsEvent`（公共 `bbs-addon` 订阅，时机在事件发出前）注册独立的 `movablecamera` 设置模块（设置图标栏相机图标，悬停「可移动相机预设库」）。左侧单独开两栏：
+  - **「预设库」栏（核心）**：通过官方 `RegisterValueWidgetsEvent` 自定义设置控件类型 `PresetLibraryValue`，把完整的预设库控件直接嵌入 BBS 设置右侧页面：搜索、短类型过滤、收藏过滤、两行卡片列表（原地高亮）、预检与统计行、**「放置预览加载…」**、**「大窗管理」**（打开宽幅预设浏览器，其加载按钮也统一走放置舞台）、保存当前图层/打包角色、名称保存、导入/BBS 导入/导出、副本/依赖/删除、**「校准当前选中图层」** 与底部两行常驻状态反馈。
+  - **「放置与镜头」参数栏**：用 BBS 原生设置项并持久化到 BBS 设置目录的 `movablecamera.json`：确认加载后自动播放（默认开）、前方默认放置距离（默认 4 格）、鸟瞰视角俯角（默认 55°）、鸟瞰观察距离倍率（默认 1.0）、移动网格吸附步长（默认 0.25 格，设 0 关闭吸附自由微调）、捕获默认分类。
+- **怎么打开这一栏**：在 BBS 面板（影片编辑器）按 **`Ctrl+Alt+S`**（BBS 自带「打开设置」快捷键，可改绑）或点右上角齿轮 → 在设置图标栏选相机图标 **「可移动相机预设库」** → 左侧选 **「预设库」** 一栏。也可以在代码里通过 `PresetLibrarySettingsOpener.openLibrarySection(context)` 直达该栏。
+
+### 3. 城市天际线式放置控制界面：操作流程与交互
+
+1. 在 BBS 设置「预设库」栏（或宽幅浏览器）选中预设 → 点 **「放置预览加载…」**（旧版未打包角色预设会先让你选目标回放再进入；依赖缺失先弹依赖修复报告）。
+2. 自动关闭设置/浏览器浮层并切到影片编辑器（若还没打开任何影片，会明确提示并带你跳到「影片」面板先打开影片），随后进入放置预览态：
+   - **鸟瞰视角（priority 500 的独立相机控制器）**：围绕整组内容中心斜俯看场景（默认俯角 55°，初始距离按角色与相机轨迹包围半径自适应），遮挡一切下层控制器干扰；退出时从全局 `CameraController` 移除即自动恢复原控制器与视角。
+   - **看到的东西**：
+     - **待放置角色模型**：临时独立 `previewFilm` + `StageFilmController`（`BaseFilmController` 子类，注册到 `BBSModClient.getFilms()` 走 BBS 原生每帧渲染）绘制 `StubEntity` 角色模型；`getActors()` 返回 `null`（**绝不驱动服务端演员实体**），且只跑关键帧姿态不跑 `applyClientActions`（预览过程不放声音/粒子/命令等副作用）。预览与真实落地共用 `ScenePresets.prepareReplays` 同一份纯数据变换，角色出现在哪、何时动，确认后就出现在哪、何时动。
+     - **待放置镜头轨迹与朝向**：在 3D 世界通道画出每台相机的彩色轨迹线、绿起点/红终点、当前预览时刻白色相机位置块与朝向射线，方便从天上直接看镜头走位与构图方向。
+     - **整体移动 Gizmo**：位于整组几何中心的红 X / 绿 Y / 蓝 Z 三轴箭头 + 黄色地面水平菱形框与中心方块。
+3. **整体移动与视角操作**：
+   - 拖动三轴箭头沿世界 X/Y/Z 平移；拖动黄色中心块/地面菱形在 **XZ 水平面**整体平移（射线与水平面求交求解）；按设置步长网格吸附。所有被放置角色模型与所有相机预览轨迹同步加上同一个位移增量（数学上角色帧与镜头世界位姿严格锁定，已有任意旋转组合下的 `kernelTest` 证明）。
+   - 也可在卡片顶部 `X / Y / Z` 数字框直接输入放置点坐标；点 `玩家位置`、`镜头前方`（沿当前观察方向前方 4 格并自动贴地）、`贴地 Y`（向下射线碰撞面）、`重置位置`。
+   - 视角：**右键拖动**旋转方位与俯角、**中键拖动**平移鸟瞰视野中心、**滚轮**缩放距离；`俯视/斜视` 在 86° 正上方俯视与默认斜俯视间切换，`视角回中` 把视线拉回组中心，`适配视野` 恢复最佳全景距离。
+   - 预览动画 `暂停动画 / 播放动画`：让待放置角色按真实轨道动起来，同时当前时刻镜头标记沿轨迹移动，用来检查角色与镜头节奏是否配合。
+4. **落地或退出**：点 **`确认加载到影片`**（或回车）→ 先移除全部临时预览模型与鸟瞰控制器 → 把最终 `placement` 写入影片并走完整后置生命周期 → 可选打开校准。点 **`取消（不加载）`**（或 `Esc`）→ 立即销毁预览模型并恢复原相机控制器，**目标影片 0 改动、撤销栈 0 记录**。若放置中途关闭 BBS 界面、切换了影片或卸载世界，每帧安全护栏会自动静默清理临时预览，绝不留孤儿模型或残留相机控制器。
+5. **输入路由可靠性**：放置阶段的鼠标按下/松开与 `Esc` 统一走 `MovableCameraTool`（`FilmEditorTool` 钩子在 `UIFilmController` 里排最前，先于 BBS 的人物拾取与自带 gizmo）——HUD 卡片内点击显式转交卡片子控件（按钮与滑条正常响应），卡片外点击交给 Gizmo/视角拖拽，统一消费以阻断底层拾取抢鼠标。滚轮由预览子层原生接收缩放镜头视角。同时自审修掉了「已在 Dashboard 时重复调用 `UIScreen.open` 导致重开整个 Dashboard」的隐患（只在当前菜单不是该 Dashboard 时才打开）。
 
 ---
 
@@ -327,30 +364,32 @@ W(t) = Ref(t) ∘ A ∘ L(t)
 
 ```
 movable-camera/
-  build.gradle / gradle.properties / settings.gradle   Fabric Loom 1.15，MC 1.20.1，BBS 2.7-1.20.1（mod_version=1.4.0）
+  build.gradle / gradle.properties / settings.gradle   Fabric Loom 1.15，MC 1.20.1，BBS 2.7-1.20.1（mod_version=1.5.0）
   src/main/java/com/movablecamera/
-    MovableCameraAddon.java          公共入口（bbs-addon）：注册相机图层类型（RegisterCameraClipsEvent）
+    MovableCameraAddon.java          公共入口（bbs-addon）：注册图层类型 + RegisterSettingsEvent 注册 BBS 设置模块
     core/                            纯 Java 内核（零 BBS/MC 依赖，kernelTest 直接测）
-      Vec3.java  Rig.java  RigMath.java  CurveFit.java  OverlayMath.java
-      LensCalibration.java           校准问题码/严重度/计划、运动跨度、SO(3) 夹角、unwrapAngleNear、目标/不变量复测
+      Vec3.java  Rig.java  RigMath.java  CurveFit.java  OverlayMath.java  LensCalibration.java
+      PlacementMath.java             放置数学：射线-轴参数、水平面交点、网格吸附、鸟瞰位姿、HUD 矩形与整组包围半径
     clip/
       MovableCameraClip.java         图层 Clip（本地键 + 锚点/角色参考 + 时间表；curveFirstLookup 统一曲线参考帧）
       AnchorSegment.java  AnchorSegments.java   动态绑定切换段与时间表（preNotify 在删改之前）
       LensCalibrator.java            校准适配执行器（注入容器/角色曲线/时间跨度/平移器；前置拒绝 + 闭环复测 + 幂等）
     preset/
-      PresetKind.java  PresetEntry.java  ScenePresets.java  PresetStore.java
-      PresetPrecheck.java            零 IO 纯数据预检（结构/legacy vs 槽位越界区分/静态轨迹/键数与时长）
-      PresetSort.java                四档排序（纯函数，不改原列表）
+      PresetKind.java  PresetEntry.java  ScenePresets.java（含 prepareReplays 预览/确认同源变换）  PresetStore.java
+      PresetPrecheck.java  PresetSort.java         零 IO 预检与四档排序
+      PresetLibraryValue.java  MovableCameraSettings.java   BBS 设置模块/栏位标记与持久化参数（双端安全）
       BbsReplayPresets.java  BbsClipPresets.java   BBS 原版回放/镜头预设互通
       PresetDependencies.java        依赖分析、重绑资源与改绑槽位
     client/                          客户端入口、UI 与 3D 渲染（bbs-client-addon）
-      MovableCameraClientAddon.java  注册 Clip 面板/预览工具/Dashboard 面板/语言与 fromCamera 上下文
-      MCKeys.java                    全部文案 key（315 个，zh_cn / en_us 同步）
-      UIMovableCameraClip.java       图层属性面板（锚点滑条兜底、校准入口、镜头/轨道视角切换、预设捕获与浏览）
-      PresetUi.java                  统一 applyWithOptions 生命周期、QueryFilter、放置默认值、分类选择器、异常格式化
-      PresetListRow.java             共用两行列表卡片（原地高亮更新）
-      UIPresetBrowserOverlay.java    编辑器内预设浏览器（44%/56% 比例布局、固定 CTA 与状态横幅、预检与自动播放开关）
-      UIPresetManagerPanel.java      Dashboard 预设库管理（固定双操作栏、草稿 dirty 保护、应用/校准/导入反馈）
+      MovableCameraClientAddon.java  注册 Clip 面板/工具/语言/设置控件（UIValueMap）/预览层（不再注册下部面板）
+      MCKeys.java  PresetSettingsLabels.java   全部文案 key（322 个，中英同步）与设置标签预热
+      UIMovableCameraClip.java       图层属性面板（锚点、角色参考、显示开关；底部无预设调整栏）
+      PresetUi.java  PresetListRow.java   确认后的 applyWithOptions 生命周期与共用两行卡片
+      PlacementStage.java            非提交放置舞台：临时 previewFilm/StageFilmController、鸟瞰相机、3D 平移 Gizmo、确认/取消
+      PlacementOverlayElement.java   预览上的非模态放置 HUD 卡片（设置 BBS 官方 RegisterPreviewOverlaysEvent）
+      UIPresetLibrarySettingsView.java      嵌入 BBS 设置「预设库」栏的完整预设库控件（RegisterValueWidgetsEvent）
+      PresetLibrarySettingsOpener.java      直达 BBS 设置本插件预设库栏的工具方法
+      UIPresetBrowserOverlay.java    大窗预设浏览/捕获（其加载按钮统一进入放置舞台确认后才写影片）
       UICalibrationOverlay.java      校准面板（固定顶部健康指标、问题卡列表、校准参数、固定底部按钮与复测结果）
       UISceneCaptureOverlay.java  UIDependencyOverlay.java  UISegmentEditOverlay.java
       MovableCameraTool.java  AnchorGizmo.java  CameraTrajectory.java  WorldOverlayDraw.java
@@ -359,8 +398,8 @@ movable-camera/
     fabric.mod.json
     assets/movablecamera/assets/lang/{zh_cn,en_us}.json
   src/test/java/com/movablecamera/
-    core/RigMathSelfTest.java        纯 Java 内核与 LensCalibration 自测（26 项）
-    preset/PresetStoreSelfTest.java  存储/载荷/重绑/容器仲裁/校准闭环自测（30 项，真实磁盘与真实 Clips 求值）
+    core/RigMathSelfTest.java        纯 Java 内核与 LensCalibration 自测（28 项）
+    preset/PresetStoreSelfTest.java  存储/载荷/重绑/容器仲裁/校准闭环自测（31 项，真实磁盘与真实 Clips 求值）
   tools/check_keys.py                校验 MCKeys 与两份语言文件完全同步且零未用键
 ```
 
@@ -372,10 +411,10 @@ movable-camera/
 
 ```bash
 export JAVA_HOME=/c/vf_work/setup/jdk-21.0.12.1+1
-./gradlew clean build storeTest   # clean + 编译 + remapJar + kernelTest(26) → build/libs/bbs-movable-camera-1.4.0.jar + storeTest(30)
-./gradlew kernelTest             # 纯 Java 定位内核 / OverlayMath / LensCalibration（26 项）
-./gradlew storeTest              # 存储/载荷/容器仲裁/校准闭环（30 项，真实磁盘 + 真实 Clips 求值路径）
-python tools/check_keys.py       # 校验 MCKeys 与 zh_cn/en_us 完全同步（315 个 key，missing/extra/unused 均为 0）
+./gradlew clean build storeTest   # clean + 编译 + remapJar + kernelTest(28) → build/libs/bbs-movable-camera-1.5.0.jar + storeTest(31)
+./gradlew kernelTest             # 纯 Java 定位内核 / OverlayMath / LensCalibration（28 项）
+./gradlew storeTest              # 存储/载荷/容器仲裁/校准闭环（31 项，真实磁盘 + 真实 Clips 求值路径）
+python tools/check_keys.py       # 校验 MCKeys 与 zh_cn/en_us 完全同步（322 个 key，missing/extra/unused 均为 0）
 ```
 
 若需严格保证构建缓存与临时文件全部在项目目录内（例如不允许写用户目录 `.gradle`），可额外设置：
@@ -445,14 +484,14 @@ python tools/check_keys.py       # 校验 MCKeys 与 zh_cn/en_us 完全同步（
 ## 6. 已验证 / 未验证（如实说明）
 
 **已验证（本机实际执行）：**
-- `./gradlew clean build` 与 `./gradlew build storeTest` 成功，产出 remap 后的插件 jar `build/libs/bbs-movable-camera-1.4.0.jar`（构建全程使用项目内隔离 `GRADLE_USER_HOME` 与 `build/tmp`）。
-- `RigMathSelfTest` **26/26** 通过：原 23 项几何/参考系/跨存档一致性/切换连续性/曲线细分测试（`allowOverlays` 门禁更新为镜头视角暂停可用）+ 新增 3 项 `LensCalibration` 测试（循环路径空间跨度与 SO(3) 极点夹角、10 类问题码与推荐计划安全边界、角度解绕与目标/不变量验证的反例拒绝含 NaN 与单点漂移）。
-- `PresetStoreSelfTest` **30/30** 通过：原 26 项全部回归通过 + 新增 4 组端到端测试：
+- `./gradlew clean build` 与 `./gradlew build storeTest` 成功，产出 remap 后的插件 jar `build/libs/bbs-movable-camera-1.5.0.jar`（构建全程使用项目内隔离 `GRADLE_USER_HOME` 与 `build/tmp`）。
+- `RigMathSelfTest` **28/28** 通过：v1.4 的 26 项全部保留通过 + v1.5 新增 2 项放置数学测试（射线-轴最近点、射线-地面交点、网格吸附、鸟瞰位姿直指目标与仰俯高度关系、HUD 卡片边界；任意旋转组合下整组平移 `delta` 时角色帧与镜头位姿严格同步锁定）。
+- `PresetStoreSelfTest` **31/31** 通过：v1.4 的 30 项全部回归通过 + v1.5 新增 1 组同源回放准备测试（`prepareReplays` 空间/时间/循环块平移正确且不修改源 payload）。既有覆盖范围包括：
   1. **真实容器仲裁测试**：在 layer 8 放置覆盖 0..200 帧的 `KeyframeClip` 模拟 BBS 默认 `IdleClip`，捕获禁用状态源图层并应用 → 新图层位于更高层且启用，用 `CameraClipContext` 遍历 `target.getClips(tick)` 逐层求值，多 tick（含小数 `transition`）画面位姿与期望预设轨迹精确一致（不是 555 的 IdleClip 常量位姿）；非重叠高层图层不虚增层号；部分通道为空的图层 `applyClip` 与轨迹公式逐点一致。
   2. 纯 Map 时间平移覆盖关键帧、属性轨道 `tracks[].channel`、动作片段 tick 与 `KeyframeLoop` 的 `start/source_end/end`；`packageTimeOrigin` 计入属性轨道与动作 tick、`packageMaxTick` 计入属性最大 tick；负平移动作 tick 收敛到 0、循环块不丢。
   3. 非 ASCII 文件名与内嵌 id 不一致文件在 `reload` 自愈迁移，多次 `save`/重载后目录中只有 1 个 `.json` 且 id 恒定；父分类子树过滤、根目录过滤、副本本地化后缀生效。
   4. `PresetPrecheck`（静态判定、场景槽位越界 vs 旧版未打包角色严格区分）与 `PresetSort` 排序（不改原列表）；`LensCalibrator` 完整闭环（禁用+高层遮挡+失效角色绑定检测 → 推荐校准修复并真实 `Clips` 求值确认镜头恢复运动 → 第二次运行 `changes` 为空幂等；锚点 XYZ 对齐残差 ≤ 1e-4；NaN 目标与角色帧缺失拒绝且零部分写入；角色坐标系内位置对齐残差达标；yaw 348°~352° 曲线上烘焙 6° 构图自动解绕为 ~366° 不转大圈；**加性图层烘焙构图自动关闭加性并经真实 `applyClip` 验证输出精确等于目标位姿**；角色时间错位检测与对齐幂等）。
-- `tools/check_keys.py`：`MCKeys` 与 `zh_cn.json` / `en_us.json` **315 个 key 完全对齐**（missing / extra / missing fields / unused fields 全为 0）。
+- `tools/check_keys.py`：`MCKeys` 与 `zh_cn.json` / `en_us.json` **322 个 key 完全对齐**（missing / extra / missing fields / unused fields 全为 0）。
 
 **未验证（本机没有可启动渲染的 Minecraft 游戏客户端）：**
 - 游戏内 UI 的真实像素渲染、字体宽度、不同 GUI 缩放（特别是 GUI scale auto=3 时 640×360 逻辑像素）下的滚动与点击手感、BBS 记住旧版窗口尺寸后的小窗体验（代码已做比例宽度与固定 CTA 防挤压，但未截图实测）。

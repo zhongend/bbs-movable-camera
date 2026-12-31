@@ -54,6 +54,7 @@ public final class PresetStoreSelfTest
         test("timeShiftMapAndOriginCoverLoopsPropertiesActions", PresetStoreSelfTest::timeShiftMapAndOriginCoverLoopsPropertiesActions);
         test("storeCanonicalFileIdAndSubtreeSearch", PresetStoreSelfTest::storeCanonicalFileIdAndSubtreeSearch);
         test("presetPrecheckSortAndLensCalibratorLoop", PresetStoreSelfTest::presetPrecheckSortAndLensCalibratorLoop);
+        test("prepareReplaysSharedByPreviewAndApplyWithoutMutation", PresetStoreSelfTest::prepareReplaysSharedByPreviewAndApplyWithoutMutation);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -1970,6 +1971,55 @@ public final class PresetStoreSelfTest
         assertClose("relative anchor x preserved + placed", 220D, appliedB.anchorPos.get().x, 1E-5);
         assertClose("relative anchor y preserved + placed", 1D, appliedB.anchorPos.get().y, 1E-5);
         assertClose("relative anchor z preserved + placed", 10D, appliedB.anchorPos.get().z, 1E-5);
+    }
+
+    private static void prepareReplaysSharedByPreviewAndApplyWithoutMutation()
+    {
+        MapType xChannel = channel(key(20F, 10D), key(40F, 30D));
+        mchorse.bbs_mod.data.types.ListType loops = new mchorse.bbs_mod.data.types.ListType();
+        MapType loop = new MapType();
+
+        loop.putString("id", "loopA");
+        loop.putFloat("start", 20F);
+        loop.putFloat("source_end", 40F);
+        loop.putFloat("end", 60F);
+        loops.add(loop);
+        xChannel.put("loops", loops);
+
+        MapType kf = new MapType();
+
+        kf.put("x", xChannel);
+
+        MapType replayMap = new MapType();
+
+        replayMap.put("keyframes", kf);
+        replayMap.putString("label", "Hero");
+
+        mchorse.bbs_mod.data.types.ListType replays = new mchorse.bbs_mod.data.types.ListType();
+
+        replays.add(replayMap);
+
+        MapType payload = new MapType();
+
+        payload.put("replays", replays);
+        payload.put("cameras", new mchorse.bbs_mod.data.types.ListType());
+        payload.putFloat("time_origin", 20F);
+
+        List<MapType> prepared = ScenePresets.prepareReplays(payload, new com.movablecamera.core.Vec3(100D, 50D, -30D), 200);
+
+        check(prepared.size() == 1, "one prepared replay map");
+        MapType px = prepared.get(0).getMap("keyframes").getMap("x");
+
+        check(px.getList("keyframes").get(0).asMap().getDouble("value", 0D) == 110D, "prepared key shifted by placement x");
+        check(px.getList("keyframes").get(0).asMap().getFloat("tick") == 200F, "prepared key shifted from origin tick 20 to start 200");
+        check(px.getList("loops").get(0).asMap().getFloat("start") == 200F && px.getList("loops").get(0).asMap().getFloat("end") == 240F, "prepared loop interval shifted with keys");
+
+        /* Source payload must stay untouched (placing the preview never mutates the stored preset). */
+        MapType sourceX = replayMap.getMap("keyframes").getMap("x");
+
+        check(sourceX.getList("keyframes").get(0).asMap().getDouble("value", 0D) == 10D, "source payload x value untouched");
+        check(sourceX.getList("keyframes").get(0).asMap().getFloat("tick") == 20F, "source payload tick untouched");
+        check(sourceX.getList("loops").get(0).asMap().getFloat("start") == 20F, "source loop untouched");
     }
 
     private static MapType key(float tick, double value)

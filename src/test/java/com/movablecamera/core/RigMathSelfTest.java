@@ -46,6 +46,8 @@ public final class RigMathSelfTest
         test("lensCalibrationMotionSpanLoopAndGeodesicAngles", RigMathSelfTest::lensCalibrationMotionSpanLoopAndGeodesicAngles);
         test("lensCalibrationIssueCodesAndRecommendedPlan", RigMathSelfTest::lensCalibrationIssueCodesAndRecommendedPlan);
         test("lensCalibrationAngleUnwrapAndVerificationCounterexamples", RigMathSelfTest::lensCalibrationAngleUnwrapAndVerificationCounterexamples);
+        test("placementMathRaysSnapAndBirdEyePose", RigMathSelfTest::placementMathRaysSnapAndBirdEyePose);
+        test("placementGroupTranslationLockstepAndHudBounds", RigMathSelfTest::placementGroupTranslationLockstepAndHudBounds);
 
         System.out.println();
         System.out.println("RigMath self-test: " + passed + " passed, " + failed + " failed.");
@@ -714,6 +716,90 @@ public final class RigMathSelfTest
         clean.angleSpan = 12D;
 
         assertTrue(LensCalibration.analyze(clean).healthy(), "healthy moving layer has empty issue list");
+    }
+
+    private static void placementMathRaysSnapAndBirdEyePose()
+    {
+        /* Axis along Y through (0,10,0); ray from (5,20,0) travelling -X hits axis at (0,20,0) -> t=10. */
+        double t = PlacementMath.rayAxisParameter(
+            new Vec3(0D, 10D, 0D), new Vec3(0D, 1D, 0D),
+            new Vec3(5D, 20D, 0D), new Vec3(-1D, 0D, 0D)
+        );
+
+        assertSame("ray-axis exact hit parameter", 10D, t, 1E-9D);
+
+        /* Parallel ray falls back to projecting ray origin onto axis without dividing by zero. */
+        double parallelT = PlacementMath.rayAxisParameter(
+            new Vec3(0D, 0D, 0D), new Vec3(1D, 0D, 0D),
+            new Vec3(2D, 5D, 0D), new Vec3(1D, 0D, 0D)
+        );
+
+        assertTrue(LensCalibration.finite(parallelT), "parallel ray axis parameter finite");
+
+        Vec3 hit = PlacementMath.rayHorizontalPlane(new Vec3(3D, 80D, -2D), new Vec3(0D, -1D, 0D), 64D);
+
+        assertTrue(hit != null && hit.approximately(new Vec3(3D, 64D, -2D), 1E-9D), "down ray hits ground plane at exact xz");
+        assertTrue(PlacementMath.rayHorizontalPlane(new Vec3(0D, 70D, 0D), new Vec3(1D, 0D, 0D), 64D) == null, "horizontal ray never hits ground plane");
+        assertTrue(PlacementMath.rayHorizontalPlane(new Vec3(0D, 50D, 0D), new Vec3(0D, -1D, 0D), 64D) == null, "upward ray intersects plane behind origin -> null");
+
+        assertSame("snap 0.62 to 0.25 grid -> 0.5", 0.5D, PlacementMath.applySnap(0.62D, 0.25D), 1E-9D);
+        assertSame("snap disabled when step 0", 0.63D, PlacementMath.applySnap(0.63D, 0D), 1E-9D);
+        assertSame("negative snap -0.62 -> -0.5", -0.5D, PlacementMath.applySnap(-0.62D, 0.25D), 1E-9D);
+
+        double tx = 100D, ty = 64D, tz = -50D, distance = 40D;
+        Rig cam = PlacementMath.birdEyePose(tx, ty, tz, 35D, 55D, distance);
+
+        assertTrue(cam.y > ty + 10D, "bird-eye camera sits above target (pitch down)");
+        Vec3 forward = RigMath.vector(cam, new Vec3(0D, 0D, -1D));
+        Vec3 toTarget = new Vec3(tx - cam.x, ty - cam.y, tz - cam.z).scale(1D / distance);
+
+        assertTrue(forward.approximately(toTarget, 1E-9D), "bird-eye camera looks directly at target along forward vector");
+
+        java.util.List<Vec3> pts = java.util.Arrays.asList(new Vec3(3D, 0D, 4D), new Vec3(-5D, 10D, 0D));
+        assertSame("horizontal radius ignores y difference", 5D, PlacementMath.horizontalRadius(pts, new Vec3(0D, 99D, 0D)), 1E-9D);
+        assertTrue(PlacementMath.birdEyeDistance(10D, 1D) >= 30D && PlacementMath.birdEyeDistance(1000D, 10D) <= 280D, "bird-eye distance bounded sensibly");
+    }
+
+    private static void placementGroupTranslationLockstepAndHudBounds()
+    {
+        Vec3 delta = new Vec3(12.5D, -4.25D, -30.75D);
+
+        /* For ANY orientations: translating character frame position by delta and translating
+         * camera world pose by delta keeps camera-to-character relation rigidly locked. */
+        double[][] rotations = {
+            {0D, 0D, 0D, 0D, 0D, 0D},
+            {35D, -20D, 8D, -70D, 15D, -12D},
+            {-130D, 40D, -25D, 145D, -35D, 30D}
+        };
+
+        for (double[] r : rotations)
+        {
+            Rig entityFrame = new Rig(100D, 64D, -50D, r[0], r[1], 0D);
+            Rig entityShifted = new Rig(entityFrame.x + delta.x, entityFrame.y + delta.y, entityFrame.z + delta.z, entityFrame.yaw, entityFrame.pitch, 0D);
+
+            Rig anchorOffset = new Rig(3D, 2D, -1.5D, r[2], r[3], r[4]);
+            Rig localKey = new Rig(-1D, 0.5D, 4D, r[5], 12D, -5D);
+
+            Rig camBefore = RigMath.compose(RigMath.compose(entityFrame, anchorOffset), localKey);
+            Rig camAfter = RigMath.compose(RigMath.compose(entityShifted, anchorOffset), localKey);
+
+            assertTrue(camAfter.approximately(camBefore.translate(delta.x, delta.y, delta.z), 1E-9D), "entity-bound camera shifts by exact delta with characters");
+        }
+
+        /* World-anchored camera also shifts by the same delta when placement P shifts by delta. */
+        Rig worldAnchor = new Rig(20D, 70D, -10D, 45D, 10D, 5D);
+        Rig local = new Rig(1D, 2D, 3D, 15D, -5D, 2D);
+        Rig wBefore = RigMath.compose(worldAnchor, local);
+        Rig worldAnchorShifted = worldAnchor.translate(delta.x, delta.y, delta.z);
+        Rig wAfter = RigMath.compose(worldAnchorShifted, local);
+
+        assertTrue(wAfter.approximately(wBefore.translate(delta.x, delta.y, delta.z), 1E-9D), "world camera placement shift equals group delta");
+
+        int[] rect = PlacementMath.hudRect(0, 40, 600, 400);
+
+        assertTrue(rect[0] >= 0 && rect[1] >= 40 && rect[0] + rect[2] <= 600 && rect[1] + rect[3] <= 440, "HUD card stays inside preview viewport");
+        assertTrue(PlacementMath.pointInRect(rect, rect[0] + 5, rect[1] + 5), "inside point detected");
+        assertTrue(!PlacementMath.pointInRect(rect, rect[0] - 1, rect[1] + 5) && !PlacementMath.pointInRect(rect, rect[0] + 5, rect[1] - 1), "outside point rejected");
     }
 
     private static void lensCalibrationAngleUnwrapAndVerificationCounterexamples()

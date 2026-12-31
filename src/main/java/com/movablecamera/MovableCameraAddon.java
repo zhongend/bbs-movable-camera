@@ -29,4 +29,14 @@ public class MovableCameraAddon implements BBSAddonMod
     {
         event.factory.register(MovableCameraClip.LINK, MovableCameraClip.class, new ClipFactoryData(Icons.CAMERA, 0x10a8c8));
     }
+
+    /**
+     * Registers the addon's own module inside BBS's settings screen on RegisterSettingsEvent
+     * (posted in common init after bbs-addon subscribers are attached).
+     */
+    @Subscribe
+    public void onSettings(mchorse.bbs_mod.api.events.RegisterSettingsEvent event)
+    {
+        com.movablecamera.preset.MovableCameraSettings.register(event);
+    }
 }

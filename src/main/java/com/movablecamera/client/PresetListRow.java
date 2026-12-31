@@ -66,7 +66,7 @@ public class PresetListRow extends UIButton
         {
             int accent = this.warning ? 0xf0a35a : 0x58c2ff;
 
-            context.batcher.box(this.area.x, this.area.y, 3F, this.area.h, accent);
+            context.batcher.box(this.area.x, this.area.y, this.area.x + 3, this.area.ey(), accent);
         }
     }
 }
