@@ -1,6 +1,7 @@
 package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.Vec3;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetStore;
@@ -9,6 +10,7 @@ import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
+import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIListOverlayPanel;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
@@ -57,6 +59,57 @@ public final class PresetUi
         entry.source = film.getId();
 
         return store.create(entry);
+    }
+
+    /**
+     * Applies a preset to an open film editor and brings every consumer of film data up to date.
+     *
+     * <p>Mutating {@code film.replays} and {@code film.camera} alone only changes the data tree:
+     * BBS keeps a separate per-replay {@code StubEntity} map in its film controller (used for both
+     * rendering characters and ticking them) and mirrors it into the camera clip context's
+     * {@code entities} table (used by character-referenced camera layers). Until that cache is
+     * rebuilt, newly added characters neither render nor drive character-bound cameras, and the
+     * replay list / channel panels still show their old rows.</p>
+     *
+     * <p>The order below mirrors BBS's own replay paste ({@code showNewReplay}) and film load
+     * ({@code fillData(Film)}): apply data in one batch, stop playback, refresh replay rows, seek
+     * the cursor, restart actions (which rebuilds entities and notifies the server) and finally
+     * refill property/keyframe panels.</p>
+     */
+    public static ScenePresets.ApplyResult applyToEditor(UIFilmPanel filmPanel, PresetEntry entry, Vec3 placement, int tick, String targetEntityId)
+    {
+        if (filmPanel == null || entry == null)
+        {
+            throw new IllegalArgumentException("Missing film panel or preset entry.");
+        }
+
+        Film film = filmPanel.getData();
+
+        if (film == null)
+        {
+            throw new IllegalStateException("No film is open in the editor.");
+        }
+
+        Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
+        int safeTick = Math.max(0, tick);
+        ScenePresets.ApplyResult result = ScenePresets.apply(entry.payload, film, safePlacement, safeTick, targetEntityId);
+
+        if (filmPanel.isRunning())
+        {
+            filmPanel.togglePlayback();
+        }
+
+        if (filmPanel.getRunner().getContext().clips != film.camera)
+        {
+            filmPanel.getRunner().setWork(film.camera);
+        }
+
+        filmPanel.replayEditor.replaysList.replays.refreshReplayList();
+        filmPanel.setCursor(safeTick);
+        filmPanel.restartActions();
+        filmPanel.fillData();
+
+        return result;
     }
 
     private PresetUi()

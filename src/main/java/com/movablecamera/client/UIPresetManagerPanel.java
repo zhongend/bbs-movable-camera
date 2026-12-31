@@ -106,7 +106,7 @@ public class UIPresetManagerPanel extends UIDashboardPanel
         this.categoryFilter.relative(this.left).xy(0, 48).w(1F).h(20);
 
         this.list = new UIScrollView(ScrollDirection.VERTICAL);
-        this.list.relative(this.left).xy(0, 72).w(1F).h(1F, -100);
+        this.list.relative(this.left).xy(0, 72).w(1F).h(1F, -124);
         this.list.column(3).stretch().vertical().height(20);
         this.list.scroll.cancelScrolling();
 
@@ -125,7 +125,11 @@ public class UIPresetManagerPanel extends UIDashboardPanel
         UIElement tools = UI.row(importButton, folderButton, refreshButton);
         tools.relative(this.left).x(0).y(1F, -22).w(1F).h(20);
 
-        this.left.add(this.search, this.kindFilter, this.favFilter, this.categoryFilter, this.list, tools);
+        UIButton importBbs = new UIButton(MCKeys.BTN_IMPORT_BBS, (b) -> this.importBbsPresets());
+        importBbs.tooltip(MCKeys.BTN_IMPORT_BBS_TOOLTIP);
+        importBbs.relative(this.left).x(0).y(1F, -46).w(1F).h(20);
+
+        this.left.add(this.search, this.kindFilter, this.favFilter, this.categoryFilter, this.list, importBbs, tools);
 
         this.details = new UIScrollView(ScrollDirection.VERTICAL);
         this.details.relative(this).xy(252, 10).w(1F, -262).h(1F, -20);
@@ -524,6 +528,39 @@ public class UIPresetManagerPanel extends UIDashboardPanel
         });
 
         UIOverlay.addOverlay(this.getContext(), confirm, 300, 140);
+    }
+
+    private void importBbsPresets()
+    {
+        try
+        {
+            int[] skipped = new int[1];
+            List<PresetEntry> imported = this.store.importBbsPresets(
+                mchorse.bbs_mod.BBSMod.getSettingsPath("presets/replays"),
+                mchorse.bbs_mod.BBSMod.getSettingsPath("presets/clips"),
+                mchorse.bbs_mod.BBSMod.getFactoryCameraClips(),
+                skipped
+            );
+
+            if (imported.isEmpty())
+            {
+                PresetUi.notify(this.getContext(), false, MCKeys.MSG_IMPORT_BBS_NONE.get() + (skipped[0] > 0 ? " (" + skipped[0] + ")" : ""));
+                this.refreshList();
+                this.rebuildDetails();
+
+                return;
+            }
+
+            this.selectedId = imported.get(0).id;
+            this.draft = null;
+            this.refreshList();
+            this.rebuildDetails();
+            PresetUi.notify(this.getContext(), false, MCKeys.MSG_IMPORTED_BBS.get() + ": " + imported.size() + (skipped[0] > 0 ? " (+" + skipped[0] + " skipped)" : ""));
+        }
+        catch (Exception e)
+        {
+            PresetUi.notify(this.getContext(), true, MCKeys.MSG_STORE_ERROR.get() + ": " + e.getMessage());
+        }
     }
 
     private void importPresets()

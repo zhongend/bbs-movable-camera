@@ -117,6 +117,10 @@ public final class MCKeys
     public static final IKey BTN_EXPORT_BBS = k("button.export_bbs");
     public static final IKey BTN_EXPORT_BBS_TOOLTIP = k("button.export_bbs.tooltip");
     public static final IKey BTN_IMPORT = k("button.import");
+    public static final IKey BTN_IMPORT_BBS = k("button.import_bbs");
+    public static final IKey BTN_IMPORT_BBS_TOOLTIP = k("button.import_bbs.tooltip");
+    public static final IKey MSG_IMPORTED_BBS = k("msg.imported_bbs");
+    public static final IKey MSG_IMPORT_BBS_NONE = k("msg.import_bbs_none");
     public static final IKey BTN_OPEN_FOLDER = k("button.open_folder");
     public static final IKey BTN_REFRESH = k("button.refresh");
     public static final IKey BTN_IMPORT_TOOLTIP = k("button.import.tooltip");

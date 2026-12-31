@@ -68,6 +68,18 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.filmPanel = filmPanel;
         this.store = store;
 
+        /* Default placement: the current camera position rather than the world origin (0,0,0).
+         * Presets store origin-relative offsets, so placing them at (0,0,0) would spawn characters
+         * and camera pivots far away from the set — often underground or out of view entirely. */
+        Camera initialCamera = this.filmPanel == null ? null : this.filmPanel.getCamera();
+
+        if (initialCamera != null)
+        {
+            this.placeX = initialCamera.position.x;
+            this.placeY = initialCamera.position.y;
+            this.placeZ = initialCamera.position.z;
+        }
+
         this.left = new UIElement();
         this.right = new UIElement();
 
@@ -121,9 +133,13 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.categoryFilter.relative(this.left).xy(0, 48).w(1F).h(20);
 
         this.list = new UIScrollView(ScrollDirection.VERTICAL);
-        this.list.relative(this.left).xy(0, 72).w(1F).h(1F, -100);
+        this.list.relative(this.left).xy(0, 72).w(1F).h(1F, -124);
         this.list.column(3).stretch().vertical().height(20);
         this.list.scroll.cancelScrolling();
+
+        UIButton importBbs = new UIButton(MCKeys.BTN_IMPORT_BBS, (b) -> this.importBbsPresets());
+        importBbs.tooltip(MCKeys.BTN_IMPORT_BBS_TOOLTIP);
+        importBbs.relative(this.left).x(0).y(1F, -46).w(1F).h(20);
 
         UIButton captureCamera = new UIButton(MCKeys.BROWSE_CAPTURE_CAMERA, (b) -> this.captureCamera());
         captureCamera.tooltip(MCKeys.BROWSE_CAPTURE_CAMERA_TOOLTIP);
@@ -134,7 +150,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         UIElement captureRow = UI.row(captureCamera, captureScene);
         captureRow.relative(this.left).x(0).y(1F, -22).w(1F).h(20);
 
-        this.left.add(this.search, this.kindFilter, this.favFilter, this.categoryFilter, this.list, captureRow);
+        this.left.add(this.search, this.kindFilter, this.favFilter, this.categoryFilter, this.list, importBbs, captureRow);
 
         this.details = new UIScrollView(ScrollDirection.VERTICAL);
         this.details.relative(this.right).xy(0, 0).w(1F).h(1F);
@@ -460,8 +476,8 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         try
         {
             int cursor = Math.max(0, this.filmPanel.getCursor());
-            ScenePresets.ApplyResult result = ScenePresets.apply(
-                entry.payload, film, new Vec3(this.placeX, this.placeY, this.placeZ), cursor, this.targetEntityId
+            ScenePresets.ApplyResult result = PresetUi.applyToEditor(
+                this.filmPanel, entry, new Vec3(this.placeX, this.placeY, this.placeZ), cursor, this.targetEntityId
             );
 
             this.store.touch(entry.id);
@@ -473,8 +489,10 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             }
             else if (!result.replays.isEmpty())
             {
-                /* Character-only preset: bring up the replay editor so the added characters are in view. */
+                /* Character-only preset: bring up the replay editor and select the added character,
+                 * which also scrolls it into view in the replay list and populates its channels. */
                 this.filmPanel.showPanel(this.filmPanel.replayEditor);
+                this.filmPanel.replayEditor.setReplay(result.replays.get(0));
             }
 
             PresetUi.notify(context, false, MCKeys.BROWSE_APPLIED.get());
@@ -483,6 +501,44 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         catch (Exception e)
         {
             PresetUi.notify(context, true, MCKeys.BROWSE_APPLY_FAILED.get() + ": " + e.getMessage());
+        }
+    }
+
+    private void importBbsPresets()
+    {
+        UIContext context = this.getContext();
+
+        try
+        {
+            int[] skipped = new int[1];
+            List<PresetEntry> imported = this.store.importBbsPresets(
+                mchorse.bbs_mod.BBSMod.getSettingsPath("presets/replays"),
+                mchorse.bbs_mod.BBSMod.getSettingsPath("presets/clips"),
+                mchorse.bbs_mod.BBSMod.getFactoryCameraClips(),
+                skipped
+            );
+
+            if (!imported.isEmpty())
+            {
+                this.selectedId = imported.get(0).id;
+                this.targetEntityId = "";
+            }
+
+            this.refreshList();
+            this.rebuildDetails();
+
+            if (imported.isEmpty())
+            {
+                PresetUi.notify(context, false, MCKeys.MSG_IMPORT_BBS_NONE.get() + (skipped[0] > 0 ? " (" + skipped[0] + ")" : ""));
+            }
+            else
+            {
+                PresetUi.notify(context, false, MCKeys.MSG_IMPORTED_BBS.get() + ": " + imported.size());
+            }
+        }
+        catch (Exception e)
+        {
+            PresetUi.notify(context, true, MCKeys.MSG_STORE_ERROR.get() + ": " + e.getMessage());
         }
     }
 

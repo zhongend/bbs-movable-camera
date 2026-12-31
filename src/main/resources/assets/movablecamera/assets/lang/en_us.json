@@ -1,6 +1,5 @@
 {
   "bbs.ui.camera.clips.movablecamera:movable_camera": "Movable Camera Layer",
-
   "movablecamera.clip.section.anchor": "Anchor & Character Reference",
   "movablecamera.clip.mode.world": "World",
   "movablecamera.clip.mode.entity": "Character Ref",
@@ -23,9 +22,7 @@
   "movablecamera.clip.msg.entity_missing": "The referenced character replay no longer exists",
   "movablecamera.clip.msg.rebased": "Pivot moved to the camera; keys re-expressed",
   "movablecamera.clip.msg.reset": "Anchor reset",
-
   "movablecamera.tool.button": "Camera Presets",
-
   "movablecamera.browse.title": "Camera & Character-Camera Presets",
   "movablecamera.browse.search": "Search name, tag, description...",
   "movablecamera.browse.empty": "No presets match",
@@ -58,7 +55,6 @@
   "movablecamera.browse.captured": "Preset saved into the library",
   "movablecamera.browse.captured_bundled": "Saved as a character-camera preset with the referenced character bundled in",
   "movablecamera.browse.entity_bound": "reference character (bundled with the preset)",
-
   "movablecamera.manager.title": "Movable Camera Presets",
   "movablecamera.kind.camera": "Camera",
   "movablecamera.kind.scene": "Character-Camera",
@@ -119,7 +115,6 @@
   "movablecamera.preset.default_name": "Camera Layer Preset",
   "movablecamera.preset.default_scene_name": "Character-Camera Preset",
   "movablecamera.preset.default_chars_name": "Character Preset",
-
   "movablecamera.clip.section.switches": "Character Switch Schedule (Dynamic Binding)",
   "movablecamera.clip.show_path": "Show camera trajectory (preview)",
   "movablecamera.clip.show_path.tooltip": "Draw the full motion path in the 3D preview with keyframe, start, end and current-camera markers; updates live while moving or rotating the layer",
@@ -143,7 +138,6 @@
   "movablecamera.segment.offset.pos": "Offset position X / Y / Z (in reference frame)",
   "movablecamera.segment.offset.rot": "Offset rotation Yaw / Pitch / Roll",
   "movablecamera.segment.remove": "Remove switch",
-
   "movablecamera.deps.check": "Check dependencies",
   "movablecamera.deps.check.tooltip": "Check character data, forms, models and textures/sounds; missing items come with a rebinding plan",
   "movablecamera.deps.title": "Preset Dependency Check",
@@ -166,5 +160,9 @@
   "movablecamera.deps.rebound": "Rebound and saved the preset",
   "movablecamera.deps.rebind.invalid": "The new link is empty or the old reference was not found in the preset",
   "movablecamera.deps.msg.ok": "Dependency check passed: characters, models and resources are complete",
-  "movablecamera.deps.msg.import_issues": "%s imported preset(s) are missing dependencies; see the report to fix them"
+  "movablecamera.deps.msg.import_issues": "%s imported preset(s) are missing dependencies; see the report to fix them",
+  "movablecamera.button.import_bbs": "Import BBS presets",
+  "movablecamera.button.import_bbs.tooltip": "Pull presets saved by BBS's own dialogs (replays from presets/replays and movable camera layers from presets/clips) into this library without moving or deleting BBS files; already-imported ones are skipped, sub-folders become categories",
+  "movablecamera.msg.imported_bbs": "Imported BBS presets",
+  "movablecamera.msg.import_bbs_none": "No new BBS presets to import (already-imported ones are skipped)"
 }

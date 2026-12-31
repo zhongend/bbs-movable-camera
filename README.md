@@ -2,7 +2,7 @@
 
 一个 BBS Mod（Minecraft 1.20.1，BBS 2.7）插件：新增一种**可以整体移动、旋转、可以绑定到「随预设一起打包的角色」**的相机图层，以及一套**插件自带的、跨存档可用的预设库（相机预设 / 角色镜头组 / 角色预设）**。
 
-- 构建产物：`build/libs/bbs-movable-camera-1.3.2.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1）
+- 构建产物：`build/libs/bbs-movable-camera-1.3.3.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1；请删除旧的 1.3.x jar，避免两个版本同时加载）
 - 参考源码：`../reference/bbs-fs`（master / 1.20.4）与 `../reference/bbs-fs-1.20.1`（编译对齐的 1.20.1 分支）
 - 仅使用 BBS 官方插件 API（`RegisterCameraClipsEvent`、`RegisterClipPanelsEvent`、`RegisterFilmToolsEvent`、`RegisterDashboardPanelsEvent`、`RegisterL10nEvent` 等），**没有修改 BBS 本身**。
 
@@ -114,9 +114,12 @@ W(t) = Ref(t) ∘ A ∘ L(t)
 
 选中一个「可移动相机图层」后，右侧属性面板「锚点」分组底部有**两个并排按钮**：**「镜头预设」**（打开「镜头与角色镜头预设」浏览器）与 **「保存为相机预设」**（一键把当前图层按打包规则存入预设库）。预览区**不再绘制任何悬浮按钮**，不挡 3D 视野、也不抢占预览鼠标点击。浏览器浮层：
 
-- 左侧：搜索、类型过滤（全部 / 相机预设 / 角色镜头组 / 角色预设）、收藏过滤、**分类（文件夹）过滤**、预设列表；底部两个捕获按钮。纯角色预设应用后会自动切到回放编辑器展示新角色。
-- 右侧详情：统计（关键帧数/时长/角色数）、根类型（角色根/世界根）、**相机参考角色**、标签；**放置点 X/Y/Z**（默认原点，可一键取玩家位置/当前镜头位置）；旧版未打包角色的预设才出现的「绑定目标回放」；**应用到当前影片**。
-- 应用在当前游标帧插入：角色镜头组会把角色与相机一起加入、由预设内部槽位自动完成绑定并选中新相机图层；纯角色预设只加入角色。成功后自动切到相机时间线并选中新 Clip。
+- 左侧：搜索、类型过滤（全部 / 相机预设 / 角色镜头组 / 角色预设）、收藏过滤、**分类（文件夹）过滤**、预设列表；底部 **「导入 BBS 原版预设」** 与两个捕获按钮。
+- 右侧详情：统计（关键帧数/时长/角色数）、根类型（角色根/世界根）、**相机参考角色**、标签；**放置点 X/Y/Z**（默认取当前相机位置而非世界原点 `(0,0,0)`，避免角色/枢轴被放到远端地下；仍可一键归零或取玩家/相机位置）；旧版未打包角色的预设才出现的「绑定目标回放」；**应用到当前影片**。
+- 应用在当前游标帧插入并**立即生效**（v1.3.3）：
+  - 数据写入 `film` 后自动停播（若在播）、刷新回放列表行、设置游标并执行 `restartActions()`（通知服务端 `RESTART` 并重建 `StubEntity` 实体表、同步到相机上下文 `context.entities`）——新角色立刻在世界中生成、渲染、参与回放求值；角色参考相机也能在实体表中找到新角色，不再退化成把相对偏移当世界坐标。
+  - 角色回放的时间轴统一平移到游标起点：捕获记录包时间原点 `time_origin`（镜头组 = 相机图层起点 `clip.tick`，纯角色 = 所有角色最早关键帧帧号），应用时整体 `r.shift(游标 - time_origin)` 同步平移 `x/y/z/yaw/pitch`、属性轨道与动作片段帧号（只动 `x/y/z` 空间值，旋转/缩放关键帧值逐位不动）。因此角色与相机从游标帧**同步开始运动**，不会先在原地冻结到原录制帧号。
+  - 有相机时切到相机时间线并选中新 Clip；纯角色预设切到回放编辑器、选中并滚动到第一个新角色、刷新其通道与属性面板。
 
 **捕获：**
 - `保存为相机预设`：世界锚定图层 → 相机预设；角色参考图层 → **自动连同参考角色打包为角色镜头组**。
@@ -129,7 +132,7 @@ W(t) = Ref(t) ∘ A ∘ L(t)
 - 搜索、类型/收藏过滤；显示 `★` 收藏与类型。
 - 详情编辑：名称、描述、分类（支持 `运镜/环绕` 路径）、标签（逗号分隔）、收藏。
 - 统计：类型、关键帧数、时长、相机层数、打包角色数、根类型、相机参考角色、创建/更新时间、应用次数、历史版本数、来源影片、预设库 ID。
-- 操作：**保存详情**（旧版自动进历史，保留 5 版）、**创建副本**、**导出**（写 `exports/` 并打开目录）、**导出为 BBS 角色预设**（含角色的组合可用，写 `*.replay.json`）、**删除**（确认后移入 `trash/`）、**导入**（**递归**扫描 `imports/` 下的 `.json`：本插件预设 + BBS 原版回放预设，子文件夹成为预设分类，逐一校验并以新 id 入库，已消费文件按相对路径移入 `imports/imported/`）、**目录**、**刷新**。
+- 操作：**保存详情**（旧版自动进历史，保留 5 版）、**创建副本**、**导出**（写 `exports/` 并打开目录）、**导出为 BBS 角色预设**（含角色的组合可用，写 `*.replay.json`）、**删除**（确认后移入 `trash/`）、**导入**（**递归**扫描 `imports/` 下的 `.json`：本插件预设 + BBS 原版回放预设 `{"replays":[...]}` + BBS 原版镜头预设 `{"clips":[...]}`（本插件世界锚定图层），子文件夹成为预设分类，逐一校验并以新 id 入库，已消费文件按相对路径移入 `imports/imported/`）、**导入 BBS 原版预设**（直接读取 BBS 的 `presets/replays` 与 `presets/clips` 目录入库，**不移动/不删除 BBS 原文件**，已导入过的按来源去重跳过，不可单独成预设的「无角色打包的角色参考图层」会计入跳过数）、**目录**、**刷新**。
 - 列表过滤变化时详情与高亮自动跟随可见项，不会出现「高亮在这、详情在那」。
 
 ### 2.4 存储位置
@@ -223,7 +226,7 @@ W(t) = Ref(t) ∘ A ∘ L(t)
 movable-camera/
   build.gradle / gradle.properties / settings.gradle   Fabric Loom 1.15，MC 1.20.1，BBS 2.7-1.20.1
   src/main/java/com/movablecamera/
-    MovableCameraAddon.java          公共入口（bbs-addon）：注册资源命名空间
+    MovableCameraAddon.java          公共入口（bbs-addon）：注册资源命名空间与相机图层类型（RegisterCameraClipsEvent）
     core/                            纯 Java 定位内核（零 BBS/MC 依赖）
       Vec3.java  Rig.java  RigMath.java
     clip/MovableCameraClip.java      可移动相机图层 Clip（继承 KeyframeClip；基础绑定 + 切换时间表 + 轨迹/操纵器开关）
@@ -232,6 +235,7 @@ movable-camera/
     preset/
       PresetKind.java  PresetEntry.java  PresetStore.java  ScenePresets.java
       BbsReplayPresets.java             BBS 原版回放预设 {"replays":[...]} 的导入/导出桥
+      BbsClipPresets.java               BBS 原版镜头预设 {"clips":[...]} 导入桥（世界锚定可移动相机图层）
       PresetDependencies.java           依赖分析（角色/形态/模型/资源/绑定）+ 重新绑定与改绑
     client/                          客户端入口与全部 UI（bbs-client-addon 加载）
       MovableCameraClientAddon.java  注册 Clip/面板/影片工具/Dashboard 面板/语言
@@ -252,7 +256,7 @@ movable-camera/
     assets/movablecamera/assets/lang/{zh_cn,en_us}.json
   src/test/java/com/movablecamera/
     core/RigMathSelfTest.java        定位内核自测（23 项）
-    preset/PresetStoreSelfTest.java  预设/迁移/BBS 互转/依赖/切换/深度/重设枢轴/角色重绑/存储一致性自测（22 项，真实读写磁盘）
+    preset/PresetStoreSelfTest.java  预设/迁移/BBS 互转/依赖/切换/深度/重设枢轴/角色重绑/存储一致性/相机轨道与角度落盘往返/槽位重绑/BBS 预设一键导入自测（26 项，真实读写磁盘）
   tools/check_keys.py                校验 MCKeys 与 zh_cn/en_us 语言文件完全同步
 ```
 
@@ -266,10 +270,10 @@ movable-camera/
 export JAVA_HOME=/c/vf_work/setup/jdk-21.0.12.1+1
 export PATH="$JAVA_HOME/bin:$PATH"
 
-./gradlew build          # 编译 + remapJar + 内核自测 → build/libs/bbs-movable-camera-1.3.2.jar
+./gradlew build          # 编译 + remapJar + 内核自测 → build/libs/bbs-movable-camera-1.3.3.jar
 ./gradlew kernelTest     # 纯 Java 定位内核与辅助层数学自测（23 项）
-./gradlew storeTest      # 预设/依赖/时间表/渲染深度/重绑/重设枢轴/存储一致性自测（22 项）
-python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步（161 个 key，无未用键）
+./gradlew storeTest      # 预设/依赖/时间表/渲染深度/重绑/重设枢轴/存储一致性等自测（26 项）
+python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步（165 个 key，无未用键）
 ```
 
 ---
@@ -318,6 +322,13 @@ python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步�
 28. **换角色不跳画面共用换算**：基础绑定与切换段统一走 `rebindBaseToCharacter` / `rebindSegmentToCharacter`（`O_new = E_new⁻¹ ∘ A_old`，缺失目标不改动原绑定）。切换段编辑浮层（B3）在游标处于该段生效区间时按**游标帧**求连续偏移（改完当下画面不跳），游标在段外时按切换起点 `start` 求（切换边界连续）。
 29. **`fromCamera` 上下文与客户端钩子（B1）**：新增 `fromCamera(Camera, ClipContext)`、`(Camera, FrameLookup)`、`(Camera, float, FrameLookup)` 重载；BBS 原生 `UIClips` 调用的默认 `fromCamera(Camera)` 通过客户端注入的 `liveContextProvider`（`UIScreen.getCurrentMenu()` → 活跃 `UIFilmPanel.getRunner().getContext()`）拿到实时 `entities`，在角色参考下同样正确；无上下文环境（服务端/无界面）安全退回原行为。`MovableCameraClip` 本身零客户端类引用。
 30. **其余边界收口**：场景捕获锁定全部 `referencedCharacterIds()`；空过滤清空选中与草稿；分类过滤存分类名字符串；依赖检查支持 `id` 空回退 `type`、嵌套子形态类型、`replaceLink` 仅限形态数据且跳过标题/标签、槽位改绑越界拦截；BBS 回放原点按 tick 排序后取 tick0；`PresetStore` 写盘成功才更新内存、历史备份防同毫秒撞名、监听器遍历副本；清理 CameraTrajectory.MAX_SAMPLES 与 9 个未用文案 key。
+
+**v1.3.3 预设应用链路根因修复（第一性原理）**
+31. **根因一：只写数据树、不重建 BBS 实体缓存**。BBS 的 `BaseFilmController` 用独立的 `entities` map（按回放 stable id 存 `StubEntity`）来驱动和渲染角色，每次 `updateEntities` 遇到 `entities.get(id) == null` 直接跳过；相机角色参考 `contextLookup` 读的也是相机上下文 `context.entities`（由 `UIFilmController.createEntities()` 一次性同步）。原 `ScenePresets.apply` 只往 `film.replays` / `film.camera` 塞数据，新角色既没有 `StubEntity`（不更新、不渲染），又让角色参考镜头查不到实体而退化成把偏移当世界位姿——这就是「角色没加载、镜头轨道和角度也不对」的主根因。现在统一由 `PresetUi.applyToEditor` 在应用后执行：停播 → 刷新回放列表行 → 设游标 → `filmPanel.restartActions()`（服务端 `RESTART` + `controller.createEntities()` 重建并同步 `context.entities`）→ `filmPanel.fillData()` → 切面板并选中新增 Clip / 回放。
+32. **根因二：回放关键帧用影片绝对帧号、相机用图层相对帧号，时间轴错位**。角色键存在录制时的原始帧号（例如 200–260），应用后游标在 0 时角色会一直停在首键冻结 200 tick；而相机 `clip.tick` 被设为游标、立刻开始走，两者完全不同步。现在捕获写入 `time_origin`（镜头组取 `clip.tick`，纯角色取全包最早关键帧帧号），应用按 `r.shift(游标 - time_origin)` 用 BBS 原生方法整体平移回放的位置/姿态/属性轨道/动作片段帧号，使角色与相机从游标帧同步起播、相对时序（多角色错拍、动作配合）完全保留；旧的无 `time_origin` 预设自动按包内最早关键帧帧号对齐。
+33. **根因三：默认放置点在世界原点 `(0,0,0)` 导致角色/枢轴出现在视野外**。预设存的是相对原点的偏移，默认 `P=(0,0,0)` 会把角色放到 `(0,0,0)`（常在地下或离片场很远）。浏览器打开时默认把放置点设为当前相机位置（仍可手动归零或改取玩家/相机位置）。
+34. **BBS 原版预设互通补齐**：新增 `BbsClipPresets` 支持 `{"clips":[...]}`（BBS 时间轴右键 Presets 保存的格式）中的本插件世界锚定图层（单个→相机预设；多个→保留相对锚点间距与 `offset_tick` 起播帧偏移的多相机包；未打包角色的角色参考图层明确拒绝而非静默错位）；管理面板和浏览器都提供 **「导入 BBS 原版预设」**，直接读取 `config/bbs/settings/presets/replays` 与 `presets/clips`（不移动原文件、按来源去重、子目录映射分类），也可把 `{"clips":[...]}` 丢进 `imports/` 点导入。`importFile` 对非 `clips` 文件不再触发 `BBSMod` 类初始化（保持纯 JVM 自测可用）。
+35. **序列化与自测补强**：捕获/应用的角色平移与相机重建统一走纯数据 Map 副本 + 注入 `IFactory` 一次反序列化出最终图层；新增 4 项端到端自测（相机预设写盘重载后轨道逐点平移 + 角度/FOV 精确恢复；基础 `bind` 与段 `slot` 独立重绑到不同新角色 id 及世界段平移、配合模拟实体表验证求值；`shiftReplayMap`/`packageTimeOrigin` 纯数据不变量；BBS 回放/镜头预设导入、去重、非本插件图层跳过与多相机 `offset_tick`）。`storeTest` 22→26 项全过。
 
 
 **v1.3.2 图层类型注册入口与预设按钮归位**

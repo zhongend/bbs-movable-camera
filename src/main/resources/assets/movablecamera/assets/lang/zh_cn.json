@@ -1,6 +1,5 @@
 {
   "bbs.ui.camera.clips.movablecamera:movable_camera": "可移动相机图层",
-
   "movablecamera.clip.section.anchor": "锚点与角色参考",
   "movablecamera.clip.mode.world": "世界坐标",
   "movablecamera.clip.mode.entity": "角色参考",
@@ -23,9 +22,7 @@
   "movablecamera.clip.msg.entity_missing": "绑定的角色回放已不存在",
   "movablecamera.clip.msg.rebased": "枢轴已移到镜头，关键帧已重新表达",
   "movablecamera.clip.msg.reset": "锚点已重置",
-
   "movablecamera.tool.button": "镜头预设",
-
   "movablecamera.browse.title": "镜头与角色镜头预设",
   "movablecamera.browse.search": "搜索名称、标签、描述…",
   "movablecamera.browse.empty": "没有匹配的预设",
@@ -58,7 +55,6 @@
   "movablecamera.browse.captured": "预设已保存到预设库",
   "movablecamera.browse.captured_bundled": "已连同引用的角色一起打包为角色镜头预设",
   "movablecamera.browse.entity_bound": "参考角色（随预设打包）",
-
   "movablecamera.manager.title": "可移动相机预设库",
   "movablecamera.kind.camera": "相机预设",
   "movablecamera.kind.scene": "角色镜头组",
@@ -119,7 +115,6 @@
   "movablecamera.preset.default_name": "相机图层预设",
   "movablecamera.preset.default_scene_name": "角色镜头预设",
   "movablecamera.preset.default_chars_name": "角色预设",
-
   "movablecamera.clip.section.switches": "角色切换时间表（动态绑定）",
   "movablecamera.clip.show_path": "显示相机轨迹（预览）",
   "movablecamera.clip.show_path.tooltip": "在 3D 预览视口中绘制完整运动轨迹、关键帧位置、起点/终点与当前镜头位置；移动或旋转图层时实时更新",
@@ -143,7 +138,6 @@
   "movablecamera.segment.offset.pos": "偏移位置 X / Y / Z（参考系内）",
   "movablecamera.segment.offset.rot": "偏移旋转 Yaw / Pitch / Roll",
   "movablecamera.segment.remove": "删除此切换",
-
   "movablecamera.deps.check": "检查依赖",
   "movablecamera.deps.check.tooltip": "检查角色数据、形态、模型与贴图/声音等资源是否完整；缺失时给出重新绑定方案",
   "movablecamera.deps.title": "预设依赖检查",
@@ -166,5 +160,9 @@
   "movablecamera.deps.rebound": "已重新绑定并保存预设",
   "movablecamera.deps.rebind.invalid": "新链接为空或未在预设中找到原引用",
   "movablecamera.deps.msg.ok": "依赖检查通过：角色、模型与资源完整",
-  "movablecamera.deps.msg.import_issues": "有 %s 个导入的预设存在缺失依赖，请查看修复"
+  "movablecamera.deps.msg.import_issues": "有 %s 个导入的预设存在缺失依赖，请查看修复",
+  "movablecamera.button.import_bbs": "导入 BBS 原版预设",
+  "movablecamera.button.import_bbs.tooltip": "读取 BBS 原版预设目录（回放列表 Presets 保存的 presets/replays，以及相机时间轴 Presets 保存的 presets/clips 中的可移动相机图层）并加入本库，不移动也不删除 BBS 原文件；已导入过的自动跳过，子文件夹作为分类",
+  "movablecamera.msg.imported_bbs": "已导入 BBS 预设",
+  "movablecamera.msg.import_bbs_none": "没有新的可导入 BBS 预设（已导入过的会自动跳过）"
 }

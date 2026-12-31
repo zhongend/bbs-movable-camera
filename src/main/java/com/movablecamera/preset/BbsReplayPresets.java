@@ -91,6 +91,7 @@ public final class BbsReplayPresets
         payload.put("replays", normalized);
         payload.put("cameras", new ListType());
         payload.putString("reference", ScenePresets.REFERENCE_WORLD);
+        payload.putFloat("time_origin", ScenePresets.packageTimeOrigin(normalized));
 
         PresetEntry entry = new PresetEntry();
 

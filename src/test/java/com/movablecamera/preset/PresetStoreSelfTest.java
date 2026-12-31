@@ -45,6 +45,10 @@ public final class PresetStoreSelfTest
         test("defaultFromCameraUsesLiveContextHook", PresetStoreSelfTest::defaultFromCameraUsesLiveContextHook);
         test("segmentReferenceTimeSelection", PresetStoreSelfTest::segmentReferenceTimeSelection);
         test("commonEntrypointRegistersCameraClipType", PresetStoreSelfTest::commonEntrypointRegistersCameraClipType);
+        test("cameraPresetDiskRoundTripKeepsTrajectoryAndAngles", PresetStoreSelfTest::cameraPresetDiskRoundTripKeepsTrajectoryAndAngles);
+        test("sceneSlotRebindingAndWorldSegments", PresetStoreSelfTest::sceneSlotRebindingAndWorldSegments);
+        test("shiftReplayMapAndTimeOriginPure", PresetStoreSelfTest::shiftReplayMapAndTimeOriginPure);
+        test("bbsNativeClipAndLibraryImport", PresetStoreSelfTest::bbsNativeClipAndLibraryImport);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -1575,6 +1579,394 @@ public final class PresetStoreSelfTest
             check(!lm.getString("bbs.ui.camera.clips." + com.movablecamera.clip.MovableCameraClip.LINK.toString(), "").isEmpty(), lang + " has context menu label for movable clip type");
         }
     }
+    private static mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> localClipFactory()
+    {
+        mchorse.bbs_mod.utils.keyframes.factories.KeyframeFactories.setup();
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> f = new mchorse.bbs_mod.utils.factory.MapFactory<>();
+
+        f.register(com.movablecamera.clip.MovableCameraClip.LINK, com.movablecamera.clip.MovableCameraClip.class);
+        f.register(new mchorse.bbs_mod.resources.Link("bbs", "keyframes"), mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip.class);
+
+        return f;
+    }
+
+    private static mchorse.bbs_mod.camera.data.Position evalLocal(
+        com.movablecamera.clip.MovableCameraClip clip, int localTick, float transition)
+    {
+        mchorse.bbs_mod.camera.clips.CameraClipContext ctx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+
+        ctx.setup(clip.tick.get() + localTick, localTick, transition, 0);
+
+        mchorse.bbs_mod.camera.data.Position pos = new mchorse.bbs_mod.camera.data.Position();
+
+        pos.point.set(9999D, 9999D, 9999D);
+        ctx.apply(clip, pos);
+
+        return pos;
+    }
+
+    private static mchorse.bbs_mod.camera.data.Position evalInContext(
+        mchorse.bbs_mod.camera.clips.CameraClipContext ctx, com.movablecamera.clip.MovableCameraClip clip, int localTick)
+    {
+        ctx.setup(clip.tick.get() + localTick, localTick, 0F, clip.layer.get());
+
+        mchorse.bbs_mod.camera.data.Position pos = new mchorse.bbs_mod.camera.data.Position();
+
+        ctx.apply(clip, pos);
+
+        return pos;
+    }
+
+    private static void cameraPresetDiskRoundTripKeepsTrajectoryAndAngles()
+    {
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory = localClipFactory();
+        com.movablecamera.clip.MovableCameraClip src = new com.movablecamera.clip.MovableCameraClip();
+
+        src.duration.set(40);
+        src.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        src.setBaseOffset(new com.movablecamera.core.Rig(120D, 70D, -35D, 25D, -10D, 5D));
+        src.x.insert(0, 0D);
+        src.x.insert(20, 4D);
+        src.x.insert(40, -3D);
+        src.y.insert(0, 0D);
+        src.y.insert(20, 2D);
+        src.y.insert(40, 1D);
+        src.z.insert(0, 0D);
+        src.z.insert(20, -6D);
+        src.z.insert(40, 8D);
+        src.yaw.insert(0, 0D);
+        src.yaw.insert(20, 35D);
+        src.yaw.insert(40, -20D);
+        src.pitch.insert(0, 0D);
+        src.pitch.insert(20, -15D);
+        src.pitch.insert(40, 10D);
+        src.roll.insert(0, 0D);
+        src.roll.insert(20, 12D);
+        src.roll.insert(40, -8D);
+        src.fov.insert(0, 70D);
+        src.fov.insert(20, 60D);
+        src.fov.insert(40, 80D);
+
+        PresetEntry entry = new PresetEntry();
+
+        entry.kind = PresetKind.CAMERA;
+        entry.name = "WorldCam";
+        entry.payload = ScenePresets.captureCamera(src, factory);
+
+        File dir = freshDir("cam-roundtrip");
+        PresetStore store = new PresetStore(dir);
+        PresetEntry saved = store.create(entry);
+
+        check(saved != null, "camera preset written to disk");
+
+        PresetStore reloadedStore = new PresetStore(dir);
+        PresetEntry reloaded = reloadedStore.get(saved.id);
+
+        check(reloaded != null && reloaded.payload.has("camera", BaseType.TYPE_MAP), "reloaded camera map present");
+
+        mchorse.bbs_mod.utils.clips.Clips target = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+        com.movablecamera.core.Vec3 placement = new com.movablecamera.core.Vec3(500D, 64D, -200D);
+        com.movablecamera.clip.MovableCameraClip applied = ScenePresets.applyCameraTo(
+            factory, reloaded.payload.getMap("camera"), target, placement, 100, ""
+        );
+
+        check(target.get().size() == 1, "applied clip added to target Clips container");
+        check(applied.tick.get() == 100, "applied clip starts at apply cursor tick");
+        check(applied.anchorMode.get() == com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD, "world anchor mode restored");
+        check(applied.anchorEntity.get().isEmpty(), "world preset carries no character id");
+
+        double dx = placement.x - 120D;
+        double dy = placement.y - 70D;
+        double dz = placement.z - (-35D);
+        float[] samples = {0F, 0.5F, 7.25F, 20F, 33.75F, 40F};
+
+        for (float localT : samples)
+        {
+            int base = (int) Math.floor(localT);
+            float frac = localT - base;
+            mchorse.bbs_mod.camera.data.Position expected = evalLocal(src, base, frac);
+
+            /* Evaluate applied through the real container + context path like CameraWorkCameraController. */
+            mchorse.bbs_mod.camera.clips.CameraClipContext ctx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+            ctx.clips = target;
+            ctx.setup(100 + base, base, frac, applied.layer.get());
+            mchorse.bbs_mod.camera.data.Position actual = new mchorse.bbs_mod.camera.data.Position();
+            ctx.apply(applied, actual);
+
+            String tag = "t=" + localT;
+
+            assertClose(tag + " world x translated", expected.point.x + dx, actual.point.x, 1E-4);
+            assertClose(tag + " world y translated", expected.point.y + dy, actual.point.y, 1E-4);
+            assertClose(tag + " world z translated", expected.point.z + dz, actual.point.z, 1E-4);
+            assertClose(tag + " yaw exact", expected.angle.yaw, actual.angle.yaw, 1E-3);
+            assertClose(tag + " pitch exact", expected.angle.pitch, actual.angle.pitch, 1E-3);
+            assertClose(tag + " roll exact", expected.angle.roll, actual.angle.roll, 1E-3);
+            assertClose(tag + " fov exact", expected.angle.fov, actual.angle.fov, 1E-3);
+        }
+    }
+
+    private static void sceneSlotRebindingAndWorldSegments()
+    {
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory = localClipFactory();
+        com.movablecamera.clip.MovableCameraClip src = new com.movablecamera.clip.MovableCameraClip();
+
+        src.duration.set(60);
+        src.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        src.anchorEntity.set("SOURCE_A");
+        src.anchorSlot.set(0);
+        src.setBaseOffset(new com.movablecamera.core.Rig(2D, 3D, -1D, 15D, 0D, 0D));
+        src.x.insert(0, 0D);
+        src.x.insert(30, 6D);
+        src.y.insert(0, 1D);
+        src.y.insert(30, 2D);
+        src.z.insert(0, 0D);
+        src.z.insert(30, 3D);
+        src.yaw.insert(0, 0D);
+        src.yaw.insert(30, 30D);
+        src.pitch.insert(0, 0D);
+        src.roll.insert(0, 0D);
+
+        com.movablecamera.clip.AnchorSegment worldSeg = new com.movablecamera.clip.AnchorSegment("0");
+
+        worldSeg.start.set(0F);
+        worldSeg.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        worldSeg.setOffset(new com.movablecamera.core.Rig(10D, 80D, 20D, 5D, 0D, 0D));
+
+        com.movablecamera.clip.AnchorSegment charSeg = new com.movablecamera.clip.AnchorSegment("1");
+
+        charSeg.start.set(10F);
+        charSeg.mode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        charSeg.entity.set("SOURCE_C");
+        charSeg.slot.set(2);
+        charSeg.setOffset(new com.movablecamera.core.Rig(0D, 2D, 4D, -20D, 0D, 0D));
+
+        src.segments.addSegment(worldSeg);
+        src.segments.addSegment(charSeg);
+
+        MapType clipMap = factory.toData(src);
+        com.movablecamera.core.Vec3 placement = new com.movablecamera.core.Vec3(100D, 10D, -50D);
+        java.util.List<String> createdIds = java.util.Arrays.asList("NEW_0", "NEW_1", "NEW_2");
+
+        mchorse.bbs_mod.utils.clips.Clips target = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+        com.movablecamera.clip.MovableCameraClip applied = ScenePresets.applySceneCameraTo(
+            factory, clipMap, 1, createdIds, target, placement, 50
+        );
+
+        check("NEW_1".equals(applied.anchorEntity.get()), "base binding rebound to bind slot 1's new id");
+        check(applied.anchorSlot.get() == 1, "anchor_slot updated to bind slot");
+        check("NEW_2".equals(applied.segments.all().get(1).entity.get()), "segment binding uses its own slot 2 new id");
+        check(applied.anchorPos.get().x == 2D, "character-relative base offset position preserved");
+
+        /* Live evaluation through contextLookup (requires NEW_1 / NEW_2 present in ctx.entities,
+         * which PresetUi.applyToEditor guarantees via restartActions -> createEntities). */
+        mchorse.bbs_mod.camera.clips.CameraClipContext ctx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+        ctx.clips = target;
+        ctx.entities.put("NEW_1", entityProxy(500D, 65D, 600D, 10F, 0F));
+        ctx.entities.put("NEW_2", entityProxy(300D, 70D, -100D, -30F, 0F));
+
+        /* t=5: world segment active, its world pos was shifted by placement -> (110, 90, -30), yaw 5. */
+        com.movablecamera.core.Rig expectedWorldAnchor = new com.movablecamera.core.Rig(110D, 90D, -30D, 5D, 0D, 0D);
+        com.movablecamera.core.Rig expectedWorldCam = com.movablecamera.core.RigMath.compose(expectedWorldAnchor, applied.localPoseAt(5F));
+        mchorse.bbs_mod.camera.data.Position actualWorldCam = evalInContext(ctx, applied, 5);
+
+        check(expectedWorldCam.approximately(com.movablecamera.clip.MovableCameraClip.poseOf(actualWorldCam), 1E-3),
+            "world segment evaluates at translated world pos, got " + com.movablecamera.clip.MovableCameraClip.poseOf(actualWorldCam));
+
+        /* t=15: character segment bound to NEW_2 -> entity frame (entityYaw + 180) o offset o local. */
+        com.movablecamera.core.Rig frameB = com.movablecamera.core.RigMath.entityFrame(300D, 70D, -100D, -30D, 0D, false);
+        com.movablecamera.core.Rig expectedCharAnchor = com.movablecamera.core.RigMath.compose(
+            frameB, applied.segments.all().get(1).offset()
+        );
+        com.movablecamera.core.Rig expectedCharCam = com.movablecamera.core.RigMath.compose(expectedCharAnchor, applied.localPoseAt(15F));
+        mchorse.bbs_mod.camera.data.Position actualCharCam = evalInContext(ctx, applied, 15);
+
+        assertClose("char segment world x", expectedCharCam.x, actualCharCam.point.x, 1E-3);
+        assertClose("char segment world y", expectedCharCam.y, actualCharCam.point.y, 1E-3);
+        assertClose("char segment world z", expectedCharCam.z, actualCharCam.point.z, 1E-3);
+        assertClose("char segment world yaw", expectedCharCam.yaw, actualCharCam.angle.yaw, 1E-3);
+        assertClose("char segment world pitch", expectedCharCam.pitch, actualCharCam.angle.pitch, 1E-3);
+        assertClose("char segment world roll", expectedCharCam.roll, actualCharCam.angle.roll, 1E-3);
+    }
+
+    private static mchorse.bbs_mod.forms.entities.IEntity entityProxy(double x, double y, double z, float yaw, float pitch)
+    {
+        return (mchorse.bbs_mod.forms.entities.IEntity) java.lang.reflect.Proxy.newProxyInstance(
+            mchorse.bbs_mod.forms.entities.IEntity.class.getClassLoader(),
+            new Class<?>[] {mchorse.bbs_mod.forms.entities.IEntity.class},
+            (proxy, method, args) ->
+            {
+                switch (method.getName())
+                {
+                    case "getX": return x;
+                    case "getY": return y;
+                    case "getZ": return z;
+                    case "getYaw": return yaw;
+                    case "getPitch": return pitch;
+                    default:
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) return Boolean.FALSE;
+                        if (rt == float.class) return 0F;
+                        if (rt == double.class) return 0D;
+                        if (rt == long.class) return 0L;
+                        if (rt == int.class || rt == short.class || rt == byte.class) return 0;
+                        return null;
+                }
+            }
+        );
+    }
+
+    private static void shiftReplayMapAndTimeOriginPure()
+    {
+        mchorse.bbs_mod.data.types.MapType keyframes = new mchorse.bbs_mod.data.types.MapType();
+
+        keyframes.put("x", channel(key(200F, 100D), key(220F, 110D)));
+        keyframes.put("y", channel(key(210F, 60D)));
+        keyframes.put("z", channel(key(205F, -30D)));
+        keyframes.put("yaw", channel(key(140F, 45D), key(230F, 90D)));
+
+        MapType replay = new MapType();
+
+        replay.put("keyframes", keyframes);
+        replay.putString("form_marker", "untouched");
+
+        MapType copy = (MapType) replay.copy();
+
+        ScenePresets.shiftReplayMap(copy, -10D, 5D, 20D);
+
+        assertClose("original x untouched", 100D, replay.getMap("keyframes").getMap("x").getList("keyframes").get(0).asMap().getDouble("value"), 1E-9);
+        assertClose("x shifted", 90D, copy.getMap("keyframes").getMap("x").getList("keyframes").get(0).asMap().getDouble("value"), 1E-9);
+        assertClose("y shifted", 65D, copy.getMap("keyframes").getMap("y").getList("keyframes").get(0).asMap().getDouble("value"), 1E-9);
+        assertClose("z shifted", -10D, copy.getMap("keyframes").getMap("z").getList("keyframes").get(0).asMap().getDouble("value"), 1E-9);
+        assertClose("yaw untouched", 45D, copy.getMap("keyframes").getMap("yaw").getList("keyframes").get(0).asMap().getDouble("value"), 1E-9);
+        assertClose("tick untouched", 200D, copy.getMap("keyframes").getMap("x").getList("keyframes").get(0).asMap().getFloat("tick"), 1E-6);
+        check("untouched".equals(copy.getString("form_marker")), "non-keyframe field untouched");
+
+        mchorse.bbs_mod.data.types.ListType list = new mchorse.bbs_mod.data.types.ListType();
+
+        list.add(replay);
+        check(Math.abs(ScenePresets.packageTimeOrigin(list) - 140F) < 1E-6, "time origin takes earliest tick across all channels, got " + ScenePresets.packageTimeOrigin(list));
+        check(ScenePresets.packageTimeOrigin(new mchorse.bbs_mod.data.types.ListType()) == 0F, "empty list time origin is 0");
+
+        mchorse.bbs_mod.data.types.MapType bbsPreset = new MapType();
+        mchorse.bbs_mod.data.types.ListType bbsReplays = new mchorse.bbs_mod.data.types.ListType();
+
+        bbsReplays.add(replay);
+        bbsPreset.put("replays", bbsReplays);
+        PresetEntry converted = BbsReplayPresets.toCharacterPreset(bbsPreset, "Walk");
+
+        check(Math.abs(converted.payload.getFloat("time_origin") - 140F) < 1E-6, "imported BBS replay preset stores relative time origin");
+    }
+
+    private static void bbsNativeClipAndLibraryImport() throws Exception
+    {
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory = localClipFactory();
+
+        com.movablecamera.clip.MovableCameraClip camA = new com.movablecamera.clip.MovableCameraClip();
+        camA.duration.set(30);
+        camA.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        camA.setBaseOffset(new com.movablecamera.core.Rig(50D, 65D, 20D, 0D, 0D, 0D));
+        camA.x.insert(0, 0D);
+        camA.x.insert(20, 3D);
+        camA.tick.set(0);
+
+        com.movablecamera.clip.MovableCameraClip camB = new com.movablecamera.clip.MovableCameraClip();
+        camB.duration.set(30);
+        camB.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        camB.setBaseOffset(new com.movablecamera.core.Rig(70D, 66D, 30D, 0D, 0D, 0D));
+        camB.z.insert(0, 1D);
+        camB.z.insert(20, 9D);
+        camB.tick.set(12);
+
+        File bbsRoot = freshDir("bbs-native");
+        File replaysDir = new File(bbsRoot, "replays");
+        File clipsDir = new File(bbsRoot, "clips");
+        File subDir = new File(replaysDir, "sub");
+
+        subDir.mkdirs();
+        clipsDir.mkdirs();
+
+        /* BBS native replay preset (keys at source film ticks 100..120). */
+        MapType kf = new MapType();
+        kf.put("x", channel(key(100F, 30D), key(120F, 50D)));
+        kf.put("y", channel(key(100F, 64D)));
+        kf.put("z", channel(key(100F, -10D)));
+        MapType repMap = new MapType();
+        repMap.put("keyframes", kf);
+        MapType bbsReplayData = new MapType();
+        mchorse.bbs_mod.data.types.ListType rList = new mchorse.bbs_mod.data.types.ListType();
+        rList.add(repMap);
+        bbsReplayData.put("replays", rList);
+
+        File walkFile = new File(subDir, "walk.json");
+        check(mchorse.bbs_mod.data.DataToString.writeSilently(walkFile, bbsReplayData, true), "write fake BBS replay preset");
+
+        MapType singleClips = new MapType();
+        mchorse.bbs_mod.data.types.ListType cList1 = new mchorse.bbs_mod.data.types.ListType();
+        cList1.add(factory.toData(camA));
+        singleClips.put("clips", cList1);
+        File shotFile = new File(clipsDir, "shot.json");
+        check(mchorse.bbs_mod.data.DataToString.writeSilently(shotFile, singleClips, true), "write fake BBS clip preset");
+
+        MapType stockClips = new MapType();
+        mchorse.bbs_mod.data.types.ListType sList = new mchorse.bbs_mod.data.types.ListType();
+        sList.add(factory.toData(new mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip()));
+        stockClips.put("clips", sList);
+        File stockFile = new File(clipsDir, "stock.json");
+        check(mchorse.bbs_mod.data.DataToString.writeSilently(stockFile, stockClips, true), "write stock BBS clip preset");
+
+        PresetStore store = new PresetStore(freshDir("bbs-import-lib"));
+        int[] skipped = new int[1];
+        List<PresetEntry> imported = store.importBbsPresets(replaysDir, clipsDir, factory, skipped);
+
+        check(imported.size() == 2, "imported 1 replay preset + 1 movable clip preset, got " + imported.size());
+        check(skipped[0] == 1, "stock non-movable clip preset skipped with reason counted");
+        check(walkFile.isFile() && shotFile.isFile() && stockFile.isFile(), "BBS source files never moved or deleted");
+
+        PresetEntry charEntry = null;
+        PresetEntry camEntry = null;
+
+        for (PresetEntry e : imported)
+        {
+            if (e.isCharacterOnly()) charEntry = e;
+            else if (e.kind == PresetKind.CAMERA) camEntry = e;
+        }
+
+        check(charEntry != null && "sub".equals(charEntry.category), "BBS replay preset becomes character preset in subfolder category");
+        check(Math.abs(charEntry.payload.getFloat("time_origin") - 100F) < 1E-5, "BBS character preset time origin is first key tick 100");
+        check(camEntry != null && camEntry.payload.has("camera", BaseType.TYPE_MAP), "BBS movable clip preset becomes camera preset");
+
+        int[] skippedAgain = new int[1];
+        List<PresetEntry> second = store.importBbsPresets(replaysDir, clipsDir, factory, skippedAgain);
+
+        check(second.isEmpty() && skippedAgain[0] == 1, "second import skips already-imported sources without re-counting them; unconvertible stock file still skipped");
+
+        /* Multiple world cameras in one BBS clip preset -> multi-camera scene payload with offsets. */
+        MapType twoClips = new MapType();
+        mchorse.bbs_mod.data.types.ListType twoList = new mchorse.bbs_mod.data.types.ListType();
+        twoList.add(factory.toData(camA));
+        twoList.add(factory.toData(camB));
+        twoClips.put("clips", twoList);
+        File twoFile = new File(store.getImportsDir(), "two.json");
+        check(mchorse.bbs_mod.data.DataToString.writeSilently(twoFile, twoClips, true), "write multi-clip preset to imports");
+
+        PresetEntry multi = store.importFile(twoFile, "shots", factory);
+
+        check(multi.kind == PresetKind.SCENE && multi.cameraCount() == 2 && multi.characterCount() == 0, "multi-camera clip preset has 2 cameras and 0 replays");
+        MapType secondEntry = multi.payload.getList("cameras").get(1).asMap();
+        check(secondEntry.getInt("offset_tick", -1) == 12, "second camera keeps 12-tick offset");
+
+        mchorse.bbs_mod.utils.clips.Clips container = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+        com.movablecamera.clip.MovableCameraClip appliedB = ScenePresets.applySceneCameraTo(
+            factory, secondEntry.getMap("clip"), -1, java.util.Collections.emptyList(), container,
+            new com.movablecamera.core.Vec3(200D, 0D, 0D), 40 + secondEntry.getInt("offset_tick", 0)
+        );
+
+        check(appliedB.tick.get() == 52, "second camera starts at cursor 40 + offset 12 = 52");
+        assertClose("relative anchor x preserved + placed", 220D, appliedB.anchorPos.get().x, 1E-5);
+        assertClose("relative anchor y preserved + placed", 1D, appliedB.anchorPos.get().y, 1E-5);
+        assertClose("relative anchor z preserved + placed", 10D, appliedB.anchorPos.get().z, 1E-5);
+    }
+
     private static MapType key(float tick, double value)
     {
         MapType key = new MapType();

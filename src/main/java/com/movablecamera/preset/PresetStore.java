@@ -1,8 +1,12 @@
 package com.movablecamera.preset;
 
+import mchorse.bbs_mod.BBSMod;
+import mchorse.bbs_mod.camera.clips.ClipFactoryData;
 import mchorse.bbs_mod.data.DataToString;
 import mchorse.bbs_mod.data.types.BaseType;
 import mchorse.bbs_mod.data.types.MapType;
+import mchorse.bbs_mod.utils.clips.Clip;
+import mchorse.bbs_mod.utils.factory.IFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -704,6 +708,14 @@ public final class PresetStore
      */
     public PresetEntry importFile(File file, String folder) throws IOException
     {
+        /* Resolve BBS's clip factory lazily inside the BBS-clip branch so importing replay or addon
+         * presets never initializes BBSMod (and works on a plain JVM). */
+        return this.importFile(file, folder, null);
+    }
+
+    /** Factory-injected overload of {@link #importFile(File, String)} (headless tests). */
+    public PresetEntry importFile(File file, String folder, IFactory<Clip, ClipFactoryData> clipFactory) throws IOException
+    {
         BaseType type = DataToString.read(file);
 
         if (type == null || !type.isMap())
@@ -723,9 +735,13 @@ public final class PresetStore
         {
             entry = BbsReplayPresets.toCharacterPreset(map, baseName);
         }
+        else if (BbsClipPresets.isBbsClipsPreset(map))
+        {
+            entry = BbsClipPresets.toPresetEntry(map, baseName, clipFactory != null ? clipFactory : BBSMod.getFactoryCameraClips());
+        }
         else
         {
-            throw new IllegalArgumentException("Not a Movable Camera preset or a BBS replay preset.");
+            throw new IllegalArgumentException("Not a Movable Camera preset, a BBS replay preset or a BBS clip preset.");
         }
 
         entry.id = "";
@@ -750,6 +766,138 @@ public final class PresetStore
         }
 
         return created;
+    }
+
+    /**
+     * Pulls presets saved by BBS's own dialogs ({@code presets/replays/*.json} from the replay
+     * list's Presets dialog and {@code presets/clips/*.json} from the camera timeline's Presets
+     * dialog) into this addon's library. Source files in BBS's folders are never moved or deleted,
+     * sub-folders become categories, and files already imported once (tracked by {@code source})
+     * are skipped so pressing the button twice does not create duplicates. Files that cannot be
+     * converted (e.g. a character-referenced camera layer saved without its characters) are counted
+     * in {@code skippedCount[0]} if provided, and skipped without aborting the batch.
+     */
+    public List<PresetEntry> importBbsPresets(File replaysDir, File clipsDir, IFactory<Clip, ClipFactoryData> clipFactory, int[] skippedCount)
+    {
+        List<PresetEntry> imported = new ArrayList<>();
+        int[] skipped = skippedCount != null ? skippedCount : new int[1];
+        skipped[0] = 0;
+
+        this.collectBbsNative(replaysDir, replaysDir, true, clipFactory, imported, skipped);
+        this.collectBbsNative(clipsDir, clipsDir, false, clipFactory, imported, skipped);
+
+        return imported;
+    }
+
+    private void collectBbsNative(File root, File dir, boolean replays, IFactory<Clip, ClipFactoryData> clipFactory, List<PresetEntry> imported, int[] skipped)
+    {
+        if (root == null || dir == null || !dir.isDirectory())
+        {
+            return;
+        }
+
+        File[] files = dir.listFiles();
+
+        if (files == null)
+        {
+            return;
+        }
+
+        java.util.Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+        for (File file : files)
+        {
+            if (file.getName().startsWith("."))
+            {
+                continue;
+            }
+
+            if (file.isDirectory())
+            {
+                this.collectBbsNative(root, file, replays, clipFactory, imported, skipped);
+                continue;
+            }
+
+            if (!file.isFile() || !file.getName().toLowerCase(Locale.ROOT).endsWith(".json"))
+            {
+                continue;
+            }
+
+            String relPath = root.toURI().relativize(file.toURI()).getPath();
+            String sourceKey = "BBS preset: " + (replays ? "replays/" : "clips/") + relPath;
+
+            if (this.hasSource(sourceKey))
+            {
+                continue;
+            }
+
+            String folder = root.toURI().relativize(file.getParentFile().toURI()).getPath().replaceAll("/$", "");
+            String baseName = file.getName().replaceFirst("(?i)\\.json$", "");
+
+            try
+            {
+                BaseType type = DataToString.read(file);
+
+                if (type == null || !type.isMap())
+                {
+                    skipped[0] += 1;
+                    continue;
+                }
+
+                MapType map = type.asMap();
+                PresetEntry entry;
+
+                if (replays && BbsReplayPresets.isBbsReplayPreset(map))
+                {
+                    entry = BbsReplayPresets.toCharacterPreset(map, baseName);
+                }
+                else if (!replays && BbsClipPresets.isBbsClipsPreset(map))
+                {
+                    entry = BbsClipPresets.toPresetEntry(map, baseName, clipFactory);
+                }
+                else
+                {
+                    skipped[0] += 1;
+                    continue;
+                }
+
+                entry.source = sourceKey;
+
+                if (entry.category.isEmpty() && !folder.isEmpty())
+                {
+                    entry.category = folder;
+                }
+
+                PresetEntry created = this.create(entry);
+
+                if (created == null)
+                {
+                    skipped[0] += 1;
+                }
+                else
+                {
+                    imported.add(created);
+                }
+            }
+            catch (Exception e)
+            {
+                skipped[0] += 1;
+                LOGGER.warn("Skipping BBS preset {}: {}", file.getName(), e.getMessage());
+            }
+        }
+    }
+
+    private boolean hasSource(String sourceKey)
+    {
+        for (PresetEntry entry : this.entries.values())
+        {
+            if (sourceKey.equals(entry.source))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
