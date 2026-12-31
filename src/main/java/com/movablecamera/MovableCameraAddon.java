@@ -1,9 +1,13 @@
 package com.movablecamera;
 
+import com.movablecamera.clip.MovableCameraClip;
 import mchorse.bbs_mod.api.BBSAddonMod;
 import mchorse.bbs_mod.api.BBSApi;
 import mchorse.bbs_mod.api.Subscribe;
+import mchorse.bbs_mod.api.events.RegisterCameraClipsEvent;
 import mchorse.bbs_mod.api.events.RegisterSourcePacksEvent;
+import mchorse.bbs_mod.camera.clips.ClipFactoryData;
+import mchorse.bbs_mod.ui.utils.icons.Icons;
 
 /**
  * Common (both sides) entry point of the Movable Camera Layer addon.
@@ -17,5 +21,12 @@ public class MovableCameraAddon implements BBSAddonMod
     {
         BBSApi.requireVersion(MOD_ID, 1);
         event.registerAddon(MOD_ID, MovableCameraAddon.class);
+    }
+
+    /** Registers the camera clip type on BOTH sides; must live on bbs-addon (posted in common init). */
+    @Subscribe
+    public void onCameraClips(RegisterCameraClipsEvent event)
+    {
+        event.factory.register(MovableCameraClip.LINK, MovableCameraClip.class, new ClipFactoryData(Icons.CAMERA, 0x10a8c8));
     }
 }

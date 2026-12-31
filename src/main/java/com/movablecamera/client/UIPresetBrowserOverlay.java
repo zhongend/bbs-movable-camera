@@ -9,7 +9,6 @@ import com.movablecamera.preset.PresetStore;
 import com.movablecamera.preset.ScenePresets;
 import mchorse.bbs_mod.camera.Camera;
 import mchorse.bbs_mod.film.Film;
-import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
@@ -23,10 +22,8 @@ import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlayPanel;
 import mchorse.bbs_mod.ui.utils.UI;
 import mchorse.bbs_mod.ui.utils.ScrollDirection;
-import mchorse.bbs_mod.ui.utils.icons.Icons;
 import net.minecraft.client.MinecraftClient;
 
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -502,39 +499,19 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             return;
         }
 
-        PresetEntry entry = new PresetEntry();
-        String title = clip.title.get().isEmpty() ? "" : clip.title.get();
         boolean bundled = clip.referencesCharacter();
+        PresetEntry created;
 
-        if (bundled)
+        try
         {
-            /* A character-referenced layer (base binding or any binding switch) is never saved
-             * alone: every referenced character is bundled into the same preset so the package
-             * stays self-contained and portable across saves. */
-            try
-            {
-                entry.payload = ScenePresets.captureScene(film, clip, Collections.emptyList());
-            }
-            catch (Exception e)
-            {
-                PresetUi.notify(context, true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + e.getMessage());
-
-                return;
-            }
-
-            entry.kind = PresetKind.SCENE;
-            entry.name = title.isEmpty() ? MCKeys.NEW_SCENE_DEFAULT_NAME.get() : title;
+            created = PresetUi.captureAndStore(this.store, film, clip);
         }
-        else
+        catch (Exception e)
         {
-            entry.kind = PresetKind.CAMERA;
-            entry.payload = ScenePresets.captureCamera(clip);
-            entry.name = title.isEmpty() ? MCKeys.NEW_PRESET_DEFAULT_NAME.get() : title;
+            PresetUi.notify(context, true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + e.getMessage());
+
+            return;
         }
-
-        entry.source = film.getId();
-
-        PresetEntry created = this.store.create(entry);
 
         if (created == null)
         {

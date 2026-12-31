@@ -5,6 +5,7 @@ import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
+import com.movablecamera.preset.PresetEntry;
 import mchorse.bbs_mod.camera.Camera;
 import mchorse.bbs_mod.camera.clips.CameraClipContext;
 import mchorse.bbs_mod.camera.data.Point;
@@ -27,6 +28,7 @@ import mchorse.bbs_mod.ui.framework.elements.input.UITrackpad;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIListOverlayPanel;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
 import mchorse.bbs_mod.ui.utils.UI;
+import mchorse.bbs_mod.ui.utils.UIUtils;
 import mchorse.bbs_mod.utils.clips.ClipContext;
 
 import java.util.ArrayList;
@@ -48,6 +50,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIButton entityButton;
     private UIToggle followPitch;
     private UIButton rebaseButton;
+    private UIButton presetBrowserButton;
+    private UIButton presetCaptureButton;
     private UIButton resetButton;
     private UIToggle showPathToggle;
     private UIToggle showGizmoToggle;
@@ -127,6 +131,11 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.resetButton = new UIButton(MCKeys.BTN_RESET, (b) -> this.resetAnchor());
         this.resetButton.tooltip(MCKeys.BTN_RESET_TOOLTIP);
 
+        /* Layer preset actions sit with this layer's own controls, not over the 3D preview. */
+        this.presetBrowserButton = new UIButton(MCKeys.TOOL_BUTTON, (b) -> this.openPresetBrowser());
+        this.presetCaptureButton = new UIButton(MCKeys.BROWSE_CAPTURE_CAMERA, (b) -> this.captureLayerToPreset());
+        this.presetCaptureButton.tooltip(MCKeys.BROWSE_CAPTURE_CAMERA_TOOLTIP);
+
         /* Preview visualization toggles (stored on the clip, so they travel with it). */
         this.showPathToggle = this.toggle(MCKeys.SHOW_PATH, clip.showPath);
         this.showPathToggle.tooltip(MCKeys.SHOW_PATH_TOOLTIP);
@@ -149,7 +158,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
             UI.row(yaw, pitch, roll),
             UI.row(this.rebaseButton, this.resetButton),
             this.showPathToggle,
-            this.showGizmoToggle
+            this.showGizmoToggle,
+            UI.row(this.presetBrowserButton, this.presetCaptureButton)
         );
     }
 
@@ -533,6 +543,60 @@ public class UIMovableCameraClip extends UIKeyframeClip
         {
             context.notifySuccess(IKey.constant(key));
         }
+    }
+
+    private mchorse.bbs_mod.ui.film.UIFilmPanel filmPanel()
+    {
+        return this.editor instanceof UIClipsPanel panel ? panel.filmPanel : null;
+    }
+
+    /** Opens the preset browser from the layer's own button row (replaces the old preview button). */
+    private void openPresetBrowser()
+    {
+        mchorse.bbs_mod.ui.film.UIFilmPanel filmPanel = this.filmPanel();
+        UIContext context = this.getContext();
+
+        if (filmPanel != null && context != null)
+        {
+            UIUtils.playClick();
+            UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(filmPanel, MovableCameraStore.get()), 580, 0.82F);
+        }
+    }
+
+    /** One-click capture of this layer into the preset library with the shared bundling rule. */
+    private void captureLayerToPreset()
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        Film film = this.editor.getFilm();
+
+        if (film == null || clip == null)
+        {
+            this.notify(MCKeys.BROWSE_CAPTURE_NEED_CLIP.get(), true);
+
+            return;
+        }
+
+        PresetEntry entry;
+
+        try
+        {
+            entry = PresetUi.captureAndStore(MovableCameraStore.get(), film, clip);
+        }
+        catch (Exception e)
+        {
+            PresetUi.notify(this.getContext(), true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + e.getMessage());
+
+            return;
+        }
+
+        if (entry == null)
+        {
+            this.notify(MCKeys.MSG_STORE_ERROR.get(), true);
+
+            return;
+        }
+
+        this.notify(MCKeys.BROWSE_CAPTURED.get(), false);
     }
 
     /**

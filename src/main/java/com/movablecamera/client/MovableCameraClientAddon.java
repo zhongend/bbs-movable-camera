@@ -9,8 +9,6 @@ import mchorse.bbs_mod.api.client.events.RegisterClipPanelsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterDashboardPanelsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterFilmToolsEvent;
 import mchorse.bbs_mod.api.client.events.RegisterL10nEvent;
-import mchorse.bbs_mod.api.events.RegisterCameraClipsEvent;
-import mchorse.bbs_mod.camera.clips.ClipFactoryData;
 import mchorse.bbs_mod.ui.dashboard.UIDashboard;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIBaseMenu;
@@ -64,13 +62,6 @@ public class MovableCameraClientAddon implements BBSAddonMod
         /* Touch the store early so its folders exist before the first capture. */
         MovableCameraStore.get();
         LOGGER.info("Movable Camera Layer ready ({} presets in library).", MovableCameraStore.get().size());
-    }
-
-    /** Registers the movable camera layer as a first-class camera clip type. */
-    @Subscribe
-    public void onCameraClips(RegisterCameraClipsEvent event)
-    {
-        event.factory.register(MovableCameraClip.LINK, MovableCameraClip.class, new ClipFactoryData(Icons.CAMERA, 0x10a8c8));
     }
 
     /** Gives the clip type its properties panel (keyframes + anchor section). */

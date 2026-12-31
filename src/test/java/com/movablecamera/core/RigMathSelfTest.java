@@ -40,7 +40,7 @@ public final class RigMathSelfTest
         test("cameraBasisMatchesBbsConventions", RigMathSelfTest::cameraBasisMatchesBbsConventions);
         test("eulerRoundTripAndGimbalPoles", RigMathSelfTest::eulerRoundTripAndGimbalPoles);
         test("wrapDegrees", RigMathSelfTest::wrapDegrees);
-        test("overlayVisibilityAndClickPriority", RigMathSelfTest::overlayVisibilityAndClickPriority);
+        test("overlayVisibilityAndToggleRules", RigMathSelfTest::overlayVisibilityAndToggleRules);
         test("viewDepthAcrossCameraAngles", RigMathSelfTest::viewDepthAcrossCameraAngles);
         test("adaptiveRebaseCurveFit", RigMathSelfTest::adaptiveRebaseCurveFit);
 
@@ -645,7 +645,7 @@ public final class RigMathSelfTest
         }
     }
 
-    private static void overlayVisibilityAndClickPriority()
+    private static void overlayVisibilityAndToggleRules()
     {
         /* Clean paused edit preview in free/orbit view: allowed. */
         assertTrue(OverlayMath.allowOverlays(false, false, false, false, false, false, false, false), "clean edit preview allows overlays");
@@ -665,11 +665,6 @@ public final class RigMathSelfTest
         assertTrue(OverlayMath.showPath(true, true) && !OverlayMath.showGizmo(true, false), "gizmo off must not hide trajectory");
         assertTrue(!OverlayMath.showPath(true, false) && OverlayMath.showGizmo(true, true), "path off must not hide gizmo");
         assertTrue(!OverlayMath.showPath(false, true) && !OverlayMath.showGizmo(false, true), "forbidden view hides both regardless of flags");
-
-        /* Click routing: left click inside button goes to button, right click or outside goes on. */
-        assertTrue(OverlayMath.buttonClickFirst(0, true), "LMB on button claims button");
-        assertTrue(!OverlayMath.buttonClickFirst(1, true), "right click does not trigger button");
-        assertTrue(!OverlayMath.buttonClickFirst(0, false), "LMB outside button reaches gizmo");
     }
 
     private static void viewDepthAcrossCameraAngles()

@@ -44,6 +44,7 @@ public final class PresetStoreSelfTest
         test("presetStoreWriteFirstAndListenerSafety", PresetStoreSelfTest::presetStoreWriteFirstAndListenerSafety);
         test("defaultFromCameraUsesLiveContextHook", PresetStoreSelfTest::defaultFromCameraUsesLiveContextHook);
         test("segmentReferenceTimeSelection", PresetStoreSelfTest::segmentReferenceTimeSelection);
+        test("commonEntrypointRegistersCameraClipType", PresetStoreSelfTest::commonEntrypointRegistersCameraClipType);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -1548,6 +1549,31 @@ public final class PresetStoreSelfTest
         check(clip.segmentReferenceTime(seg2, 30F) == 30F, "new segment active at exact boundary uses cursor");
         check(clip.segmentReferenceTime(seg2, 45F) == 45F, "cursor inside second segment uses cursor");
         check(clip.segmentReferenceTime(null, 12F) == 12F, "null segment is safe");
+    }
+    private static void commonEntrypointRegistersCameraClipType() throws Exception
+    {
+        int count = 0;
+        java.lang.reflect.Method handler = null;
+        for (java.lang.reflect.Method m : com.movablecamera.MovableCameraAddon.class.getMethods())
+        {
+            if (m.getAnnotation(mchorse.bbs_mod.api.Subscribe.class) != null && m.getParameterCount() == 1 && m.getParameterTypes()[0] == mchorse.bbs_mod.api.events.RegisterCameraClipsEvent.class)
+            {
+                count++;
+                handler = m;
+            }
+        }
+        check(count == 1 && handler != null, "common bbs-addon entrypoint subscribes RegisterCameraClipsEvent exactly once");
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> f = new mchorse.bbs_mod.utils.factory.MapFactory<>();
+        handler.invoke(new com.movablecamera.MovableCameraAddon(), new mchorse.bbs_mod.api.events.RegisterCameraClipsEvent(f));
+        check(f.getKeys().contains(com.movablecamera.clip.MovableCameraClip.LINK), "factory contains clip link after event");
+        check(f.getData(com.movablecamera.clip.MovableCameraClip.LINK) != null && f.getData(com.movablecamera.clip.MovableCameraClip.LINK).icon != null, "ClipFactoryData icon/color registered");
+        check(f.create(com.movablecamera.clip.MovableCameraClip.LINK) instanceof com.movablecamera.clip.MovableCameraClip, "factory creates MovableCameraClip instances");
+        for (String lang : new String[] {"en_us", "zh_cn"})
+        {
+            java.io.File lf = new File("src/main/resources/assets/movablecamera/assets/lang/" + lang + ".json");
+            mchorse.bbs_mod.data.types.MapType lm = mchorse.bbs_mod.data.DataToString.read(lf).asMap();
+            check(!lm.getString("bbs.ui.camera.clips." + com.movablecamera.clip.MovableCameraClip.LINK.toString(), "").isEmpty(), lang + " has context menu label for movable clip type");
+        }
     }
     private static MapType key(float tick, double value)
     {

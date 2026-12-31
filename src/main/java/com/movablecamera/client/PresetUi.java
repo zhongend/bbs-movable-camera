@@ -4,6 +4,7 @@ import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetStore;
+import com.movablecamera.preset.ScenePresets;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.l10n.keys.IKey;
@@ -25,6 +26,39 @@ import java.util.function.Consumer;
 /** Small presentation helpers shared by the browser overlay and the manager panel. */
 public final class PresetUi
 {
+    /**
+     * Captures a layer under the shared bundling rule and stores it in the library.
+     * Returns the created entry, or null when the disk write fails; capture errors propagate.
+     */
+    public static PresetEntry captureAndStore(PresetStore store, Film film, MovableCameraClip clip)
+    {
+        if (store == null || film == null || clip == null)
+        {
+            return null;
+        }
+
+        PresetEntry entry = new PresetEntry();
+        String title = clip.title.get() == null || clip.title.get().isEmpty() ? "" : clip.title.get();
+        boolean bundled = clip.referencesCharacter();
+
+        if (bundled)
+        {
+            entry.payload = ScenePresets.captureScene(film, clip, Collections.emptyList());
+            entry.kind = PresetKind.SCENE;
+            entry.name = title.isEmpty() ? MCKeys.NEW_SCENE_DEFAULT_NAME.get() : title;
+        }
+        else
+        {
+            entry.kind = PresetKind.CAMERA;
+            entry.payload = ScenePresets.captureCamera(clip);
+            entry.name = title.isEmpty() ? MCKeys.NEW_PRESET_DEFAULT_NAME.get() : title;
+        }
+
+        entry.source = film.getId();
+
+        return store.create(entry);
+    }
+
     private PresetUi()
     {}
 

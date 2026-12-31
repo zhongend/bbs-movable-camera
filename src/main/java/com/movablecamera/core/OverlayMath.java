@@ -48,12 +48,6 @@ public final class OverlayMath
         return overlaysAllowed && showGizmoEnabled;
     }
 
-    /** Screen-space button claims a click when left-clicked inside its rectangle, before gizmos. */
-    public static boolean buttonClickFirst(int mouseButton, boolean insideButton)
-    {
-        return mouseButton == 0 && insideButton;
-    }
-
     /**
      * View-space depth along the camera's forward axis ({@code -z_view}) of a camera-relative point.
      * JOML names elements {@code m<column><row>}, so row 2 (the z row) is {@code (m02, m12, m22)} —

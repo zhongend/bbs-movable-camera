@@ -2,7 +2,7 @@
 
 一个 BBS Mod（Minecraft 1.20.1，BBS 2.7）插件：新增一种**可以整体移动、旋转、可以绑定到「随预设一起打包的角色」**的相机图层，以及一套**插件自带的、跨存档可用的预设库（相机预设 / 角色镜头组 / 角色预设）**。
 
-- 构建产物：`build/libs/bbs-movable-camera-1.3.1.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1）
+- 构建产物：`build/libs/bbs-movable-camera-1.3.2.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1）
 - 参考源码：`../reference/bbs-fs`（master / 1.20.4）与 `../reference/bbs-fs-1.20.1`（编译对齐的 1.20.1 分支）
 - 仅使用 BBS 官方插件 API（`RegisterCameraClipsEvent`、`RegisterClipPanelsEvent`、`RegisterFilmToolsEvent`、`RegisterDashboardPanelsEvent`、`RegisterL10nEvent` 等），**没有修改 BBS 本身**。
 
@@ -103,16 +103,16 @@ W(t) = Ref(t) ∘ A ∘ L(t)
   - 按钮：`枢轴设到镜头(保持画面)`（世界模式）、`重置锚点`
 
 **标准流程（制作一个围绕角色的镜头并做成可跨存档的预设）**
-1. 新建「可移动相机图层」，像普通关键帧图层一样飞镜头、打关键帧（世界模式，锚点在相机起点）。
+1. 在相机时间线上右键（或快捷键打开添加列表）→ 在类型列表底部选 **「可移动相机图层」** 新建图层，像普通关键帧图层一样飞镜头、打关键帧（默认世界模式，锚点在相机起点）。
 2. 把参考模式切到 `角色参考`（镜头不动）。
 3. 点「选择角色回放」选你的角色 → 镜头仍在当前游标帧原地不动，此后跟随该角色（想换参考角色随时再选，镜头在当前帧同样不跳）。
 4. 在游标帧调整构图（或直接编辑关键帧/锚点偏移）。
-5. 点预览区右上角「镜头预设」→「保存为相机预设」：因为图层是角色参考模式，会**自动连同参考角色一起打包**成「角色镜头组」。
-6. 打开任意其他存档的影片 →「镜头预设」→ 选中该预设 → 选放置点（放角色起点）→ 应用：角色与相机一起加入并自动重绑，相对构图与来源存档完全一致。
+5. 选中该图层，在右侧属性面板「锚点」分组底部点并排的 **「保存为相机预设」**：因为图层是角色参考模式，会**自动连同参考角色一起打包**成「角色镜头组」。
+6. 打开任意其他存档的影片 → 选中（或新建）一个可移动相机图层 → 在图层面板点 **「镜头预设」** → 选中该预设 → 选放置点（放角色起点）→ 应用：角色与相机一起加入并自动重绑，相对构图与来源存档完全一致。
 
 ### 2.2 编辑器里的预设浏览器
 
-影片编辑器预览区**右上角**浮动按钮 **「镜头预设」**（`FilmEditorTool` 绘制，不占面板空间）。点开「镜头与角色镜头预设」浮层：
+选中一个「可移动相机图层」后，右侧属性面板「锚点」分组底部有**两个并排按钮**：**「镜头预设」**（打开「镜头与角色镜头预设」浏览器）与 **「保存为相机预设」**（一键把当前图层按打包规则存入预设库）。预览区**不再绘制任何悬浮按钮**，不挡 3D 视野、也不抢占预览鼠标点击。浏览器浮层：
 
 - 左侧：搜索、类型过滤（全部 / 相机预设 / 角色镜头组 / 角色预设）、收藏过滤、**分类（文件夹）过滤**、预设列表；底部两个捕获按钮。纯角色预设应用后会自动切到回放编辑器展示新角色。
 - 右侧详情：统计（关键帧数/时长/角色数）、根类型（角色根/世界根）、**相机参考角色**、标签；**放置点 X/Y/Z**（默认原点，可一键取玩家位置/当前镜头位置）；旧版未打包角色的预设才出现的「绑定目标回放」；**应用到当前影片**。
@@ -195,7 +195,7 @@ W(t) = Ref(t) ∘ A ∘ L(t)
 
 ### 2.8 3D 空间操纵器（根节点 Gizmo）
 
-- **显示条件**：相机时间线可见且选中了「可移动相机图层」（启用且勾选「显示根节点操纵器」）。位置 = 当前游标帧的活动锚点世界位姿（基础或切换段）。深度在相机后方时自动隐藏。点击优先级：右上角「镜头预设」按钮矩形先于操纵器轴线判定，轴线从按钮后面经过也不会误拖。
+- **显示条件**：相机时间线可见且选中了「可移动相机图层」（启用且勾选「显示根节点操纵器」）。位置 = 当前游标帧的活动锚点世界位姿（基础或切换段）。深度在相机后方时自动隐藏。预览区无悬浮 UI 按钮，`MovableCameraTool` 只做 Gizmo/轨迹的世界渲染与 Gizmo 交互转发。
 - **三轴移动**（红 X / 绿 Y / 蓝 Z 箭头，约 72px 恒定屏幕长度）：按下后每帧用相机鼠标射线与轴线的最近点参数 `t`，平移增量 `(t_now − t_start)·axis`；轴与视线近乎平行时退化为屏幕投影法。
 - **三轴旋转**（绕 X/Y/Z 的三环，约 52px 半径）：以屏幕中心角增量累积旋转角（可连续多圈），方向由投影环的旋向自动判定；结果为绕世界轴、过锚点自身位置的刚体旋转（`B' = R_axis(θ)·B`，欧拉分解回 BBS 角度）。
 - **写回**：目标世界锚点 → 活动绑定偏移：角色参考 `Offset = E(t_cursor)⁻¹ ∘ target`；世界绑定 `Offset = target`。角色模式下仍写入该绑定的偏移，因此拖动的是「角色相对的取景」。拖动结束调用 `markLastUndoNoMerging()`，播放开始时自动取消拖动。
@@ -237,7 +237,7 @@ movable-camera/
       MovableCameraClientAddon.java  注册 Clip/面板/影片工具/Dashboard 面板/语言
       MCKeys.java                    全部文案 key（zh_cn / en_us）
       UIMovableCameraClip.java       Clip 属性面板（关键帧 + 锚点/角色参考 + 角色切换时间表）
-      MovableCameraTool.java         预览区右上角「镜头预设」按钮 + 工具总入口（转发 gizmo/轨迹）
+      MovableCameraTool.java         工具总入口（仅转发 3D 操纵器/轨迹渲染与交互，无悬浮按钮）
       AnchorGizmo.java               三轴移动/旋转操纵器（拾取、拖拽数学、3D 绘制）
       CameraTrajectory.java          相机轨迹采样与 3D 标记绘制
       WorldOverlayDraw.java          世界渲染通道的相机相对条带/方块绘制与世界→屏幕投影
@@ -252,7 +252,7 @@ movable-camera/
     assets/movablecamera/assets/lang/{zh_cn,en_us}.json
   src/test/java/com/movablecamera/
     core/RigMathSelfTest.java        定位内核自测（23 项）
-    preset/PresetStoreSelfTest.java  预设/迁移/BBS 互转/依赖/切换/深度/重设枢轴/角色重绑/存储一致性自测（21 项，真实读写磁盘）
+    preset/PresetStoreSelfTest.java  预设/迁移/BBS 互转/依赖/切换/深度/重设枢轴/角色重绑/存储一致性自测（22 项，真实读写磁盘）
   tools/check_keys.py                校验 MCKeys 与 zh_cn/en_us 语言文件完全同步
 ```
 
@@ -266,9 +266,9 @@ movable-camera/
 export JAVA_HOME=/c/vf_work/setup/jdk-21.0.12.1+1
 export PATH="$JAVA_HOME/bin:$PATH"
 
-./gradlew build          # 编译 + remapJar + 内核自测 → build/libs/bbs-movable-camera-1.3.1.jar
+./gradlew build          # 编译 + remapJar + 内核自测 → build/libs/bbs-movable-camera-1.3.2.jar
 ./gradlew kernelTest     # 纯 Java 定位内核与辅助层数学自测（23 项）
-./gradlew storeTest      # 预设/依赖/时间表/渲染深度/重绑/重设枢轴/存储一致性自测（21 项）
+./gradlew storeTest      # 预设/依赖/时间表/渲染深度/重绑/重设枢轴/存储一致性自测（22 项）
 python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步（161 个 key，无未用键）
 ```
 
@@ -313,11 +313,16 @@ python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步�
 
 
 **v1.3.1 正确性修复与镜头连续性（B 组）**
-26. **辅助层不污染成片**：轨迹与操纵器不再出现在播放（含暂停播放预览）、镜头视角（`CAMERA_MODE_CAMERA`）、角色第一人称、飞行、取戏录制与视频录制/导出（含预热）中；`showGizmo` / `showPath` 完全解耦；点击先判按钮再判轴线；修正 `WorldOverlayDraw.depthOf` 的 JOML 行列（`m02/m12/m22`）。
+26. **辅助层不污染成片**：轨迹与操纵器不再出现在播放（含暂停播放预览）、镜头视角（`CAMERA_MODE_CAMERA`）、角色第一人称、飞行、取戏录制与视频录制/导出（含预热）中；`showGizmo` / `showPath` 完全解耦（v1.3.2 起悬浮按钮整体移入图层面板，预览区不再绘制按钮）；修正 `WorldOverlayDraw.depthOf` 的 JOML 行列（`m02/m12/m22`）。
 27. **重设枢轴与 ValuePoint 通知正确性**：`rebaseAnchor` 将已烘焙的 `distance` 清空并用单次 `preNotify/postNotify(FLAG_UNMERGEABLE)` 事务包裹；`CurveFit` 对偏离线性的区段自适应细分（直线平移零加键），新键用 `insertInheriting` 保留邻近键插值样式。`ValuePoint` 修改统一 `new Point(...)` 后再 `set`，不再污染撤销前快照。`AnchorSegments.removeAt` 补全 `preNotify/sync/postNotify`。
 28. **换角色不跳画面共用换算**：基础绑定与切换段统一走 `rebindBaseToCharacter` / `rebindSegmentToCharacter`（`O_new = E_new⁻¹ ∘ A_old`，缺失目标不改动原绑定）。切换段编辑浮层（B3）在游标处于该段生效区间时按**游标帧**求连续偏移（改完当下画面不跳），游标在段外时按切换起点 `start` 求（切换边界连续）。
 29. **`fromCamera` 上下文与客户端钩子（B1）**：新增 `fromCamera(Camera, ClipContext)`、`(Camera, FrameLookup)`、`(Camera, float, FrameLookup)` 重载；BBS 原生 `UIClips` 调用的默认 `fromCamera(Camera)` 通过客户端注入的 `liveContextProvider`（`UIScreen.getCurrentMenu()` → 活跃 `UIFilmPanel.getRunner().getContext()`）拿到实时 `entities`，在角色参考下同样正确；无上下文环境（服务端/无界面）安全退回原行为。`MovableCameraClip` 本身零客户端类引用。
 30. **其余边界收口**：场景捕获锁定全部 `referencedCharacterIds()`；空过滤清空选中与草稿；分类过滤存分类名字符串；依赖检查支持 `id` 空回退 `type`、嵌套子形态类型、`replaceLink` 仅限形态数据且跳过标题/标签、槽位改绑越界拦截；BBS 回放原点按 tick 排序后取 tick0；`PresetStore` 写盘成功才更新内存、历史备份防同毫秒撞名、监听器遍历副本；清理 CameraTrajectory.MAX_SAMPLES 与 9 个未用文案 key。
+
+
+**v1.3.2 图层类型注册入口与预设按钮归位**
+31. **修复图层类型不进右键列表（根因）**：`RegisterCameraClipsEvent` 在 `BBSMod.onInitialize`（公共初始化）第 481 行就发出，而 `bbs-client-addon` 入口要到 `BBSModClient` 第 505 行才被 BBS 注册进事件总线——此前把 `onCameraClips` 写在客户端入口 `MovableCameraClientAddon` 里，订阅时事件早已发完，类型从未进入 `BBSMod.getFactoryCameraClips()`。现移到公共入口 `MovableCameraAddon.onCameraClips`（`Icons.CAMERA`、公共包），客户端右键列表底部出现「可移动相机图层」，服务端 clip 反序列化与 `ScenePresets.captureCamera` 的 `toData/fromData` 工厂往返也一并具备类型。
+32. **悬浮按钮移除、并入图层功能面板**：删除 `MovableCameraTool` 的右上角 `镜头预设` 浮动按钮、`layoutButton` 和 UI `render` 绘制（`MovableCameraTool` 仅保留 Gizmo/轨迹世界渲染与交互）；`UIMovableCameraClip` 锚点分组底部新增一排两个并排按钮「镜头预设」（打开预设浏览器）和「保存为相机预设」（一键按共享规则捕获当前图层入库）。捕获逻辑抽为 `PresetUi.captureAndStore`，浏览器按钮与图层面板按钮共用。
 
 ---
 
@@ -326,11 +331,11 @@ python tools/check_keys.py   # 校验 MCKeys 与两份语言文件完全同步�
 **已验证（本机实际执行）：**
 - `./gradlew build` 成功，产出 remap 后的插件 jar（资源与两份语言文件正确打包）。
 - `RigMathSelfTest` **23/23** 通过：单位元、平移快路径精确性、逆元、结合律、相对位姿还原、世界→本地打键往返、锚点平移/旋转整体不变性、枢轴重设、实体跟随取景、**打包角色跨存档相对取景一致**、**参考模式切换/换角色不跳画面**、**多角色动态切换在切换帧世界锚点连续**、实体俯仰、世界根场景跨存档、零放置点、实体根场景、BBS 相机基约定、欧拉往返与 ±90° 万向锁、角度归一化，以及**辅助层可见性/开关解耦/点击优先级**与**多视角矩阵视深度**、**自适应曲线细分精度**。
-- `PresetStoreSelfTest` **21/21** 通过：新建/保存/重载、历史裁剪、副本/删除回收站/导出/导入、搜索与过滤、损坏文件跳过、载荷往返与深拷贝隔离、**场景绑定元数据（角色数/槽位/标签/根类型）**、**v1→v2 迁移与 legacy 识别**、未来 schema 拒绝、**BBS 回放预设导入→角色预设（归一化/文件夹/标签）与反向导出、imports 子文件夹→分类**、**依赖分析（模型内缺失贴图归因父模型、payload 贴图、未知形态类型、损坏绑定）与修复（模型改绑、贴图替换、槽位改绑）**、**切换时间表（排序/左极限/持久化/同帧替换/删除/清空）**，以及 v1.3.1 的矩阵深度对拍/重设枢轴清 distance 与批处理通知/换角色连续性/上下文 `fromCamera`/`removeAt` 通知/依赖边界/无序键原点与落盘失败内存不变、同毫秒备份防撞名与监听器自安全测试。
+- `PresetStoreSelfTest` **22/22** 通过：新建/保存/重载、历史裁剪、副本/删除回收站/导出/导入、搜索与过滤、损坏文件跳过、载荷往返与深拷贝隔离、**场景绑定元数据（角色数/槽位/标签/根类型）**、**v1→v2 迁移与 legacy 识别**、未来 schema 拒绝、**BBS 回放预设导入→角色预设（归一化/文件夹/标签）与反向导出、imports 子文件夹→分类**、**依赖分析（模型内缺失贴图归因父模型、payload 贴图、未知形态类型、损坏绑定）与修复（模型改绑、贴图替换、槽位改绑）**、**切换时间表（排序/左极限/持久化/同帧替换/删除/清空）**，以及 v1.3.1 的矩阵深度对拍/重设枢轴清 distance 与批处理通知/换角色连续性/上下文 `fromCamera`/`removeAt` 通知/依赖边界/无序键原点与落盘失败内存不变、同毫秒备份防撞名与监听器自安全测试、**公共入口 `bbs-addon` 订阅 `RegisterCameraClipsEvent` 并注册类型/图标/实例与多语言菜单标签**测试。
 - `tools/check_keys.py`：中英语言文件与 `MCKeys` **161** 个 key 完全对齐（missing/extra/unused 均为空）。已在末尾补充 v1.3.1 的 JOML 多角度深度、distance 重设枢轴、角色重绑连续性、上下文 `fromCamera`、`removeAt` 通知、依赖边界、BBS tick0 原点与存储落盘一致性测试，全部通过。
 
 **未验证（本机没有可运行的游戏客户端）：**
-- 游戏内 UI 的实际交互与像素级布局（面板尺寸、滚动、点击命中、预览区右上角按钮是否与你的资源包/其他插件悬浮 UI 重叠）。
+- 游戏内 UI 的实际交互与像素级布局（面板尺寸、滚动、点击命中、图层面板内两个预设按钮的排版、右键列表底部「可移动相机图层」项的点击新建）。
 - 在真实影片中「飞镜头打关键帧 → 切实体参考（选角色）→ 打包角色镜头组 → 应用进另一存档」的端到端画面一致性。
 - v1.3 的 3D 操纵器拖拽手感、轨迹绘制像素表现、切换时间表 UI 与依赖报告弹窗的真实点击流程（纯数学/数据逻辑已有自测，但鼠标事件路由与渲染通道需实机确认）。
 
