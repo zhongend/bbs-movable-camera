@@ -1,5 +1,6 @@
 package com.movablecamera.client;
 
+import com.movablecamera.preset.PresetDependencies;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetStore;
@@ -353,6 +354,10 @@ public class UIPresetManagerPanel extends UIDashboardPanel
             this.details.add(exportBbs);
         }
 
+        UIButton checkDeps = new UIButton(MCKeys.BTN_CHECK_DEPS, (b) -> this.checkSelectedDependencies());
+        checkDeps.tooltip(MCKeys.BTN_CHECK_DEPS_TOOLTIP);
+        this.details.add(checkDeps);
+
         this.details.resize();
     }
 
@@ -518,5 +523,71 @@ public class UIPresetManagerPanel extends UIDashboardPanel
         this.refreshList();
         this.rebuildDetails();
         PresetUi.notify(this.getContext(), false, MCKeys.MSG_IMPORTED.get() + ": " + imported.size());
+
+        /* Dependency check for every freshly imported preset: missing characters/resources show
+         * the report with rebinding actions instead of failing silently later in the editor. */
+        List<PresetEntry> problematic = new java.util.ArrayList<>();
+
+        for (PresetEntry entry : imported)
+        {
+            if (!PresetDependencies.analyze(entry).ok())
+            {
+                problematic.add(entry);
+            }
+        }
+
+        if (!problematic.isEmpty())
+        {
+            PresetUi.notify(this.getContext(), true, MCKeys.MSG_IMPORT_DEPS.get().replace("%s", String.valueOf(problematic.size())));
+            this.showDependencyQueue(problematic, 0);
+        }
+    }
+
+    private void showDependencyQueue(List<PresetEntry> entries, int index)
+    {
+        if (index >= entries.size())
+        {
+            return;
+        }
+
+        final int next = index + 1;
+        PresetEntry entry = this.store.get(entries.get(index).id);
+
+        if (entry == null)
+        {
+            this.showDependencyQueue(entries, next);
+
+            return;
+        }
+
+        UIOverlay.addOverlay(this.getContext(), new UIDependencyOverlay(entry, this.store,
+            () -> this.showDependencyQueue(entries, next), this::refreshAfterDependencyFix), 440, 0.74F);
+    }
+
+    private void checkSelectedDependencies()
+    {
+        PresetEntry saved = this.store.get(this.selectedId);
+
+        if (saved == null)
+        {
+            return;
+        }
+
+        PresetDependencies.Report report = PresetDependencies.analyze(saved);
+
+        if (report.ok())
+        {
+            PresetUi.notify(this.getContext(), false, MCKeys.MSG_DEPS_OK.get());
+
+            return;
+        }
+
+        UIOverlay.addOverlay(this.getContext(), new UIDependencyOverlay(saved, this.store, null, this::refreshAfterDependencyFix), 440, 0.74F);
+    }
+
+    private void refreshAfterDependencyFix()
+    {
+        this.refreshList();
+        this.rebuildDetails();
     }
 }

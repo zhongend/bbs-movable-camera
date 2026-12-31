@@ -1,7 +1,7 @@
 package com.movablecamera.client;
 
+import com.movablecamera.clip.MovableCameraClip;
 import mchorse.bbs_mod.api.client.editor.FilmEditorTool;
-import mchorse.bbs_mod.ui.UIKeys;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.film.controller.UIFilmController;
 import mchorse.bbs_mod.ui.framework.UIContext;
@@ -9,11 +9,19 @@ import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
 import mchorse.bbs_mod.ui.utils.Area;
 import mchorse.bbs_mod.ui.utils.UIUtils;
 import mchorse.bbs_mod.utils.colors.Colors;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 
 /**
- * Film-editor tool that draws a small "presets" button inside the preview's top-right corner and
- * opens the preset browser (apply / capture / merge with replays) on click. The tool itself takes
- * no layout space and never consumes input outside its button rectangle.
+ * Film-editor tool of the addon. It owns three preview affordances for the selected movable camera
+ * layer, all reusing the same clip data and coordinate math:
+ * <ul>
+ *   <li>a small "presets" button in the preview's top-right corner (opens the preset browser);</li>
+ *   <li>the {@link AnchorGizmo}: Blender-style three-axis translate/rotate handles on the layer's
+ *       root, draggable directly in the 3D preview;</li>
+ *   <li>the {@link CameraTrajectory}: the layer's sampled world path with keyframe, start, end and
+ *       current-camera markers.</li>
+ * </ul>
+ * The tool itself takes no layout space; its hooks only consume input that lands on its handles.
  */
 public class MovableCameraTool extends FilmEditorTool
 {
@@ -23,10 +31,12 @@ public class MovableCameraTool extends FilmEditorTool
 
     private final UIFilmController controller;
     private final Area button = new Area();
+    private final AnchorGizmo gizmo;
 
     public MovableCameraTool(UIFilmController controller)
     {
         this.controller = controller;
+        this.gizmo = new AnchorGizmo(controller);
         this.noCulling();
     }
 
@@ -60,6 +70,12 @@ public class MovableCameraTool extends FilmEditorTool
     @Override
     public boolean click(UIContext context)
     {
+        /* Gizmo handles first: they live inside the preview area, the button in its corner. */
+        if (this.gizmo.click(context))
+        {
+            return true;
+        }
+
         if (context.mouseButton != 0 || !this.layoutButton() || !this.button.isInside(context.mouseX, context.mouseY))
         {
             return false;
@@ -69,6 +85,40 @@ public class MovableCameraTool extends FilmEditorTool
         UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(this.controller.panel, MovableCameraStore.get()), 580, 0.82F);
 
         return true;
+    }
+
+    @Override
+    public boolean release(UIContext context)
+    {
+        return this.gizmo.release(context);
+    }
+
+    @Override
+    public void updateTool(UIContext context)
+    {
+        this.gizmo.update(context);
+    }
+
+    @Override
+    public void stopTool()
+    {
+        this.gizmo.cancel();
+    }
+
+    @Override
+    public void renderTool(WorldRenderContext context)
+    {
+        MovableCameraClip clip = this.gizmo.activeClip();
+
+        if (clip == null)
+        {
+            return;
+        }
+
+        int cursor = this.controller.panel.getCursor();
+
+        CameraTrajectory.render(context, this.controller.panel, clip, cursor);
+        this.gizmo.render(context, clip);
     }
 
     @Override

@@ -2,6 +2,7 @@ package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Vec3;
+import com.movablecamera.preset.PresetDependencies;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetStore;
@@ -419,6 +420,32 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             return;
         }
 
+        /* Dependency gate: characters, forms, models and resources are checked before anything is
+         * added to the film. Missing pieces open the report with rebinding actions; the user can
+         * still choose to apply anyway. */
+        PresetDependencies.Report report = PresetDependencies.analyze(entry);
+
+        if (!report.ok())
+        {
+            UIOverlay.addOverlay(context, new UIDependencyOverlay(entry, this.store, this::applySelectedForce, null), 440, 0.74F);
+
+            return;
+        }
+
+        this.applySelectedForce();
+    }
+
+    private void applySelectedForce()
+    {
+        UIContext context = this.getContext();
+        PresetEntry entry = this.store.get(this.selectedId);
+        Film film = this.filmPanel.getData();
+
+        if (entry == null || film == null)
+        {
+            return;
+        }
+
         try
         {
             int cursor = Math.max(0, this.filmPanel.getCursor());
@@ -463,29 +490,20 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
         PresetEntry entry = new PresetEntry();
         String title = clip.title.get().isEmpty() ? "" : clip.title.get();
-        boolean bundled = clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY;
+        boolean bundled = clip.referencesCharacter();
 
         if (bundled)
         {
-            /* A character-referenced layer is never saved alone: its character is bundled into the
-             * same preset so the package stays self-contained and portable across saves. */
-            String boundId = clip.anchorEntity.get();
-            Replay bound = boundId == null || boundId.isEmpty() ? null : film.replays.getById(boundId);
-
-            if (bound == null)
-            {
-                PresetUi.notify(context, true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get());
-
-                return;
-            }
-
+            /* A character-referenced layer (base binding or any binding switch) is never saved
+             * alone: every referenced character is bundled into the same preset so the package
+             * stays self-contained and portable across saves. */
             try
             {
-                entry.payload = ScenePresets.captureScene(film, clip, Collections.singletonList(bound));
+                entry.payload = ScenePresets.captureScene(film, clip, Collections.emptyList());
             }
             catch (Exception e)
             {
-                PresetUi.notify(context, true, MCKeys.BROWSE_APPLY_FAILED.get() + ": " + e.getMessage());
+                PresetUi.notify(context, true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + e.getMessage());
 
                 return;
             }

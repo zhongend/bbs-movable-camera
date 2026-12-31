@@ -31,6 +31,8 @@ public final class PresetStoreSelfTest
         test("sceneBindingMetadata", PresetStoreSelfTest::sceneBindingMetadata);
         test("legacyV1PayloadsMigrate", PresetStoreSelfTest::legacyV1PayloadsMigrate);
         test("bbsReplayPresetImportExport", PresetStoreSelfTest::bbsReplayPresetImportExport);
+        test("dependencyAnalysisAndFixes", PresetStoreSelfTest::dependencyAnalysisAndFixes);
+        test("anchorScheduleSegments", PresetStoreSelfTest::anchorScheduleSegments);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -618,6 +620,192 @@ public final class PresetStoreSelfTest
         PresetEntry cam = store.create(cameraEntry("Cam only"));
 
         check(store.exportBbsReplay(cam.id) == null, "camera-only preset has no BBS replay export");
+    }
+
+    private static void dependencyAnalysisAndFixes()
+    {
+        /* Scene preset with one character whose model references a missing texture, plus a base
+         * binding and a binding switch pointing at character slots that are not bundled. */
+        MapType payload = new MapType();
+        mchorse.bbs_mod.data.types.ListType replays = new mchorse.bbs_mod.data.types.ListType();
+        MapType replay = new MapType();
+        MapType form = new MapType();
+
+        form.putString("id", "bbs:model");
+        form.putString("model", "assets:models/hero.json");
+        form.putString("texture", "assets:textures/hero.png");
+        replay.put("form", form);
+        replay.putString("label", "Hero");
+        replays.add(replay);
+        payload.put("replays", replays);
+
+        mchorse.bbs_mod.data.types.ListType cameras = new mchorse.bbs_mod.data.types.ListType();
+        MapType cameraEntry = new MapType();
+        MapType clip = new MapType();
+
+        clip.putInt("anchor_mode", 1);
+
+        mchorse.bbs_mod.data.types.ListType segments = new mchorse.bbs_mod.data.types.ListType();
+        MapType segment = new MapType();
+
+        segment.putInt("mode", 1);
+        segment.putInt("slot", 5);
+        segments.add(segment);
+        clip.put("segments", segments);
+        cameraEntry.put("clip", clip);
+        cameraEntry.putInt("bind", 2);
+        cameras.add(cameraEntry);
+        payload.put("cameras", cameras);
+        payload.putString("reference", "character");
+
+        PresetEntry preset = new PresetEntry();
+
+        preset.name = "Dependent scene";
+        preset.kind = PresetKind.SCENE;
+        preset.payload = payload;
+
+        java.util.Set<String> existing = new java.util.HashSet<>();
+        java.util.Map<String, String> texts = new java.util.HashMap<>();
+
+        existing.add("assets:models/hero.json");
+        existing.add("assets:textures/hero.png");
+        texts.put("assets:models/hero.json", "{ \"textures\": { \"0\": \"assets:textures/missing.png\" } }");
+
+        java.util.function.Predicate<mchorse.bbs_mod.resources.Link> exists = (link) -> existing.contains(link.toString());
+        java.util.function.Function<mchorse.bbs_mod.resources.Link, String> reader = (link) -> texts.get(link.toString());
+        java.util.function.Predicate<String> formKnown = (type) -> "bbs:model".equals(type);
+
+        check(preset.needsEntity(), "invalid base/segment bindings are reported as needing a character");
+        check(preset.primaryBoundSlot() == 2, "primary bound slot read from payload");
+
+        PresetDependencies.Report report = PresetDependencies.analyze(preset, exists, reader, formKnown);
+
+        check(!report.ok(), "missing dependencies detected");
+        check(report.links().size() == 1, "one missing link (texture referenced inside the model): " + report.links().size());
+        check("assets:textures/missing.png".equals(report.links().get(0).link), "missing link is the model's texture");
+        check("assets:models/hero.json".equals(report.links().get(0).parent), "missing link knows its parent model");
+        check("assets:models/hero.json".equals(report.links().get(0).replaceTarget()), "fix replaces the parent model reference");
+        check(report.bindings().size() == 2, "two broken bindings (base + one switch)");
+
+        PresetDependencies.Issue baseBind = report.bindings().get(0);
+        PresetDependencies.Issue segBind = report.bindings().get(1);
+
+        check(baseBind.segmentIndex == -1 && baseBind.cameraIndex == 0 && baseBind.slot == 2, "base binding issue located");
+        check(segBind.segmentIndex == 0 && segBind.cameraIndex == 0 && segBind.slot == 5, "switch binding issue located");
+        check(PresetDependencies.validSlots(preset).size() == 1 && PresetDependencies.validSlots(preset).get(0) == 0, "valid slots are 0..characterCount-1");
+
+        /* Fix 1: re-point both bindings at the bundled character slot 0. */
+        check(PresetDependencies.reassignBinding(preset, 0, -1, 0), "base binding reassigned");
+        check(PresetDependencies.reassignBinding(preset, 0, 0, 0), "switch binding reassigned");
+        check(!preset.needsEntity(), "bindings valid after reassignment");
+        check(preset.payload.getList("cameras").get(0).asMap().getInt("bind", -1) == 0, "bind updated in payload");
+        check(preset.payload.getList("cameras").get(0).asMap().getMap("clip").getList("segments").get(0).asMap().getInt("slot", -1) == 0, "segment slot updated in payload");
+
+        /* Fix 2: replace the parent model (the inner missing texture cannot be edited in the preset). */
+        int replaced = PresetDependencies.replaceLink(preset, "assets:models/hero.json", "assets:models/hero_fixed.json");
+
+        check(replaced == 1, "model reference replaced once in payload");
+
+        existing.add("assets:models/hero_fixed.json");
+        texts.put("assets:models/hero_fixed.json", "{ \"textures\": { \"0\": \"assets:textures/hero.png\" } }");
+
+        PresetDependencies.Report afterFix = PresetDependencies.analyze(preset, exists, reader, formKnown);
+
+        check(afterFix.ok(), "everything resolves after rebinding: " + afterFix.issues.size());
+
+        /* Payload-level missing texture: detected as texture with no parent, fixed by replacing the link itself. */
+        form.putString("texture", "assets:textures/gone.png");
+
+        PresetDependencies.Report missingTexture = PresetDependencies.analyze(preset, exists, reader, formKnown);
+
+        check(missingTexture.links().size() == 1, "payload texture missing detected");
+        check(PresetDependencies.KIND_TEXTURE.equals(missingTexture.links().get(0).kind), "classified as texture");
+        check(missingTexture.links().get(0).parent == null, "payload-level link has no parent model");
+        check(PresetDependencies.replaceLink(preset, "assets:textures/gone.png", "assets:textures/hero.png") == 1, "payload texture replaced");
+        check(PresetDependencies.analyze(preset, exists, reader, formKnown).ok(), "texture rebind resolves the report");
+
+        /* Unknown form type is reported as a form issue with the type id as its link. */
+        MapType formType = new MapType();
+
+        formType.putString("id", "bbs:not_installed_form");
+        replay.put("form", formType);
+
+        PresetDependencies.Report unknownForm = PresetDependencies.analyze(preset, exists, reader, formKnown);
+
+        check(unknownForm.links().size() == 1 && PresetDependencies.KIND_FORM.equals(unknownForm.links().get(0).kind), "unknown form type detected");
+        check("bbs:not_installed_form".equals(unknownForm.links().get(0).link), "form type id is the reported link");
+
+        /* Structural damage is reported as data issues and not treated as a link. */
+        MapType broken = new MapType();
+
+        broken.put("replays", new mchorse.bbs_mod.data.types.ListType());
+        broken.put("cameras", new mchorse.bbs_mod.data.types.ListType());
+
+        PresetEntry empty = new PresetEntry();
+
+        empty.kind = PresetKind.SCENE;
+        empty.payload = broken;
+
+        check(PresetDependencies.analyze(empty, exists, reader, formKnown).ok(), "empty scene preset has nothing broken in its bindings");
+    }
+
+    private static void anchorScheduleSegments()
+    {
+        /* Binding schedule semantics: segments stay sorted by start, activeAt picks the last one
+         * with start <= time, and leftLimit returns the binding in effect just before a switch. */
+        com.movablecamera.clip.AnchorSegments segments = new com.movablecamera.clip.AnchorSegments("segments");
+        com.movablecamera.clip.AnchorSegment first = new com.movablecamera.clip.AnchorSegment("0");
+        com.movablecamera.clip.AnchorSegment second = new com.movablecamera.clip.AnchorSegment("1");
+
+        first.start.set(10F);
+        first.mode.set(1);
+        first.entity.set("replay-a");
+        first.slot.set(1);
+        second.start.set(20F);
+        second.mode.set(0);
+        second.setOffset(new com.movablecamera.core.Rig(1D, 2D, 3D, 4D, 5D, 6D));
+
+        segments.addSegment(second);
+        segments.addSegment(first);
+
+        check(segments.all().size() == 2, "two segments stored");
+        check(segments.all().get(0) == first && segments.all().get(1) == second, "segments sorted by start tick");
+
+        check(segments.activeAt(5F, false) == null, "before first switch: base binding");
+        check(segments.activeAt(10F, false) == first, "at switch tick the new binding is active");
+        check(segments.activeAt(10F, true) == null, "left limit at switch tick returns the binding before it");
+        check(segments.activeAt(19.9F, true) == first, "inside first switch with left limit");
+        check(segments.activeAt(20F, true) == first, "left limit at second switch is the first switch");
+        check(segments.activeAt(20F, false) == second, "at second switch the second segment takes over");
+        check(segments.activeAt(100F, false) == second, "last switch covers to the end");
+        check(segments.nextAfter(10F) == second, "nextAfter finds the following switch");
+
+        /* Persistence round trip. */
+        BaseType data = segments.toData();
+        com.movablecamera.clip.AnchorSegments copy = new com.movablecamera.clip.AnchorSegments("segments");
+
+        copy.fromData(data);
+
+        check(copy.all().size() == 2, "segments survive serialization");
+        check(copy.all().get(0).start.get() == 10F && "replay-a".equals(copy.all().get(0).entity.get()) && copy.all().get(0).slot.get() == 1, "first segment persists");
+        check(copy.all().get(1).mode.get() == 0 && copy.all().get(1).offset().y == 2D, "second segment persists with its offset");
+        check(copy.activeAt(25F, false) == copy.all().get(1), "deserialized schedule evaluates the same");
+
+        /* replace at same start & remove. */
+        com.movablecamera.clip.AnchorSegment replacement = new com.movablecamera.clip.AnchorSegment("2");
+
+        replacement.start.set(20F);
+        replacement.mode.set(1);
+        replacement.entity.set("replay-b");
+        segments.removeAt(20F);
+        segments.addSegment(replacement);
+
+        check(segments.all().size() == 2 && segments.activeAt(20F, false) == replacement, "switch at the same tick is replaced");
+        segments.removeSegment(replacement);
+        check(segments.all().size() == 1 && segments.activeAt(20F, false) == first, "removed switch falls back to the previous one");
+
+        segments.clearSegments();
+        check(segments.all().isEmpty(), "clearSegments empties the schedule");
     }
 
     private static MapType key(float tick, double value)

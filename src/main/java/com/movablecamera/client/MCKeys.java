@@ -143,4 +143,54 @@ public final class MCKeys
     public static final IKey MSG_STORE_ERROR = k("msg.store_error");
     public static final IKey NEW_PRESET_DEFAULT_NAME = k("preset.default_name");
     public static final IKey ENTITY_BOUND_TOOLTIP = k("browse.entity_bound");
+
+    /* v1.3: binding schedule */
+    public static final IKey SECTION_SWITCHES = k("clip.section.switches");
+    public static final IKey SHOW_PATH = k("clip.show_path");
+    public static final IKey SHOW_PATH_TOOLTIP = k("clip.show_path.tooltip");
+    public static final IKey SHOW_GIZMO = k("clip.show_gizmo");
+    public static final IKey SHOW_GIZMO_TOOLTIP = k("clip.show_gizmo.tooltip");
+    public static final IKey BTN_ADD_SWITCH = k("clip.switch.add");
+    public static final IKey BTN_ADD_SWITCH_TOOLTIP = k("clip.switch.add.tooltip");
+    public static final IKey BTN_CLEAR_SWITCHES = k("clip.switch.clear");
+    public static final IKey BTN_CLEAR_SWITCHES_TOOLTIP = k("clip.switch.clear.tooltip");
+    public static final IKey SWITCH_ENTITY = k("clip.switch.entity");
+    public static final IKey SWITCH_WORLD = k("clip.switch.world");
+    public static final IKey SWITCH_WORLD_HINT = k("clip.switch.world.hint");
+    public static final IKey PICK_SWITCH_TITLE = k("clip.switch.pick_title");
+    public static final IKey MSG_SWITCH_ADDED = k("clip.switch.msg.added");
+    public static final IKey MSG_SWITCH_WORLD_ADDED = k("clip.switch.msg.added_world");
+    public static final IKey MSG_SWITCH_CLEARED = k("clip.switch.msg.cleared");
+    public static final IKey SEG_EDIT_TITLE = k("segment.edit.title");
+    public static final IKey SEG_START = k("segment.start");
+    public static final IKey SEG_BINDING = k("segment.binding");
+    public static final IKey BIND_CHARACTER = k("segment.binding.character");
+    public static final IKey SEG_OFFSET_POS = k("segment.offset.pos");
+    public static final IKey SEG_OFFSET_ROT = k("segment.offset.rot");
+    public static final IKey SEG_REMOVE = k("segment.remove");
+
+    /* v1.3: dependency check */
+    public static final IKey BTN_CHECK_DEPS = k("deps.check");
+    public static final IKey BTN_CHECK_DEPS_TOOLTIP = k("deps.check.tooltip");
+    public static final IKey DEP_TITLE = k("deps.title");
+    public static final IKey DEP_OK = k("deps.ok");
+    public static final IKey DEP_SUMMARY = k("deps.summary");
+    public static final IKey DEP_KIND_MODEL = k("deps.kind.model");
+    public static final IKey DEP_KIND_TEXTURE = k("deps.kind.texture");
+    public static final IKey DEP_KIND_RESOURCE = k("deps.kind.resource");
+    public static final IKey DEP_KIND_FORM = k("deps.kind.form");
+    public static final IKey DEP_KIND_BINDING = k("deps.kind.binding");
+    public static final IKey DEP_KIND_DATA = k("deps.kind.data");
+    public static final IKey DEP_FROM_MODEL = k("deps.from_model");
+    public static final IKey DEP_REPLACE = k("deps.replace");
+    public static final IKey DEP_REPLACE_MODEL = k("deps.replace_model");
+    public static final IKey DEP_BIND_SLOT = k("deps.bind_slot");
+    public static final IKey DEP_PROCEED = k("deps.proceed");
+    public static final IKey DEP_REBIND_TITLE = k("deps.rebind.title");
+    public static final IKey DEP_REBIND_MESSAGE = k("deps.rebind.message");
+    public static final IKey DEP_REBIND_MESSAGE_MODEL = k("deps.rebind.message_model");
+    public static final IKey DEP_REBOUND = k("deps.rebound");
+    public static final IKey DEP_REBIND_INVALID = k("deps.rebind.invalid");
+    public static final IKey MSG_DEPS_OK = k("deps.msg.ok");
+    public static final IKey MSG_IMPORT_DEPS = k("deps.msg.import_issues");
 }

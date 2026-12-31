@@ -1,5 +1,6 @@
 package com.movablecamera.preset;
 
+import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Vec3;
 import mchorse.bbs_mod.BBSMod;
@@ -69,24 +70,30 @@ public final class ScenePresets
     /* ------------------------------------------------------------ capture */
 
     /**
-     * Captures a world-anchored movable camera layer as a camera-only payload.
+     * Captures a world-anchored movable camera layer as a camera-only payload. Schedule switches
+     * are allowed only if every one of them is world-anchored too; their world poses are stored
+     * relative to the layer's origin (the base anchor position).
      *
-     * @throws IllegalStateException when the layer references a character — such a layer must be
-     *                               bundled with its character via {@link #captureScene}
+     * @throws IllegalStateException when the layer (or any of its switches) references a character
+     *                               — such a layer must be bundled with its characters via
+     *                               {@link #captureScene}
      */
     public static MapType captureCamera(MovableCameraClip clip)
     {
-        if (clip.anchorMode.get() != MovableCameraClip.ANCHOR_WORLD)
+        if (clip.anchorMode.get() != MovableCameraClip.ANCHOR_WORLD || clip.referencesCharacter())
         {
-            throw new IllegalStateException("A character-referenced camera layer must be saved together with its character (use a character-camera preset).");
+            throw new IllegalStateException("A character-referenced camera layer must be saved together with its characters (use a character-camera preset).");
         }
 
         MapType data = BBSMod.getFactoryCameraClips().toData(clip);
         MapType map = (MapType) data.copy();
 
-        /* The anchor position becomes the preset origin; rotation (the pivot orientation) and the
-         * local keys stay untouched. */
+        /* The base anchor position becomes the preset origin; rotation (the pivot orientation) and
+         * the local keys stay untouched. */
+        Point origin = clip.anchorPos.get();
+
         zeroAnchorPosition(map);
+        translateSegments(map, -origin.x, -origin.y, -origin.z);
         map.putString("anchor_entity", "");
         map.putInt("anchor_slot", 0);
         map.putInt("tick", 0);
@@ -102,35 +109,63 @@ public final class ScenePresets
 
     /**
      * Bundles a movable camera layer with the chosen character replays into one
-     * character-camera preset payload. When the layer references a character, that character is
-     * included automatically and the binding is stored as its slot index.
+     * character-camera preset payload. Every character referenced by the layer's base binding or
+     * by any schedule switch is included automatically and its binding is stored as a slot index
+     * (the base one in {@code bind}, switch ones in each segment's {@code slot}).
      *
-     * @throws IllegalStateException when the layer is character-referenced but its character is
-     *                               not available in {@code film}
+     * @throws IllegalStateException when the layer references a character that does not exist in
+     *                               {@code film}
      */
     public static MapType captureScene(Film film, MovableCameraClip clip, List<Replay> chosen)
     {
         List<Replay> replays = dedupe(chosen);
-        Replay bound = boundReplay(film, clip);
 
-        if (clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        /* Every character referenced anywhere in the binding schedule (base + switches). */
+        List<Replay> referenced = new ArrayList<>();
+
+        for (String id : clip.referencedCharacterIds())
         {
-            if (bound == null)
+            Replay replay = film.replays.getById(id);
+
+            if (replay == null)
             {
                 throw new IllegalStateException("The layer references a character replay that does not exist in this film.");
             }
 
-            if (!replays.contains(bound))
+            if (!referenced.contains(replay))
             {
-                replays.add(0, bound);
+                referenced.add(replay);
             }
         }
 
-        int referenceSlot = bound == null ? -1 : replays.indexOf(bound);
+        /* Characters the layer depends on are added at the front so they always travel along. */
+        for (int i = referenced.size() - 1; i >= 0; i--)
+        {
+            Replay replay = referenced.get(i);
+
+            if (!replays.contains(replay))
+            {
+                replays.add(0, replay);
+            }
+        }
+
+        Replay baseBound = null;
+
+        if (clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        {
+            String id = clip.anchorEntity.get();
+
+            if (id != null && !id.isEmpty())
+            {
+                baseBound = film.replays.getById(id);
+            }
+        }
+
+        int referenceSlot = baseBound == null ? -1 : replays.indexOf(baseBound);
         boolean characterRooted = referenceSlot >= 0;
 
-        /* Origin: the referenced character's start position, or the camera anchor's position. */
-        Vec3 root = characterRooted ? replayOrigin(bound) : anchorPosition(clip);
+        /* Origin: the base binding's character start position, or the camera anchor's position. */
+        Vec3 root = characterRooted ? replayOrigin(baseBound) : anchorPosition(clip);
 
         ListType replayList = new ListType();
 
@@ -155,8 +190,53 @@ public final class ScenePresets
         else
         {
             zeroAnchorPosition(clipData);
+            clipData.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
             clipData.putString("anchor_entity", "");
             clipData.putInt("anchor_slot", 0);
+        }
+
+        /* Binding switches: character-bound ones drop the save-local replay id and keep only their
+         * bundled slot (their offset is already relative to that character); world-anchored ones
+         * are stored relative to the preset origin. */
+        if (clipData.has("segments", BaseType.TYPE_LIST))
+        {
+            ListType segmentData = clipData.getList("segments");
+            List<AnchorSegment> live = clip.segments.all();
+
+            for (int i = 0; i < segmentData.size() && i < live.size(); i++)
+            {
+                if (!segmentData.get(i).isMap())
+                {
+                    continue;
+                }
+
+                AnchorSegment source = live.get(i);
+                MapType target = segmentData.get(i).asMap();
+                boolean entityBound = source.mode.get() == MovableCameraClip.ANCHOR_ENTITY
+                    && source.entity.get() != null && !source.entity.get().isEmpty();
+
+                target.putString("entity", "");
+
+                if (entityBound)
+                {
+                    Replay replay = film.replays.getById(source.entity.get());
+                    int slot = replay == null ? -1 : replays.indexOf(replay);
+
+                    if (slot < 0)
+                    {
+                        throw new IllegalStateException("A binding switch references a character replay that is not bundled.");
+                    }
+
+                    target.putInt("mode", MovableCameraClip.ANCHOR_ENTITY);
+                    target.putInt("slot", slot);
+                }
+                else
+                {
+                    target.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
+                    target.putInt("slot", 0);
+                    translatePosition(target, "pos", -root.x, -root.y, -root.z);
+                }
+            }
         }
 
         clipData.putInt("tick", 0);
@@ -178,6 +258,45 @@ public final class ScenePresets
         payload.putString("reference", characterRooted ? REFERENCE_CHARACTER : REFERENCE_WORLD);
 
         return payload;
+    }
+
+    private static void translateSegments(MapType clipData, double dx, double dy, double dz)
+    {
+        if (!clipData.has("segments", BaseType.TYPE_LIST))
+        {
+            return;
+        }
+
+        for (BaseType type : clipData.getList("segments"))
+        {
+            if (type.isMap())
+            {
+                MapType segment = type.asMap();
+
+                segment.putString("entity", "");
+                segment.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
+                segment.putInt("slot", 0);
+                translatePosition(segment, "pos", dx, dy, dz);
+            }
+        }
+    }
+
+    /** Adds deltas to an {@code {"x","y","z"}} map stored under {@code key} in {@code holder}. */
+    private static void translatePosition(MapType holder, String key, double dx, double dy, double dz)
+    {
+        if (dx == 0D && dy == 0D && dz == 0D)
+        {
+            return;
+        }
+
+        if (holder.has(key, BaseType.TYPE_MAP))
+        {
+            MapType pos = holder.getMap(key);
+
+            pos.putDouble("x", pos.getDouble("x", 0D) + dx);
+            pos.putDouble("y", pos.getDouble("y", 0D) + dy);
+            pos.putDouble("z", pos.getDouble("z", 0D) + dz);
+        }
     }
 
     /**
@@ -294,6 +413,30 @@ public final class ScenePresets
             {
                 throw new IllegalArgumentException("A character-referenced camera layer does not point at a bundled character (slot " + bind + ").");
             }
+
+            /* Character-referenced binding switches must point at a bundled character too. */
+            if (clip.has("segments", BaseType.TYPE_LIST))
+            {
+                for (BaseType segmentType : clip.getList("segments"))
+                {
+                    if (!segmentType.isMap())
+                    {
+                        continue;
+                    }
+
+                    MapType segment = segmentType.asMap();
+
+                    if (segment.getInt("mode", MovableCameraClip.ANCHOR_ENTITY) == MovableCameraClip.ANCHOR_ENTITY)
+                    {
+                        int slot = segment.getInt("slot", -1);
+
+                        if (slot < 0 || slot >= replayCount)
+                        {
+                            throw new IllegalArgumentException("A character-referenced binding switch does not point at a bundled character (slot " + slot + ").");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -307,6 +450,17 @@ public final class ScenePresets
             Point anchor = clip.anchorPos.get();
 
             clip.anchorPos.set(new Point(anchor.x + placement.x, anchor.y + placement.y, anchor.z + placement.z));
+
+            /* World-anchored switches were stored relative to the same origin: shift them too. */
+            for (AnchorSegment segment : clip.segments.all())
+            {
+                if (segment.mode.get() == MovableCameraClip.ANCHOR_WORLD)
+                {
+                    Point p = segment.pos.get();
+
+                    segment.pos.set(new Point(p.x + placement.x, p.y + placement.y, p.z + placement.z));
+                }
+            }
         }
         else
         {
@@ -387,6 +541,27 @@ public final class ScenePresets
                 Point anchor = clip.anchorPos.get();
 
                 clip.anchorPos.set(new Point(anchor.x + placement.x, anchor.y + placement.y, anchor.z + placement.z));
+            }
+
+            /* Binding switches: character-bound ones rebind to the freshly created character in
+             * their slot; world-anchored ones were stored relative to the origin and shift by P. */
+            for (AnchorSegment segment : clip.segments.all())
+            {
+                if (segment.mode.get() == MovableCameraClip.ANCHOR_ENTITY)
+                {
+                    int slot = segment.slot.get();
+
+                    if (slot >= 0 && slot < created.size())
+                    {
+                        segment.entity.set(created.get(slot).getId());
+                    }
+                }
+                else
+                {
+                    Point p = segment.pos.get();
+
+                    segment.pos.set(new Point(p.x + placement.x, p.y + placement.y, p.z + placement.z));
+                }
             }
 
             addClip(film, clip, tick);

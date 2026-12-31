@@ -148,6 +148,8 @@ public final class PresetEntry
     {
         if (this.kind == PresetKind.SCENE)
         {
+            int replayCount = this.payload.has("replays", BaseType.TYPE_LIST) ? this.payload.getList("replays").size() : 0;
+
             for (BaseType type : this.payload.getList("cameras"))
             {
                 if (!type.isMap())
@@ -158,9 +160,44 @@ public final class PresetEntry
                 MapType camera = type.asMap();
                 MapType clip = camera.getMap("clip", null);
 
-                if (clip != null && clip.getInt("anchor_mode", 0) == 1 && camera.getInt("bind", -1) < 0)
+                if (clip == null)
                 {
-                    return true;
+                    continue;
+                }
+
+                /* Base binding: character-referenced with an invalid/absent bundled slot. */
+                if (clip.getInt("anchor_mode", 0) == 1)
+                {
+                    int bind = camera.getInt("bind", -1);
+
+                    if (bind < 0 || bind >= replayCount)
+                    {
+                        return true;
+                    }
+                }
+
+                /* Binding switches: same rule for every character-referenced segment. */
+                if (clip.has("segments", BaseType.TYPE_LIST))
+                {
+                    for (BaseType segmentType : clip.getList("segments"))
+                    {
+                        if (!segmentType.isMap())
+                        {
+                            continue;
+                        }
+
+                        MapType segment = segmentType.asMap();
+
+                        if (segment.getInt("mode", 1) == 1)
+                        {
+                            int slot = segment.getInt("slot", -1);
+
+                            if (slot < 0 || slot >= replayCount)
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
 

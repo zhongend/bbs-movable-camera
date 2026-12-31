@@ -9,6 +9,7 @@ import mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip;
 import mchorse.bbs_mod.camera.data.Point;
 import mchorse.bbs_mod.camera.data.Position;
 import mchorse.bbs_mod.camera.values.ValuePoint;
+import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.forms.entities.IEntity;
 import mchorse.bbs_mod.resources.Link;
@@ -23,14 +24,17 @@ import mchorse.bbs_mod.utils.joml.Matrices;
 import mchorse.bbs_mod.utils.keyframes.KeyframeChannel;
 import org.joml.Vector3f;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+
 /**
  * A keyframe camera layer whose <b>entire motion lives in a movable local frame</b>.
  *
  * <h2>How it differs from the stock keyframe clip</h2>
  * The stock {@code KeyframeClip} stores absolute world coordinates in its x/y/z/yaw/pitch/roll
  * channels, so moving the finished path means editing every key. This clip stores the very same
- * channels in <b>layer-local</b> coordinates and places them into the world through an
- * <b>anchor</b> (a rigid pose, see {@link Rig}):
+ * channels in <b>layer-local</b> coordinates and places them into the world through a
+ * <b>binding</b>: an anchor pose expressed in some reference frame:
  *
  * <pre>  world(t) = Reference(t) o Anchor o Local(t)</pre>
  *
@@ -42,11 +46,18 @@ import org.joml.Vector3f;
  *       frame of a character replay. This is <b>not</b> a free-roaming tracker: a layer that
  *       references a character is always saved, shared and applied <b>together with that character
  *       inside one preset</b> (see the preset package). The camera-to-character relation is the
- *       preset's own relative data ({@code Anchor} offset + local keys), evaluated by the same
- *       code in every save after the bundled character is instantiated and this layer is rebound
- *       to it. {@link #anchorEntity} is only the runtime handle inside the current film;
+ *       preset's own relative data (anchor offset + local keys), evaluated by the same code in
+ *       every save after the bundled character is instantiated and this layer is rebound to it.
+ *       {@link #anchorEntity} is only the runtime handle inside the current film;
  *       {@link #anchorSlot} records which bundled character slot the layer belongs to.</li>
  * </ul>
+ *
+ * <h2>Dynamic binding schedule</h2>
+ * The base binding above is in effect from the start until the first switch. {@link #segments}
+ * holds any number of timed switches: from a segment's start tick onward its own binding (another
+ * character, or a fixed world pose) replaces the previous one. Each switch is created with the
+ * continuous handoff {@code O_new = E_new(T)^-1 o A_world_old(T)}, so at the switch tick both
+ * bindings evaluate to exactly the same world anchor and the camera never jumps.
  *
  * <p>Default behaviour: a freshly created layer puts its anchor at the camera with zero rotation
  * and stores all keys relative to it. With an unrotated anchor the composition is a plain
@@ -60,7 +71,13 @@ public class MovableCameraClip extends KeyframeClip
     public static final int ANCHOR_WORLD = 0;
     public static final int ANCHOR_ENTITY = 1;
 
-    /* Anchor pose. In world mode it is the layer's world pose; in entity mode it is the constant
+    /** Resolves a character frame by runtime replay id; returns null when unavailable. */
+    public interface FrameLookup
+    {
+        Rig frame(String entityId, boolean followPitch);
+    }
+
+    /* Base binding. In world mode it is the layer's world pose; in entity mode it is the constant
      * offset in the referenced entity's local frame. Either way the world anchor is
      * Reference(t) o Anchor, so switching the reference never has to rewrite a key. */
     public final ValuePoint anchorPos = new ValuePoint("anchor_pos", new Point(0, 0, 0));
@@ -85,6 +102,14 @@ public class MovableCameraClip extends KeyframeClip
     /** Whether the character's own pitch is followed. Off keeps a third-person camera level. */
     public final ValueBoolean followPitch = new ValueBoolean("follow_pitch", false);
 
+    /** Timed binding switches, sorted by start tick (see {@link AnchorSegment}). */
+    public final AnchorSegments segments = new AnchorSegments("segments");
+
+    /** Draw the camera trajectory in the preview viewport. */
+    public final ValueBoolean showPath = new ValueBoolean("show_path", true);
+    /** Show the 3D translate/rotate manipulator for the layer's anchor. */
+    public final ValueBoolean showGizmo = new ValueBoolean("show_gizmo", true);
+
     /* Filled by applyClip() so the additive edit path can ask what the camera was underneath. */
     private final Position underneath = new Position();
     private boolean evaluated;
@@ -101,6 +126,9 @@ public class MovableCameraClip extends KeyframeClip
         this.add(this.anchorEntity);
         this.add(this.anchorSlot);
         this.add(this.followPitch);
+        this.add(this.segments);
+        this.add(this.showPath);
+        this.add(this.showGizmo);
     }
 
     /* ------------------------------------------------------------ pose helpers */
@@ -119,7 +147,7 @@ public class MovableCameraClip extends KeyframeClip
         position.angle.set((float) rig.yaw, (float) rig.pitch, (float) rig.roll, position.angle.fov);
     }
 
-    /** The anchor expressed in its reference frame ({@code Anchor} in the formula above). */
+    /** The base anchor expressed in its reference frame ({@code Anchor} of the base binding). */
     public Rig anchorOffset()
     {
         Point p = this.anchorPos.get();
@@ -127,9 +155,19 @@ public class MovableCameraClip extends KeyframeClip
         return new Rig(p.x, p.y, p.z, this.anchorYaw.get(), this.anchorPitch.get(), this.anchorRoll.get());
     }
 
+    /** Writes the base anchor pose in its reference frame. */
+    public void setBaseOffset(Rig rig)
+    {
+        this.anchorPos.set(new Point(rig.x, rig.y, rig.z));
+        this.anchorYaw.set(rig.yaw);
+        this.anchorPitch.set(rig.pitch);
+        this.anchorRoll.set(rig.roll);
+    }
+
     /**
-     * The camera-convention frame of the referenced replay entity at the clip context's tick, or
-     * {@code null} when the layer is not entity-bound or the entity is not available.
+     * The camera-convention frame of the base binding's referenced replay entity at the clip
+     * context's tick, or {@code null} when the base binding is not entity-bound or the entity is not
+     * available. Schedule segments are ignored here; see {@link #anchorWorld(ClipContext)}.
      */
     public Rig entityFrameAt(ClipContext context)
     {
@@ -145,32 +183,108 @@ public class MovableCameraClip extends KeyframeClip
             return null;
         }
 
-        if (context instanceof CameraClipContext cameraContext)
+        Rig frame = contextLookup(context).frame(id, this.followPitch.get());
+
+        return frame;
+    }
+
+    /** Frame lookup backed by the live entities of a clip context (current tick). */
+    public static FrameLookup contextLookup(ClipContext context)
+    {
+        return (id, followPitch) ->
         {
+            if (id == null || id.isEmpty() || !(context instanceof CameraClipContext cameraContext))
+            {
+                return null;
+            }
+
             IEntity entity = cameraContext.entities.get(id);
 
-            if (entity != null)
+            return entity == null ? null : RigMath.entityFrame(entity.getX(), entity.getY(), entity.getZ(), entity.getYaw(), entity.getPitch(), followPitch);
+        };
+    }
+
+    /** Frame lookup evaluated from a film's replay curves at a film tick (no live entity needed). */
+    public static FrameLookup curveFrames(Film film, float filmTime)
+    {
+        return (id, followPitch) ->
+        {
+            if (film == null || id == null || id.isEmpty())
             {
-                return RigMath.entityFrame(entity.getX(), entity.getY(), entity.getZ(), entity.getYaw(), entity.getPitch(), this.followPitch.get());
+                return null;
+            }
+
+            Replay replay = film.replays.getById(id);
+
+            return replay == null ? null : replayEntityFrame(replay, filmTime, followPitch);
+        };
+    }
+
+    /**
+     * World pose of the anchor at a clip-local {@code time}: the active schedule segment's binding
+     * if one covers {@code time}, otherwise the base binding.
+     *
+     * @param leftLimit true to evaluate at {@code time^-} (a switch starting exactly at {@code time}
+     *                  is not active yet) — used to compute a jump-free handoff at a switch tick
+     * @param frames    character frame lookup (live entities or replay curves)
+     */
+    public Rig anchorWorldAt(float time, boolean leftLimit, FrameLookup frames)
+    {
+        AnchorSegment segment = this.segments.activeAt(time, leftLimit);
+
+        if (segment != null)
+        {
+            return resolveBinding(segment.mode.get(), segment.entity.get(), segment.offset(), segment.followPitch.get(), frames);
+        }
+
+        return this.baseAnchorWorldAt(frames);
+    }
+
+    /** World pose of the base binding's anchor (ignores the schedule). */
+    public Rig baseAnchorWorldAt(FrameLookup frames)
+    {
+        return resolveBinding(this.anchorMode.get(), this.anchorEntity.get(), this.anchorOffset(), this.followPitch.get(), frames);
+    }
+
+    private static Rig resolveBinding(int mode, String entity, Rig offset, boolean followPitch, FrameLookup frames)
+    {
+        if (mode == ANCHOR_ENTITY && entity != null && !entity.isEmpty() && frames != null)
+        {
+            Rig frame = frames.frame(entity, followPitch);
+
+            if (frame != null)
+            {
+                return RigMath.compose(frame, offset);
             }
         }
 
-        return null;
+        /* World binding, or an entity binding whose replay is unavailable: the offset is used as a
+         * world pose so the layer still evaluates deterministically instead of vanishing. */
+        return offset;
     }
 
-    /** World pose of the anchor at the context's tick: {@code Reference(t) o Anchor}. */
+    /** World pose of the anchor at the context's tick (schedule-aware). */
     public Rig anchorWorld(ClipContext context)
     {
-        Rig offset = this.anchorOffset();
-        Rig reference = this.entityFrameAt(context);
+        float time = context == null ? 0F : context.relativeTick + context.transition;
 
-        return reference == null ? offset : RigMath.compose(reference, offset);
+        return this.anchorWorldAt(time, false, context == null ? null : contextLookup(context));
     }
 
-    /** Camera-convention frame of a replay at a film tick, evaluated straight from its curves. */
-    public static Rig replayEntityFrame(Replay replay, int tick, boolean followPitch)
+    /** Camera-convention frame of a replay at a (possibly fractional) film tick, from its curves. */
+    public static Rig replayEntityFrame(Replay replay, float tick, boolean followPitch)
     {
-        int t = replay.getTick(tick);
+        float t = tick;
+
+        if (replay.looping.get() > 0)
+        {
+            /* Looping replays wrap on whole ticks; keep the sub-tick fraction inside the window. */
+            float floor = (float) Math.floor(tick);
+            int base = replay.getTick((int) floor);
+
+            t = base + (tick - floor);
+        }
+
         double x = replay.keyframes.x.interpolate(t);
         double y = replay.keyframes.y.interpolate(t);
         double z = replay.keyframes.z.interpolate(t);
@@ -178,6 +292,105 @@ public class MovableCameraClip extends KeyframeClip
         double pitch = replay.keyframes.pitch.interpolate(t);
 
         return RigMath.entityFrame(x, y, z, (float) yaw, (float) pitch, followPitch);
+    }
+
+    /** Whole-tick convenience overload. */
+    public static Rig replayEntityFrame(Replay replay, int tick, boolean followPitch)
+    {
+        return replayEntityFrame(replay, (float) tick, followPitch);
+    }
+
+    /* ------------------------------------------------------------ local evaluation */
+
+    /** The layer's own keyframes evaluated at local time {@code t} (no anchor, no envelope). */
+    public Rig localPoseAt(float t)
+    {
+        double px = valueAt(this.x, t);
+        double py = valueAt(this.y, t);
+        double pz = valueAt(this.z, t);
+        float yaw = (float) valueAt(this.yaw, t);
+        float pitch = (float) valueAt(this.pitch, t);
+        float roll = (float) valueAt(this.roll, t);
+
+        if (!this.distance.isEmpty())
+        {
+            double distance = this.distance.interpolate(t);
+
+            if (distance != 0D)
+            {
+                Vector3f rotation = Matrices.rotation(
+                    MathUtils.toRad(pitch),
+                    MathUtils.toRad(-yaw - 180)
+                );
+
+                px += rotation.x * distance;
+                py += rotation.y * distance;
+                pz += rotation.z * distance;
+            }
+        }
+
+        return new Rig(px, py, pz, yaw, pitch, roll);
+    }
+
+    /**
+     * Full world camera pose at a clip-local {@code localTime} of a film, evaluated from the clip's
+     * keys, schedule and the film's replay curves — side-effect free, used for trajectory drawing
+     * and analysis.
+     */
+    public Rig cameraWorldAt(float localTime, Film film)
+    {
+        float filmTime = this.tick.get() + localTime;
+        Rig anchor = this.anchorWorldAt(localTime, false, curveFrames(film, filmTime));
+
+        return RigMath.compose(anchor, this.localPoseAt(localTime));
+    }
+
+    /* ------------------------------------------------------------ character bindings */
+
+    /** True when the base binding or any schedule segment references a character replay. */
+    public boolean referencesCharacter()
+    {
+        if (this.anchorMode.get() == ANCHOR_ENTITY && this.anchorEntity.get() != null && !this.anchorEntity.get().isEmpty())
+        {
+            return true;
+        }
+
+        for (AnchorSegment segment : this.segments.all())
+        {
+            if (segment.mode.get() == ANCHOR_ENTITY && segment.entity.get() != null && !segment.entity.get().isEmpty())
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Runtime replay ids referenced by the base binding and every schedule segment. */
+    public Set<String> referencedCharacterIds()
+    {
+        Set<String> ids = new LinkedHashSet<>();
+
+        if (this.anchorMode.get() == ANCHOR_ENTITY && this.anchorEntity.get() != null && !this.anchorEntity.get().isEmpty())
+        {
+            ids.add(this.anchorEntity.get());
+        }
+
+        for (AnchorSegment segment : this.segments.all())
+        {
+            if (segment.mode.get() == ANCHOR_ENTITY && segment.entity.get() != null && !segment.entity.get().isEmpty())
+            {
+                ids.add(segment.entity.get());
+            }
+        }
+
+        return ids;
+    }
+
+    /** The schedule segment active at {@code time}, or null when the base binding applies. */
+    public AnchorSegment segmentAt(float time)
+    {
+        return this.segments.activeAt(time, false);
     }
 
     /* ------------------------------------------------------------ evaluation */
@@ -192,7 +405,7 @@ public class MovableCameraClip extends KeyframeClip
     public void applyClip(ClipContext context, Position position)
     {
         float t = context.relativeTick + context.transition;
-        Rig anchor = this.anchorWorld(context);
+        Rig anchor = this.anchorWorldAt(t, false, contextLookup(context));
 
         if (this.additive.get())
         {
@@ -284,9 +497,9 @@ public class MovableCameraClip extends KeyframeClip
     {
         Position pos = new Position(camera);
         Rig cam = poseOf(pos);
-        Rig anchor = this.anchorWorld(null);
+        Rig anchor = this.anchorWorldAt(0F, false, null);
 
-        if (this.anchorMode.get() == ANCHOR_WORLD && anchor.isIdentity())
+        if (this.anchorMode.get() == ANCHOR_WORLD && this.segments.all().isEmpty() && anchor.isIdentity())
         {
             this.anchorPos.set(new Point(pos.point.x, pos.point.y, pos.point.z));
             anchor = Rig.position(pos.point.x, pos.point.y, pos.point.z);
@@ -305,26 +518,26 @@ public class MovableCameraClip extends KeyframeClip
 
     /* ------------------------------------------------------------ editing operations */
 
-    /** Writes the anchor pose through the value system (notifies listeners). */
+    /** Writes the base anchor pose through the value system (notifies listeners). */
     public void setAnchor(Rig anchor)
     {
-        this.anchorPos.set(new Point(anchor.x, anchor.y, anchor.z));
-        this.anchorYaw.set(anchor.yaw);
-        this.anchorPitch.set(anchor.pitch);
-        this.anchorRoll.set(anchor.roll);
+        this.setBaseOffset(anchor);
     }
 
     /**
      * Moves the pivot to {@code newAnchorWorld} while keeping the animated world path unchanged at
      * every key: each local key becomes {@code newAnchor^-1 o (oldAnchor o localKey)}.
      *
+     * <p>When the layer has schedule switches, each key's world pose is evaluated under the binding
+     * that was active at that key's tick (using the film's replay curves), and the schedule is
+     * cleared because the keys are now expressed relative to a single world anchor.</p>
+     *
      * <p>With a pure translation this is exact for the whole curve (a constant shift commutes with
      * interpolation). With rotation the keys are re-expressed with their rotations, which is exact
      * at keys whose channels are aligned — the usual case for keyframed camera paths.</p>
      */
-    public void rebaseAnchor(ClipContext context, Rig newAnchorWorld)
+    public void rebaseAnchor(Film film, ClipContext context, Rig newAnchorWorld)
     {
-        Rig oldAnchor = this.anchorWorld(context);
         @SuppressWarnings("unchecked")
         KeyframeChannel<Double>[] channels = new KeyframeChannel[] {this.x, this.y, this.z, this.yaw, this.pitch, this.roll};
 
@@ -344,17 +557,9 @@ public class MovableCameraClip extends KeyframeClip
 
         for (float tick : ticks)
         {
-            Position sampled = new Position();
-
-            sampled.point.set(valueAt(this.x, tick), valueAt(this.y, tick), valueAt(this.z, tick));
-            sampled.angle.set(
-                (float) valueAt(this.yaw, tick),
-                (float) valueAt(this.pitch, tick),
-                (float) valueAt(this.roll, tick),
-                this.fov.isEmpty() ? 70F : this.fov.interpolate(tick).floatValue()
-            );
-
-            Rig world = RigMath.compose(oldAnchor, poseOf(sampled));
+            /* World pose of this key under whichever binding covers its tick. */
+            FrameLookup lookup = film != null ? curveFrames(film, this.tick.get() + tick) : contextLookup(context);
+            Rig world = RigMath.compose(this.anchorWorldAt(tick, false, lookup), this.localPoseAt(tick));
 
             rebased.put(tick, RigMath.relative(newAnchorWorld, world));
         }
@@ -373,9 +578,21 @@ public class MovableCameraClip extends KeyframeClip
             this.setKeyAt(this.roll, tick, local.roll);
         }
 
+        if (!this.segments.all().isEmpty())
+        {
+            this.segments.clearSegments();
+        }
+
         this.setAnchor(newAnchorWorld);
+        this.anchorEntity.set("");
         this.anchorMode.set(ANCHOR_WORLD);
         this.anchorSlot.set(0);
+    }
+
+    /** Legacy overload (no film curves available): behaves like the film-less path above. */
+    public void rebaseAnchor(ClipContext context, Rig newAnchorWorld)
+    {
+        this.rebaseAnchor(null, context, newAnchorWorld);
     }
 
     private static double valueAt(KeyframeChannel<Double> channel, float tick)
@@ -401,13 +618,23 @@ public class MovableCameraClip extends KeyframeClip
     @Override
     public void shift(double dx, double dy, double dz)
     {
-        /* Moving the film shifts the layer's world anchor; entity-bound layers ride their entity
-         * and must not be shifted twice. */
+        /* Moving the film shifts world-anchored bindings; entity-bound bindings ride their entity
+         * (which the film move shifts on its own) and must not be shifted twice. */
         if (this.anchorMode.get() == ANCHOR_WORLD)
         {
             Point p = this.anchorPos.get();
 
             this.anchorPos.set(new Point(p.x + dx, p.y + dy, p.z + dz));
+        }
+
+        for (AnchorSegment segment : this.segments.all())
+        {
+            if (segment.mode.get() == ANCHOR_WORLD)
+            {
+                Point p = segment.pos.get();
+
+                segment.pos.set(new Point(p.x + dx, p.y + dy, p.z + dz));
+            }
         }
     }
 

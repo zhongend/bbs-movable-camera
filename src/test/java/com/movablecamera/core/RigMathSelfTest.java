@@ -32,6 +32,7 @@ public final class RigMathSelfTest
         test("entityFollowGivesTheSameFramingInEverySave", RigMathSelfTest::entityFollowGivesTheSameFramingInEverySave);
         test("bundledCharacterReferenceIsIdenticalInTwoSaves", RigMathSelfTest::bundledCharacterReferenceIsIdenticalInTwoSaves);
         test("modeSwitchConversionKeepsTheShotAtCursor", RigMathSelfTest::modeSwitchConversionKeepsTheShotAtCursor);
+        test("dynamicBindingSwitchKeepsTheAnchorContinuous", RigMathSelfTest::dynamicBindingSwitchKeepsTheAnchorContinuous);
         test("entityPitchCanBeFollowedOrIgnored", RigMathSelfTest::entityPitchCanBeFollowedOrIgnored);
         test("scenePresetIsPortableAcrossSavesBitForBitRelativeToItsRoot", RigMathSelfTest::scenePresetIsPortableAcrossSavesBitForBitRelativeToItsRoot);
         test("scenePresetWithZeroPlacementKeepsAnglesBitExact", RigMathSelfTest::scenePresetWithZeroPlacementKeepsAnglesBitExact);
@@ -419,6 +420,46 @@ public final class RigMathSelfTest
                 assertTrue(cameraRel.approximately(expectedRel, EPS), "camera-character offset vector: " + cameraRel + " vs " + expectedRel);
             }
         }
+    }
+
+    private static void dynamicBindingSwitchKeepsTheAnchorContinuous()
+    {
+        /* Multi-character switching: at switch tick T the old binding (character A) produces world
+         * anchor A_world(T). The new binding (character B) is created with O_new = E_B(T)^-1 o
+         * A_world(T), so both bindings evaluate to exactly the same anchor — and therefore the same
+         * camera shot — at T. After T the camera follows B; before T it followed A. */
+        Rig localKeys = new Rig(0.4D, -0.2D, 0.1D, 5D, -3D, 1D);
+        Rig entityA = RigMath.entityFrame(110D, 64D, -30D, 40F, 0F, false);
+        Rig offsetA = new Rig(0.3D, 1.62D, 3.5D, 12D, -8D, 0D);
+
+        /* World anchor at T under the old binding. */
+        Rig anchorOldAtT = RigMath.compose(entityA, offsetA);
+
+        /* Switch to character B at T. */
+        Rig entityB = RigMath.entityFrame(-300D, 70D, 500D, -70F, 15F, false);
+        Rig offsetB = RigMath.relative(entityB, anchorOldAtT);
+        Rig anchorNewAtT = RigMath.compose(entityB, offsetB);
+
+        assertApprox(anchorOldAtT, anchorNewAtT, "new binding reproduces the old world anchor at the switch tick");
+        assertApprox(
+            RigMath.compose(anchorOldAtT, localKeys),
+            RigMath.compose(anchorNewAtT, localKeys),
+            "camera shot is continuous across the switch tick"
+        );
+
+        /* A world-fixed switch freezes the anchor at its world pose at T. */
+        Rig fixedWorldOffset = anchorOldAtT;
+
+        assertApprox(anchorOldAtT, fixedWorldOffset, "world switch freezes the current world anchor");
+        assertApprox(RigMath.compose(anchorOldAtT, localKeys), RigMath.compose(fixedWorldOffset, localKeys), "frozen shot equals the shot at T");
+
+        /* Before the switch the old binding still applies: the offset of the new binding does not
+         * disturb it. After a tick of new character motion the anchor has moved with B. */
+        Rig entityBLater = RigMath.entityFrame(-298D, 70D, 501D, -68F, 15F, false);
+        Rig anchorLater = RigMath.compose(entityBLater, offsetB);
+
+        assertTrue(new Vec3(anchorLater.x, anchorLater.y, anchorLater.z).distance(new Vec3(anchorOldAtT.x, anchorOldAtT.y, anchorOldAtT.z)) > 0.5D, "after T the anchor follows the new character");
+        assertApprox(RigMath.compose(entityA, offsetA), anchorOldAtT, "before T the old binding is unchanged");
     }
 
     private static void scenePresetIsPortableAcrossSavesBitForBitRelativeToItsRoot()

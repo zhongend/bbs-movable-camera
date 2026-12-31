@@ -1,15 +1,18 @@
 package com.movablecamera.client;
 
+import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
 import mchorse.bbs_mod.camera.Camera;
+import mchorse.bbs_mod.camera.clips.CameraClipContext;
 import mchorse.bbs_mod.camera.data.Point;
 import mchorse.bbs_mod.camera.data.Position;
 import mchorse.bbs_mod.camera.values.ValuePoint;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
+import mchorse.bbs_mod.forms.entities.IEntity;
 import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.settings.values.base.BaseValue;
 import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
@@ -26,14 +29,17 @@ import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
 import mchorse.bbs_mod.ui.utils.UI;
 import mchorse.bbs_mod.utils.clips.ClipContext;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * Properties panel of {@link MovableCameraClip}. Everything a stock keyframe clip has is inherited
  * (channels, envelope, additive toggle, the keyframe editor); this adds the anchor section that
- * makes the whole layer movable and lets it ride a replay entity.
+ * makes the whole layer movable and lets it ride replay entities, plus the timed binding switch
+ * schedule (dynamic multi-character binding).
  */
 public class UIMovableCameraClip extends UIKeyframeClip
 {
@@ -43,6 +49,13 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIToggle followPitch;
     private UIButton rebaseButton;
     private UIButton resetButton;
+    private UIToggle showPathToggle;
+    private UIToggle showGizmoToggle;
+
+    private UISection switchesSection;
+    private UIButton addSwitchButton;
+    private UIButton clearSwitchesButton;
+    private final List<UIButton> switchRows = new ArrayList<>();
 
     public UIMovableCameraClip(MovableCameraClip clip, IUIClipsDelegate editor)
     {
@@ -56,6 +69,24 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
         this.anchorSection = this.buildAnchorSection();
         this.panels.add(this.anchorSection);
+
+        this.switchesSection = this.buildSwitchesSection();
+        this.panels.add(this.switchesSection);
+    }
+
+    private UISection buildSwitchesSection()
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+
+        this.addSwitchButton = new UIButton(MCKeys.BTN_ADD_SWITCH, (b) -> this.openSwitchPicker());
+        this.addSwitchButton.tooltip(MCKeys.BTN_ADD_SWITCH_TOOLTIP);
+
+        this.clearSwitchesButton = new UIButton(MCKeys.BTN_CLEAR_SWITCHES, (b) -> this.clearSwitches());
+        this.clearSwitchesButton.tooltip(MCKeys.BTN_CLEAR_SWITCHES_TOOLTIP);
+
+        UISection section = this.section(MCKeys.SECTION_SWITCHES, UI.row(this.addSwitchButton, this.clearSwitchesButton));
+
+        return section;
     }
 
     private UISection buildAnchorSection()
@@ -96,6 +127,12 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.resetButton = new UIButton(MCKeys.BTN_RESET, (b) -> this.resetAnchor());
         this.resetButton.tooltip(MCKeys.BTN_RESET_TOOLTIP);
 
+        /* Preview visualization toggles (stored on the clip, so they travel with it). */
+        this.showPathToggle = this.toggle(MCKeys.SHOW_PATH, clip.showPath);
+        this.showPathToggle.tooltip(MCKeys.SHOW_PATH_TOOLTIP);
+        this.showGizmoToggle = this.toggle(MCKeys.SHOW_GIZMO, clip.showGizmo);
+        this.showGizmoToggle.tooltip(MCKeys.SHOW_GIZMO_TOOLTIP);
+
         /* Initial visibility before the first fillData() call. */
         boolean entityMode = clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY;
 
@@ -110,8 +147,78 @@ public class UIMovableCameraClip extends UIKeyframeClip
             this.followPitch,
             UI.row(x, y, z),
             UI.row(yaw, pitch, roll),
-            UI.row(this.rebaseButton, this.resetButton)
+            UI.row(this.rebaseButton, this.resetButton),
+            this.showPathToggle,
+            this.showGizmoToggle
         );
+    }
+
+    /** Rebuilds the switch rows shown in the binding-schedule section. */
+    private void refreshSwitchRows()
+    {
+        UISection section = this.switchesSection;
+
+        if (section == null)
+        {
+            return;
+        }
+
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+
+        for (UIButton row : this.switchRows)
+        {
+            section.fields.remove(row);
+        }
+
+        this.switchRows.clear();
+
+        for (AnchorSegment segment : clip.segments.all())
+        {
+            UIButton row = new UIButton(IKey.constant(this.switchLabel(segment)), (b) -> this.openSegmentEditor(segment));
+
+            section.fields.add(row);
+            this.switchRows.add(row);
+        }
+
+        this.clearSwitchesButton.setVisible(!clip.segments.all().isEmpty());
+        section.fields.resize();
+
+        if (this.panels != null && this.panels.hasParent())
+        {
+            this.panels.resize();
+        }
+    }
+
+    private String switchLabel(AnchorSegment segment)
+    {
+        float start = segment.start.get();
+        String tick = start == (float) Math.floor(start) ? String.valueOf((int) start) : String.format("%.1f", start);
+        String binding;
+
+        if (segment.mode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        {
+            String id = segment.entity.get();
+            String name = "#" + id;
+
+            if (id != null && !id.isEmpty())
+            {
+                Film film = this.editor.getFilm();
+                Replay replay = film == null ? null : film.replays.getById(id);
+
+                if (replay != null)
+                {
+                    name = replay.getName();
+                }
+            }
+
+            binding = MCKeys.SWITCH_ENTITY.get() + ": " + name;
+        }
+        else
+        {
+            binding = MCKeys.SWITCH_WORLD.get();
+        }
+
+        return "@" + tick + "  →  " + binding;
     }
 
     /** A trackpad editing one component of a {@link ValuePoint}, undo/selection aware. */
@@ -149,6 +256,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.entityButton.setVisible(entityMode);
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
+
+        this.refreshSwitchRows();
     }
 
     private String entityLabel(String id)
@@ -184,29 +293,186 @@ public class UIMovableCameraClip extends UIKeyframeClip
     }
 
     /**
-     * Anchor pose to pull a world-space key back into the layer frame. Prefers the live entity
-     * from the runner context; falls back to the bound replay's own curve at the cursor when the
-     * entity map is not populated yet, so keying a character-referenced layer never silently uses
-     * the raw offset as a world anchor.
+     * Anchor pose to pull a world-space key back into the layer frame at a local time. Follows the
+     * schedule: live entities from the runner context are preferred, otherwise the bound replay's
+     * own curve at {@code clip.tick + localTime} is used, so keying under any binding never falls
+     * back to a raw offset by accident.
      */
-    private Rig anchorForKeying(MovableCameraClip clip, ClipContext context)
+    private Rig anchorForKeying(MovableCameraClip clip, ClipContext context, float localTime)
     {
-        if (clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        Film film = this.editor.getFilm();
+        MovableCameraClip.FrameLookup lookup = (id, followPitch) ->
         {
-            String id = clip.anchorEntity.get();
-            boolean live = context instanceof mchorse.bbs_mod.camera.clips.CameraClipContext cameraContext
-                && id != null && cameraContext.entities.containsKey(id);
-            Replay replay = this.boundReplay(this.editor.getFilm(), id);
-
-            if (!live && replay != null)
+            if (id == null || id.isEmpty())
             {
-                Rig frame = MovableCameraClip.replayEntityFrame(replay, this.editor.getCursor(), clip.followPitch.get());
-
-                return RigMath.compose(frame, clip.anchorOffset());
+                return null;
             }
+
+            if (context instanceof CameraClipContext cameraContext)
+            {
+                IEntity entity = cameraContext.entities.get(id);
+
+                if (entity != null)
+                {
+                    return RigMath.entityFrame(entity.getX(), entity.getY(), entity.getZ(), entity.getYaw(), entity.getPitch(), followPitch);
+                }
+            }
+
+            Replay replay = this.boundReplay(film, id);
+            float filmTime = clip.tick.get() + (context == null ? localTime : context.relativeTick + context.transition);
+
+            return replay == null ? null : MovableCameraClip.replayEntityFrame(replay, filmTime, followPitch);
+        };
+
+        return clip.anchorWorldAt(localTime, false, lookup);
+    }
+
+    /* ------------------------------------------------------------ binding switches */
+
+    private void openSwitchPicker()
+    {
+        UIContext context = this.getContext();
+        Film film = this.editor.getFilm();
+
+        if (context == null || film == null)
+        {
+            return;
         }
 
-        return clip.anchorWorld(context);
+        Map<String, String> byLabel = new LinkedHashMap<>();
+        UIListOverlayPanel picker = new UIListOverlayPanel(MCKeys.PICK_SWITCH_TITLE, null);
+
+        picker.callback((picked) ->
+        {
+            String key = picked == null || picked.isEmpty() ? null : byLabel.get(picked.get(0));
+
+            picker.close();
+
+            if (key != null)
+            {
+                this.addSwitchAtCursor(key);
+            }
+        });
+
+        /* Empty id = fixed world pose from the switch onward. */
+        String worldLabel = MCKeys.SWITCH_WORLD.get() + "  ·  " + MCKeys.SWITCH_WORLD_HINT.get();
+        byLabel.put(worldLabel, "");
+        picker.addValues(Collections.singletonList(worldLabel));
+
+        for (Replay replay : film.replays.getList())
+        {
+            String label = MCKeys.SWITCH_ENTITY.get() + ": " + replay.getName() + "  (" + replay.getId() + ")";
+            byLabel.put(label, replay.getId());
+            picker.addValues(Collections.singletonList(label));
+        }
+
+        UIOverlay.addOverlay(context, picker, 320, 0.6F);
+    }
+
+    /**
+     * Inserts a binding switch at the cursor tick. Continuity first: the world anchor just before
+     * the switch tick (left limit of the schedule) is evaluated, the new binding's offset is solved
+     * from it ({@code O_new = E_new(T)^-1 o A_world(T^-)}, or the world pose itself for a world
+     * switch) and only then stored. Both bindings therefore evaluate to the same world anchor at
+     * the switch tick — the camera never jumps.
+     *
+     * @param entityId target character replay id, or {@code ""} for a fixed world pose
+     */
+    private void addSwitchAtCursor(String entityId)
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        Film film = this.editor.getFilm();
+
+        if (film == null)
+        {
+            this.notify(MCKeys.MSG_NO_FILM.get(), true);
+
+            return;
+        }
+
+        float duration = Math.max(1, clip.duration.get());
+        float switchTick = Math.max(0F, Math.min((float) (this.editor.getCursor() - clip.tick.get()), duration));
+        float filmTime = clip.tick.get() + switchTick;
+
+        /* Binding in effect just before the switch tick. */
+        Rig worldBefore = clip.anchorWorldAt(switchTick, true, MovableCameraClip.curveFrames(film, filmTime));
+
+        AnchorSegment segment = new AnchorSegment("");
+        boolean entityBound = entityId != null && !entityId.isEmpty();
+
+        segment.start.set(switchTick);
+        segment.followPitch.set(clip.followPitch.get());
+
+        if (entityBound)
+        {
+            Replay target = film.replays.getById(entityId);
+
+            if (target == null)
+            {
+                this.notify(MCKeys.MSG_ENTITY_MISSING.get(), true);
+
+                return;
+            }
+
+            Rig newFrame = MovableCameraClip.replayEntityFrame(target, filmTime, clip.followPitch.get());
+            Rig offset = RigMath.relative(newFrame, worldBefore);
+
+            segment.mode.set(MovableCameraClip.ANCHOR_ENTITY);
+            segment.entity.set(entityId);
+            segment.slot.set(0);
+            segment.setOffset(offset);
+        }
+        else
+        {
+            segment.mode.set(MovableCameraClip.ANCHOR_WORLD);
+            segment.entity.set("");
+            segment.slot.set(0);
+            segment.followPitch.set(false);
+            segment.setOffset(worldBefore);
+        }
+
+        BaseValue.edit(clip, (c) ->
+        {
+            /* A switch already starting at this tick is replaced. */
+            for (AnchorSegment existing : new ArrayList<>(clip.segments.all()))
+            {
+                if (existing.start.get() == switchTick)
+                {
+                    clip.segments.removeSegment(existing);
+                }
+            }
+
+            clip.segments.addSegment(segment);
+        });
+
+        this.fillData();
+        this.notify((entityBound ? MCKeys.MSG_SWITCH_ADDED : MCKeys.MSG_SWITCH_WORLD_ADDED).get(), false);
+    }
+
+    private void openSegmentEditor(AnchorSegment segment)
+    {
+        UIContext context = this.getContext();
+
+        if (context == null)
+        {
+            return;
+        }
+
+        UIOverlay.addOverlay(context, new UISegmentEditOverlay(this.editor.getFilm(), (MovableCameraClip) this.clip, segment, this::fillData), 300, 0.78F);
+    }
+
+    private void clearSwitches()
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+
+        if (clip.segments.all().isEmpty())
+        {
+            return;
+        }
+
+        BaseValue.edit(clip, (c) -> clip.segments.clearSegments());
+        this.fillData();
+        this.notify(MCKeys.MSG_SWITCH_CLEARED.get(), false);
     }
 
     /* ------------------------------------------------------------ actions */
@@ -286,7 +552,9 @@ public class UIMovableCameraClip extends UIKeyframeClip
         MovableCameraClip clip = (MovableCameraClip) this.clip;
         Rig target = MovableCameraClip.poseOf(new Position(camera));
 
-        BaseValue.edit(clip, (c) -> clip.rebaseAnchor(this.clipContext(), target));
+        /* The film is passed so that, with binding switches present, every key's world pose is
+         * evaluated under the binding active at that key's tick before re-expressing it. */
+        BaseValue.edit(clip, (c) -> clip.rebaseAnchor(this.editor.getFilm(), this.clipContext(), target));
 
         this.fillData();
         this.notify(MCKeys.MSG_REBASED.get(), false);
@@ -439,7 +707,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
         float tick = this.editor.getKeyframeCursor(context == null ? 0F : context.getTransition()) - clip.tick.get();
         float factor = clip.envelope.factorEnabled(clip.duration.get(), tick);
 
-        Rig anchor = this.anchorForKeying(clip, clipContext);
+        Rig anchor = this.anchorForKeying(clip, clipContext, tick);
 
         if (clip.additive.get())
         {

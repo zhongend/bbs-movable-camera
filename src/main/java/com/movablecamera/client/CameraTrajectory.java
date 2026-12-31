@@ -1,0 +1,132 @@
+package com.movablecamera.client;
+
+import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.Rig;
+import mchorse.bbs_mod.film.Film;
+import mchorse.bbs_mod.ui.film.UIFilmPanel;
+import mchorse.bbs_mod.ui.utils.Area;
+import mchorse.bbs_mod.utils.keyframes.KeyframeChannel;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+
+import java.util.TreeSet;
+
+/**
+ * Draws the selected movable camera layer's full world trajectory in the preview viewport: the
+ * sampled path coloured past/future around the cursor, a marker on every keyframe tick, distinct
+ * start (green) and end (red) markers and the camera's position at the current cursor tick.
+ *
+ * <p>Everything is re-evaluated from the live clip data every frame ({@link MovableCameraClip#cameraWorldAt}),
+ * so moving/rotating the layer, editing keys, adding a binding switch or dragging the gizmo updates
+ * the trajectory immediately. Reuses {@link WorldOverlayDraw} for the 3D rendering.</p>
+ */
+public final class CameraTrajectory
+{
+    private static final int MAX_SAMPLES = 200;
+
+    private static final float[] PAST = {0.36F, 0.55F, 0.75F};
+    private static final float[] FUTURE = {0.20F, 0.86F, 1.00F};
+    private static final float[] START = {0.30F, 1.00F, 0.45F};
+    private static final float[] END = {1.00F, 0.34F, 0.28F};
+    private static final float[] KEY = {1.00F, 0.90F, 0.35F};
+    private static final float[] CURRENT = {1.00F, 0.42F, 0.95F};
+
+    private CameraTrajectory()
+    {}
+
+    public static void render(WorldRenderContext context, UIFilmPanel panel, MovableCameraClip clip, int cursorTick)
+    {
+        Film film = panel.getData();
+
+        if (film == null || clip == null || !clip.showPath.get())
+        {
+            return;
+        }
+
+        int duration = clip.duration.get();
+
+        if (duration <= 0)
+        {
+            return;
+        }
+
+        float current = clamp(cursorTick - clip.tick.get(), 0F, duration);
+        /* One sample per tick (like BBS's motion path); very long shots are capped at 240 samples. */
+        float step = Math.max(1F, duration / 240F);
+        Area viewport = panel.preview.getViewport();
+        WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, panel.lastProjection.m11());
+
+        /* Sampled curve: past (cursor) blue-grey, future cyan. */
+        Rig previous = clip.cameraWorldAt(0F, film);
+        float previousT = 0F;
+
+        for (float t = step; ; t += step)
+        {
+            float sampleT = Math.min(t, duration);
+            Rig sample = clip.cameraWorldAt(sampleT, film);
+            float[] color = previousT < current ? PAST : FUTURE;
+
+            batch.line(previous.x, previous.y, previous.z, sample.x, sample.y, sample.z, 2.6F, color[0], color[1], color[2], 0.95F);
+
+            previous = sample;
+            previousT = sampleT;
+
+            if (sampleT >= duration)
+            {
+                break;
+            }
+        }
+
+        /* Keyframe markers: a dot at every distinct keyed tick of the camera's channels. */
+        TreeSet<Float> keyTicks = new TreeSet<>();
+
+        collect(keyTicks, clip.x);
+        collect(keyTicks, clip.y);
+        collect(keyTicks, clip.z);
+        collect(keyTicks, clip.yaw);
+        collect(keyTicks, clip.pitch);
+        collect(keyTicks, clip.roll);
+        collect(keyTicks, clip.fov);
+        collect(keyTicks, clip.distance);
+
+        for (float tick : keyTicks)
+        {
+            if (tick < 0F || tick > duration)
+            {
+                continue;
+            }
+
+            Rig pose = clip.cameraWorldAt(tick, film);
+
+            batch.box(pose.x, pose.y, pose.z, 5F, KEY[0], KEY[1], KEY[2], 1F);
+        }
+
+        /* Start and end of the shot. */
+        Rig start = clip.cameraWorldAt(0F, film);
+
+        batch.box(start.x, start.y, start.z, 9F, START[0], START[1], START[2], 1F);
+
+        Rig end = clip.cameraWorldAt((float) duration, film);
+
+        batch.box(end.x, end.y, end.z, 9F, END[0], END[1], END[2], 1F);
+
+        /* Camera position at the cursor tick. */
+        Rig now = clip.cameraWorldAt(current, film);
+
+        batch.box(now.x, now.y, now.z, 11F, CURRENT[0], CURRENT[1], CURRENT[2], 1F);
+
+        batch.finish();
+    }
+
+    private static void collect(TreeSet<Float> ticks, KeyframeChannel<Double> channel)
+    {
+        for (int i = 0; i < channel.getKeyframes().size(); i++)
+        {
+            ticks.add(channel.getKeyframes().get(i).getTick());
+        }
+    }
+
+    private static float clamp(float value, float min, float max)
+    {
+        return value < min ? min : Math.min(value, max);
+    }
+}
