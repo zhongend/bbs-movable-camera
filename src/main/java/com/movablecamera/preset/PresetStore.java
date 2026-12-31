@@ -1,0 +1,728 @@
+package com.movablecamera.preset;
+
+import mchorse.bbs_mod.data.DataToString;
+import mchorse.bbs_mod.data.types.BaseType;
+import mchorse.bbs_mod.data.types.MapType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The addon's own preset library, stored outside every film save so presets are shared by all
+ * worlds. Nothing here touches BBS's built-in preset managers: this is a separate
+ * {@code <config>/movable-camera/} library with its own management features.
+ *
+ * <pre>
+ * &lt;config&gt;/movable-camera/
+ *   presets/&lt;id&gt;.json          one self-contained file per preset
+ *   presets/.history/&lt;id&gt;/      previous revisions kept on overwrite (last {@value #MAX_HISTORY})
+ *   trash/&lt;id&gt;-&lt;time&gt;.json     deleted presets, recoverable by hand
+ *   imports/                  drop exported files here, then press "Import" — they are added and moved to imports/imported/
+ *   exports/                  files written by "Export"
+ * </pre>
+ */
+public final class PresetStore
+{
+    public static final int MAX_HISTORY = 5;
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("movablecamera");
+
+    private final File root;
+    private final File presetsDir;
+    private final File historyDir;
+    private final File trashDir;
+    private final File importsDir;
+    private final File exportsDir;
+
+    private final Map<String, PresetEntry> entries = new LinkedHashMap<>();
+    private final List<Runnable> listeners = new ArrayList<>();
+
+    private long idCounter;
+
+    public PresetStore(File root)
+    {
+        this.root = root;
+        this.presetsDir = new File(root, "presets");
+        this.historyDir = new File(this.presetsDir, ".history");
+        this.trashDir = new File(root, "trash");
+        this.importsDir = new File(root, "imports");
+        this.exportsDir = new File(root, "exports");
+
+        this.presetsDir.mkdirs();
+        this.historyDir.mkdirs();
+        this.trashDir.mkdirs();
+        this.importsDir.mkdirs();
+        this.exportsDir.mkdirs();
+
+        this.reload();
+    }
+
+    /* ------------------------------------------------------------ paths */
+
+    public File getRootDir()
+    {
+        return this.root;
+    }
+
+    public File getPresetsDir()
+    {
+        return this.presetsDir;
+    }
+
+    public File getImportsDir()
+    {
+        return this.importsDir;
+    }
+
+    public File getExportsDir()
+    {
+        return this.exportsDir;
+    }
+
+    public File getTrashDir()
+    {
+        return this.trashDir;
+    }
+
+    public void addListener(Runnable listener)
+    {
+        this.listeners.add(listener);
+    }
+
+    public void removeListener(Runnable listener)
+    {
+        this.listeners.remove(listener);
+    }
+
+    private void notifyListeners()
+    {
+        for (Runnable listener : this.listeners)
+        {
+            try
+            {
+                listener.run();
+            }
+            catch (Exception e)
+            {
+                LOGGER.warn("Preset listener failed", e);
+            }
+        }
+    }
+
+    private File fileOf(String id)
+    {
+        return new File(this.presetsDir, id + ".json");
+    }
+
+    private static boolean validId(String id)
+    {
+        return id != null && id.matches("[A-Za-z0-9_-]{1,64}");
+    }
+
+    public String newId()
+    {
+        String id;
+
+        do
+        {
+            id = "p" + Long.toHexString(System.currentTimeMillis()) + Integer.toHexString((int) (this.idCounter++ & 0xFFF));
+        }
+        while (this.entries.containsKey(id) || this.fileOf(id).exists());
+
+        return id;
+    }
+
+    /* ------------------------------------------------------------ load / save */
+
+    /** Re-reads every preset file from disk. Malformed files are logged and skipped. */
+    public void reload()
+    {
+        this.entries.clear();
+
+        File[] files = this.presetsDir.listFiles();
+
+        if (files != null)
+        {
+            for (File file : files)
+            {
+                if (!file.isFile() || !file.getName().toLowerCase(Locale.ROOT).endsWith(".json"))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    PresetEntry entry = this.readFile(file);
+
+                    if (entry.id.isEmpty() || !validId(entry.id))
+                    {
+                        entry.id = this.newId();
+                    }
+
+                    if (this.entries.containsKey(entry.id))
+                    {
+                        entry.id = this.newId();
+                    }
+
+                    this.entries.put(entry.id, entry);
+                }
+                catch (Exception e)
+                {
+                    LOGGER.warn("Skipping unreadable preset file {}: {}", file.getName(), e.getMessage());
+                }
+            }
+        }
+
+        this.notifyListeners();
+    }
+
+    private PresetEntry readFile(File file) throws IOException
+    {
+        BaseType type = DataToString.read(file);
+
+        if (type == null || !type.isMap())
+        {
+            throw new IOException("not a map");
+        }
+
+        return PresetEntry.fromData(type.asMap());
+    }
+
+    /** Adds a new preset. A fresh id and timestamps are assigned. */
+    public PresetEntry create(PresetEntry entry)
+    {
+        if (entry.id.isEmpty() || !validId(entry.id) || this.entries.containsKey(entry.id))
+        {
+            entry.id = this.newId();
+        }
+
+        long now = System.currentTimeMillis();
+
+        entry.createdAt = now;
+        entry.updatedAt = now;
+        entry.usageCount = 0;
+        entry.lastUsedAt = 0L;
+
+        this.entries.put(entry.id, entry);
+        this.write(entry, false);
+        this.notifyListeners();
+
+        return entry;
+    }
+
+    /** Saves edits to an existing preset, keeping the previous revision in the history folder. */
+    public boolean save(PresetEntry entry)
+    {
+        if (entry == null || !validId(entry.id))
+        {
+            return false;
+        }
+
+        entry.updatedAt = System.currentTimeMillis();
+        this.entries.put(entry.id, entry);
+        boolean ok = this.write(entry, true);
+
+        this.notifyListeners();
+
+        return ok;
+    }
+
+    private boolean write(PresetEntry entry, boolean keepHistory)
+    {
+        File target = this.fileOf(entry.id);
+
+        try
+        {
+            if (keepHistory && target.isFile())
+            {
+                this.backup(target, entry.id);
+            }
+
+            File tmp = new File(this.presetsDir, entry.id + ".json.tmp");
+
+            if (!DataToString.writeSilently(tmp, entry.toData(), true))
+            {
+                return false;
+            }
+
+            try
+            {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            }
+            catch (IOException atomicFailed)
+            {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            return true;
+        }
+        catch (Exception e)
+        {
+            LOGGER.error("Failed to write preset {}", entry.id, e);
+
+            return false;
+        }
+    }
+
+    private void backup(File target, String id)
+    {
+        File dir = new File(this.historyDir, id);
+
+        dir.mkdirs();
+
+        File backup = new File(dir, System.currentTimeMillis() + ".json");
+
+        try
+        {
+            Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+        catch (IOException e)
+        {
+            LOGGER.warn("Could not back up preset {} before overwrite", id, e);
+
+            return;
+        }
+
+        File[] history = dir.listFiles();
+
+        if (history != null && history.length > MAX_HISTORY)
+        {
+            List<File> sorted = new ArrayList<>();
+
+            for (File file : history)
+            {
+                if (file.isFile())
+                {
+                    sorted.add(file);
+                }
+            }
+
+            sorted.sort(Comparator.comparingLong(File::lastModified));
+
+            for (int i = 0; i < sorted.size() - MAX_HISTORY; i++)
+            {
+                //noinspection ResultOfMethodCallIgnored
+                sorted.get(i).delete();
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------ read / search */
+
+    public List<PresetEntry> all()
+    {
+        return new ArrayList<>(this.entries.values());
+    }
+
+    public int size()
+    {
+        return this.entries.size();
+    }
+
+    public PresetEntry get(String id)
+    {
+        return id == null ? null : this.entries.get(id);
+    }
+
+    /**
+     * @param query        free text matched against name, description, category, tags and id
+     * @param kind         {@code null} for all kinds
+     * @param category     {@code null} for all; {@code ""} for the library root only
+     * @param tag          {@code null} for all tags
+     * @param favoritesOnly only favourites
+     */
+    public List<PresetEntry> search(String query, PresetKind kind, String category, String tag, boolean favoritesOnly)
+    {
+        List<PresetEntry> out = new ArrayList<>();
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            if (kind != null && entry.kind != kind)
+            {
+                continue;
+            }
+
+            if (category != null && !category.equals(entry.category))
+            {
+                continue;
+            }
+
+            if (tag != null && !entry.tags.contains(tag))
+            {
+                continue;
+            }
+
+            if (favoritesOnly && !entry.favorite)
+            {
+                continue;
+            }
+
+            if (!entry.matches(query))
+            {
+                continue;
+            }
+
+            out.add(entry);
+        }
+
+        return out;
+    }
+
+    /** Distinct categories in use, sorted; includes parent folders of nested categories. */
+    public List<String> categories()
+    {
+        Set<String> out = new LinkedHashSet<>();
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            if (entry.category.isEmpty())
+            {
+                continue;
+            }
+
+            String[] parts = entry.category.split("/");
+
+            for (int i = 0; i < parts.length; i++)
+            {
+                String path = "";
+
+                for (int j = 0; j <= i; j++)
+                {
+                    path = j == 0 ? parts[j] : path + "/" + parts[j];
+                }
+
+                out.add(path);
+            }
+        }
+
+        List<String> sorted = new ArrayList<>(out);
+
+        Collections.sort(sorted);
+
+        return sorted;
+    }
+
+    public List<String> tags()
+    {
+        Set<String> out = new LinkedHashSet<>();
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            out.addAll(entry.tags);
+        }
+
+        List<String> sorted = new ArrayList<>(out);
+
+        Collections.sort(sorted);
+
+        return sorted;
+    }
+
+    /** Counts presets that use the given category exactly. */
+    public int countInCategory(String category)
+    {
+        int count = 0;
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            if (entry.category.equals(category))
+            {
+                count += 1;
+            }
+        }
+
+        return count;
+    }
+
+    /* ------------------------------------------------------------ modify / remove */
+
+    public PresetEntry duplicate(String id)
+    {
+        PresetEntry source = this.entries.get(id);
+
+        if (source == null)
+        {
+            return null;
+        }
+
+        PresetEntry copy = source.copy();
+
+        copy.id = "";
+        copy.name = source.name + " (副本)";
+        copy.usageCount = 0;
+        copy.lastUsedAt = 0L;
+
+        return this.create(copy);
+    }
+
+    /** Removes a preset from the library, keeping the file in the trash folder. */
+    public boolean delete(String id)
+    {
+        PresetEntry entry = this.entries.remove(id);
+
+        if (entry == null)
+        {
+            return false;
+        }
+
+        File file = this.fileOf(id);
+
+        if (file.isFile())
+        {
+            File trash = new File(this.trashDir, id + "-" + System.currentTimeMillis() + ".json");
+
+            try
+            {
+                Files.move(file.toPath(), trash.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            catch (IOException e)
+            {
+                LOGGER.warn("Could not move preset {} to trash", id, e);
+
+                if (!file.delete())
+                {
+                    LOGGER.warn("Could not remove preset file {}", file.getName());
+                }
+            }
+        }
+
+        this.notifyListeners();
+
+        return true;
+    }
+
+    /** Records a successful apply; does not create a history revision. */
+    public void touch(String id)
+    {
+        PresetEntry entry = this.entries.get(id);
+
+        if (entry == null)
+        {
+            return;
+        }
+
+        entry.usageCount += 1;
+        entry.lastUsedAt = System.currentTimeMillis();
+
+        /* Write without bumping updatedAt, so "recently edited" sorting stays about edits. */
+        long updated = entry.updatedAt;
+
+        this.write(entry, false);
+        entry.updatedAt = updated;
+    }
+
+    /** Number of earlier revisions kept for a preset. */
+    public int historyCount(String id)
+    {
+        File dir = new File(this.historyDir, id);
+        File[] files = dir.listFiles();
+
+        return files == null ? 0 : files.length;
+    }
+
+    /* ------------------------------------------------------------ import / export */
+
+    /**
+     * Reads one exported file and adds it under a fresh id. Accepts both this addon's preset files
+     * and BBS's own replay presets ({@code {"replays": [...]}}, as saved by the replay list's
+     * "Presets" action or copied via "Copy replay"); the latter become character presets.
+     */
+    public PresetEntry importFile(File file) throws IOException
+    {
+        return this.importFile(file, "");
+    }
+
+    /**
+     * @param folder relative folder inside the imports directory the file was found in; becomes the
+     *               preset's category when it has none (BBS replay presets keep their folders, so
+     *               copying a whole BBS {@code presets/replays} tree keeps its structure)
+     */
+    public PresetEntry importFile(File file, String folder) throws IOException
+    {
+        BaseType type = DataToString.read(file);
+
+        if (type == null || !type.isMap())
+        {
+            throw new IOException("not a map");
+        }
+
+        MapType map = type.asMap();
+        String baseName = file.getName().replaceFirst("(?i)\\.json$", "");
+        PresetEntry entry;
+
+        if (PresetEntry.FORMAT.equals(map.getString("format", "")))
+        {
+            entry = PresetEntry.fromData(map);
+        }
+        else if (BbsReplayPresets.isBbsReplayPreset(map))
+        {
+            entry = BbsReplayPresets.toCharacterPreset(map, baseName);
+        }
+        else
+        {
+            throw new IllegalArgumentException("Not a Movable Camera preset or a BBS replay preset.");
+        }
+
+        entry.id = "";
+        entry.usageCount = 0;
+        entry.lastUsedAt = 0L;
+
+        if (entry.name.isEmpty())
+        {
+            entry.name = baseName;
+        }
+
+        if (entry.category.isEmpty() && folder != null && !folder.isEmpty())
+        {
+            entry.category = folder;
+        }
+
+        return this.create(entry);
+    }
+
+    /**
+     * Imports every {@code *.json} file sitting in the imports folder (recursively; sub-folders
+     * become categories) and moves the consumed files into {@code imports/imported/}.
+     */
+    public List<PresetEntry> importFromFolder()
+    {
+        List<PresetEntry> imported = new ArrayList<>();
+
+        this.collectImports(this.importsDir, "", new File(this.importsDir, "imported"), imported);
+
+        if (!imported.isEmpty())
+        {
+            this.notifyListeners();
+        }
+
+        return imported;
+    }
+
+    private void collectImports(File dir, String relative, File doneRoot, List<PresetEntry> imported)
+    {
+        File[] files = dir.listFiles();
+
+        if (files == null)
+        {
+            return;
+        }
+
+        for (File file : files)
+        {
+            if (file.isDirectory())
+            {
+                if (relative.isEmpty() && "imported".equals(file.getName()))
+                {
+                    continue;
+                }
+
+                this.collectImports(file, relative.isEmpty() ? file.getName() : relative + "/" + file.getName(), doneRoot, imported);
+
+                continue;
+            }
+
+            if (!file.isFile() || !file.getName().toLowerCase(Locale.ROOT).endsWith(".json"))
+            {
+                continue;
+            }
+
+            try
+            {
+                PresetEntry entry = this.importFile(file, relative);
+
+                imported.add(entry);
+
+                File done = new File(doneRoot, relative.isEmpty() ? file.getName() : relative + "/" + file.getName());
+
+                done.getParentFile().mkdirs();
+
+                try
+                {
+                    Files.move(file.toPath(), done.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                catch (IOException ignored)
+                {}
+            }
+            catch (Exception e)
+            {
+                LOGGER.warn("Could not import {}: {}", file.getName(), e.getMessage());
+            }
+        }
+    }
+
+    /** Writes a preset to {@code exports/<name>-<id>.json} and returns the file. */
+    public File export(String id)
+    {
+        PresetEntry entry = this.entries.get(id);
+
+        if (entry == null)
+        {
+            return null;
+        }
+
+        return this.writeExport(entry, entry.toData(), "");
+    }
+
+    /**
+     * Writes the bundled characters of a preset to {@code exports/<name>-<id>.replay.json} as a
+     * plain BBS replay preset ({@code {"replays": [...]}}) that BBS's own replay list can paste.
+     * Positions are the preset's relative coordinates (preset origin at 0,0,0).
+     */
+    public File exportBbsReplay(String id)
+    {
+        PresetEntry entry = this.entries.get(id);
+
+        if (entry == null)
+        {
+            return null;
+        }
+
+        MapType data = BbsReplayPresets.exportReplayPreset(entry);
+
+        if (data == null)
+        {
+            return null;
+        }
+
+        return this.writeExport(entry, data, ".replay");
+    }
+
+    private File writeExport(PresetEntry entry, MapType data, String suffix)
+    {
+        this.exportsDir.mkdirs();
+
+        String safeName = entry.name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+
+        if (safeName.isEmpty())
+        {
+            safeName = "preset";
+        }
+
+        if (safeName.length() > 48)
+        {
+            safeName = safeName.substring(0, 48);
+        }
+
+        File file = new File(this.exportsDir, safeName + "-" + entry.id + suffix + ".json");
+
+        if (!DataToString.writeSilently(file, data, true))
+        {
+            return null;
+        }
+
+        return file;
+    }
+}

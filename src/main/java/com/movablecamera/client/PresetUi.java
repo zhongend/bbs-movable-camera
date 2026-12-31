@@ -1,0 +1,213 @@
+package com.movablecamera.client;
+
+import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.preset.PresetEntry;
+import com.movablecamera.preset.PresetKind;
+import com.movablecamera.preset.PresetStore;
+import mchorse.bbs_mod.film.Film;
+import mchorse.bbs_mod.film.replays.Replay;
+import mchorse.bbs_mod.l10n.keys.IKey;
+import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
+import mchorse.bbs_mod.ui.framework.UIContext;
+import mchorse.bbs_mod.ui.framework.elements.overlay.UIListOverlayPanel;
+import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
+import mchorse.bbs_mod.utils.clips.Clip;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+/** Small presentation helpers shared by the browser overlay and the manager panel. */
+public final class PresetUi
+{
+    private PresetUi()
+    {}
+
+    public static MovableCameraClip selectedMovableClip(IUIClipsDelegate editor)
+    {
+        if (editor == null)
+        {
+            return null;
+        }
+
+        Clip clip = editor.getClip();
+
+        return clip instanceof MovableCameraClip movable ? movable : null;
+    }
+
+    public static String kindLabel(PresetEntry entry)
+    {
+        if (entry.kind == PresetKind.CAMERA)
+        {
+            return MCKeys.KIND_CAMERA.get();
+        }
+
+        return entry.isCharacterOnly() ? MCKeys.KIND_CHARACTER.get() : MCKeys.KIND_SCENE.get();
+    }
+
+    /**
+     * Filter index used by the browser and the manager:
+     * 0 = all, 1 = camera presets, 2 = character-camera bundles, 3 = pure character presets.
+     */
+    public static PresetKind storeKind(int kindIndex)
+    {
+        if (kindIndex == 1)
+        {
+            return PresetKind.CAMERA;
+        }
+
+        return kindIndex >= 2 ? PresetKind.SCENE : null;
+    }
+
+    /** Applies the UI's four-way kind filter (store-level kind already applied) to the result list. */
+    public static List<PresetEntry> filterKind(List<PresetEntry> entries, int kindIndex)
+    {
+        if (kindIndex <= 0)
+        {
+            return entries;
+        }
+
+        List<PresetEntry> out = new ArrayList<>();
+
+        for (PresetEntry entry : entries)
+        {
+            boolean keep;
+
+            if (kindIndex == 1)
+            {
+                keep = entry.kind == PresetKind.CAMERA;
+            }
+            else if (kindIndex == 2)
+            {
+                keep = entry.kind == PresetKind.SCENE && !entry.isCharacterOnly();
+            }
+            else
+            {
+                keep = entry.isCharacterOnly();
+            }
+
+            if (keep)
+            {
+                out.add(entry);
+            }
+        }
+
+        return out;
+    }
+
+    public static String rowTitle(PresetEntry entry)
+    {
+        return (entry.favorite ? "★ " : "") + entry.name + "  ·  " + kindLabel(entry);
+    }
+
+    public static String formatTime(long millis)
+    {
+        if (millis <= 0L)
+        {
+            return "-";
+        }
+
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date(millis));
+    }
+
+    public static String formatDuration(int ticks)
+    {
+        return String.format("%.2fs (%d ticks)", ticks / 20F, ticks);
+    }
+
+    /** Opens a searchable list of the film's replays; the callback receives the replay's stable id. */
+    public static void pickReplay(UIContext context, Film film, String title, Consumer<String> callback)
+    {
+        if (context == null || film == null)
+        {
+            return;
+        }
+
+        Map<String, String> byLabel = new LinkedHashMap<>();
+        UIListOverlayPanel picker = new UIListOverlayPanel(key(title), null);
+
+        picker.callback((picked) ->
+        {
+            String id = picked == null || picked.isEmpty() ? null : byLabel.get(picked.get(0));
+
+            picker.close();
+
+            if (id != null)
+            {
+                callback.accept(id);
+            }
+        });
+
+        for (Replay replay : film.replays.getList())
+        {
+            String label = replay.getName() + "  (" + replay.getId() + ")";
+
+            byLabel.put(label, replay.getId());
+            picker.addValues(Collections.singletonList(label));
+        }
+
+        UIOverlay.addOverlay(context, picker, 280, 0.55F);
+    }
+
+    public static IKey key(String text)
+    {
+        return IKey.constant(text);
+    }
+
+    public static void notify(UIContext context, boolean error, String message)
+    {
+        if (context == null)
+        {
+            return;
+        }
+
+        if (error)
+        {
+            context.notifyError(key(message));
+        }
+        else
+        {
+            context.notifySuccess(key(message));
+        }
+    }
+
+    /** Label of a replay id inside a film, or a marker when it cannot be resolved. */
+    public static String replayName(Film film, String id)
+    {
+        if (id == null || id.isEmpty())
+        {
+            return "-";
+        }
+
+        if (film != null)
+        {
+            Replay replay = film.replays.getById(id);
+
+            if (replay != null)
+            {
+                return replay.getName();
+            }
+        }
+
+        return "#" + id;
+    }
+
+    public static String safe(String s)
+    {
+        return s == null ? "" : s;
+    }
+
+    /** Removes a preset and reports through the context; shared by browser and manager. */
+    public static void deleteWithFeedback(UIContext context, PresetStore store, String id)
+    {
+        if (store.delete(id))
+        {
+            notify(context, false, MCKeys.MSG_DELETED.get());
+        }
+    }
+}

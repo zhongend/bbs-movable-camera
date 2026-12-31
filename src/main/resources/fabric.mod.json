@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "movablecamera",
+	"version": "${version}",
+	"name": "BBS Movable Camera Layer",
+	"description": "A camera layer that can be moved as a whole, referenced to replay entities, and saved as portable cross-save presets.",
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"bbs-addon": ["com.movablecamera.MovableCameraAddon"],
+		"bbs-client-addon": ["com.movablecamera.client.MovableCameraClientAddon"]
+	},
+	"depends": {
+		"fabricloader": ">=0.16.0",
+		"minecraft": "~1.20.1",
+		"java": ">=17",
+		"bbs": ">=2.0.0"
+	}
+}

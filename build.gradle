@@ -1,0 +1,74 @@
+plugins {
+	id 'fabric-loom' version '1.15-SNAPSHOT'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	/* BBS is published here by `gradlew publishToMavenLocal` in the BBS repository. */
+	mavenLocal()
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+	/* transitive = false keeps BBS's own Sodium / Iris / glsl-transformer out of this build. */
+	modImplementation("mchorse:bbs:${project.bbs_version}") { transitive = false }
+}
+
+processResources {
+	inputs.property "version", project.version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": project.version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 17
+	it.options.encoding = 'UTF-8'
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_17
+	targetCompatibility = JavaVersion.VERSION_17
+}
+
+/* ------------------------------------------------- pure-Java positioning kernel self-test
+ * com.movablecamera.core has no Minecraft or BBS dependencies, so the self-test runs on a plain
+ * JVM with nothing but our own class folders on the classpath — no Fabric Loader, no game. */
+/* This project has no JUnit tests: the kernel self-test is the 'kernelTest' JavaExec task below. */
+tasks.named('test') {
+	failOnNoDiscoveredTests = false
+}
+
+tasks.register('kernelTest', JavaExec) {
+	group = 'verification'
+	description = 'Runs the pure-Java positioning kernel self-test (RigMathSelfTest).'
+	dependsOn tasks.named('testClasses')
+	classpath = files(sourceSets.test.output.classesDirs, sourceSets.main.output.classesDirs)
+	mainClass = 'com.movablecamera.core.RigMathSelfTest'
+}
+
+/* Self-test of the preset library (PresetStore / PresetEntry). Touches only BBS's plain data
+ * classes, but runs with the full main runtime classpath so those classes resolve. */
+tasks.register('storeTest', JavaExec) {
+	group = 'verification'
+	description = 'Runs the preset library self-test (PresetStoreSelfTest).'
+	dependsOn tasks.named('testClasses')
+	classpath = files(sourceSets.test.output.classesDirs, sourceSets.main.output.classesDirs) + sourceSets.main.runtimeClasspath
+	mainClass = 'com.movablecamera.preset.PresetStoreSelfTest'
+	workingDir = projectDir
+}
+
+tasks.named('check') {
+	dependsOn tasks.named('kernelTest')
+}
