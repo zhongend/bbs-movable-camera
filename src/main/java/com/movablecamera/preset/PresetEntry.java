@@ -114,9 +114,45 @@ public final class PresetEntry
     {
         int duration = 0;
 
-        for (MapType camera : this.cameraPayloads())
+        if (this.kind == PresetKind.SCENE && this.payload.has("cameras", BaseType.TYPE_LIST))
         {
-            duration = Math.max(duration, camera.getInt("duration", 0));
+            for (BaseType type : this.payload.getList("cameras"))
+            {
+                if (type.isMap() && type.asMap().has("clip", BaseType.TYPE_MAP))
+                {
+                    MapType map = type.asMap();
+                    int end = Math.max(1, map.getMap("clip").getInt("duration", 1)) + Math.max(0, map.getInt("offset_tick", 0));
+
+                    duration = Math.max(duration, end);
+                }
+            }
+        }
+        else
+        {
+            for (MapType camera : this.cameraPayloads())
+            {
+                duration = Math.max(duration, camera.getInt("duration", 0));
+            }
+        }
+
+        if (this.kind == PresetKind.SCENE && this.payload.has("replays", BaseType.TYPE_LIST))
+        {
+            float originTick = this.payload.has("time_origin") && this.payload.get("time_origin").isNumeric()
+                ? this.payload.getFloat("time_origin")
+                : ScenePresets.packageTimeOrigin(this.payload.getList("replays"));
+
+            for (BaseType type : this.payload.getList("replays"))
+            {
+                if (type.isMap())
+                {
+                    float relativeEnd = ScenePresets.packageMaxTick(type.asMap()) - originTick;
+
+                    if (relativeEnd > 0F)
+                    {
+                        duration = Math.max(duration, (int) Math.ceil(relativeEnd));
+                    }
+                }
+            }
         }
 
         return duration;

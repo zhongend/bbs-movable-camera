@@ -4,6 +4,7 @@ import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Vec3;
 import mchorse.bbs_mod.BBSMod;
+import mchorse.bbs_mod.camera.clips.CameraClip;
 import mchorse.bbs_mod.camera.clips.ClipFactoryData;
 import mchorse.bbs_mod.camera.data.Point;
 import mchorse.bbs_mod.data.types.BaseType;
@@ -11,6 +12,7 @@ import mchorse.bbs_mod.data.types.ListType;
 import mchorse.bbs_mod.data.types.MapType;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
+import mchorse.bbs_mod.settings.values.IValueListener;
 import mchorse.bbs_mod.settings.values.base.BaseValue;
 import mchorse.bbs_mod.utils.clips.Clip;
 import mchorse.bbs_mod.utils.clips.Clips;
@@ -23,43 +25,26 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Capture and apply logic turning live film objects into relative-coordinate preset payloads and
- * back.
+ * Capture and apply logic turning live film objects into relative-coordinate preset payloads and back.
  *
  * <h2>What a preset is</h2>
- * A preset is a self-contained, placement-independent package:
  * <ul>
- *   <li><b>Camera preset</b> ({@code kind = camera}): one movable camera layer anchored in the
- *       world frame. It never references a character.</li>
- *   <li><b>Character-camera preset</b> ({@code kind = scene}): zero or more character replays plus
- *       zero or more movable camera layers. A camera layer that references a character
- *       ({@code anchor_mode = 1}) always lives in this package <b>together with the character it
- *       references</b>; the binding is stored as a slot index ({@code bind}), never as a replay id
- *       from the source save. A scene with no cameras is a pure character preset.</li>
+ *   <li><b>Camera preset</b> ({@code kind = camera}): one world-anchored movable camera layer.</li>
+ *   <li><b>Character-camera preset</b> ({@code kind = scene}): bundled character replays plus movable
+ *       camera layers. Character bindings are stored as slot indices ({@code bind}, segment {@code slot}),
+ *       never as save-local replay ids. A scene with no cameras is a pure character preset.</li>
  * </ul>
  *
- * <h2>Coordinate contract</h2>
- * Everything in {@code payload} is expressed relative to the <b>preset origin</b>. Applying the
- * preset at a world placement {@code P} adds {@code P} and nothing else:
- * <ul>
- *   <li><b>Origin</b>: for a world-rooted package it is the primary camera's anchor position (or,
- *       for a character-only preset, the first character's position at tick 0); for a
- *       character-rooted package it is the referenced character's position at tick 0. Character
- *       keys are stored as {@code key - origin}; world camera anchors are stored at
- *       {@code (0, 0, 0)} with their rotation kept.</li>
- *   <li><b>Character-bound camera layers</b> keep their entity-frame offset and local keys
- *       untouched — those numbers are already relative to the bundled character.</li>
- *   <li>Capture and apply are pure translations of whole channel curves. A constant added to every
- *       key of a channel commutes with every keyframe interpolation, so relative curves are
- *       preserved exactly, and camera angles are never recomputed (bit-identical across saves).</li>
- * </ul>
+ * <h2>Coordinate &amp; timing contract</h2>
+ * Everything in {@code payload} is relative to the preset origin: applying at world placement {@code P}
+ * adds {@code P} to positions only (never recomputes angles), rebinds slots to freshly instantiated
+ * replay ids, and shifts replay key/property/action ticks and keyframe loops by {@code tick - time_origin}
+ * so characters and the applied camera start together at the requested film tick.
  */
 public final class ScenePresets
 {
     public static final String REFERENCE_WORLD = "world";
-    /** v2: the package origin is the bundled character that the primary camera references. */
     public static final String REFERENCE_CHARACTER = "character";
-    /** v1 legacy strings, still understood on load. */
     public static final String REFERENCE_LEGACY_REPLAY = "replay";
     public static final String REFERENCE_LEGACY_ENTITY = "entity";
 
@@ -74,21 +59,11 @@ public final class ScenePresets
 
     /* ------------------------------------------------------------ capture */
 
-    /**
-     * Captures a world-anchored movable camera layer as a camera-only payload. Schedule switches
-     * are allowed only if every one of them is world-anchored too; their world poses are stored
-     * relative to the layer's origin (the base anchor position).
-     *
-     * @throws IllegalStateException when the layer (or any of its switches) references a character
-     *                               — such a layer must be bundled with its characters via
-     *                               {@link #captureScene}
-     */
     public static MapType captureCamera(MovableCameraClip clip)
     {
         return captureCamera(clip, defaultFactory());
     }
 
-    /** Factory-injected overload so capture/serialization can be verified without a bootstrapped game. */
     public static MapType captureCamera(MovableCameraClip clip, IFactory<Clip, ClipFactoryData> factory)
     {
         if (clip.anchorMode.get() != MovableCameraClip.ANCHOR_WORLD || clip.referencesCharacter())
@@ -96,11 +71,7 @@ public final class ScenePresets
             throw new IllegalStateException("A character-referenced camera layer must be saved together with its characters (use a character-camera preset).");
         }
 
-        MapType data = factory.toData(clip);
-        MapType map = (MapType) data.copy();
-
-        /* The base anchor position becomes the preset origin; rotation (the pivot orientation) and
-         * the local keys stay untouched. */
+        MapType map = captureMap(clip, factory);
         Point origin = clip.anchorPos.get();
 
         zeroAnchorPosition(map);
@@ -118,26 +89,32 @@ public final class ScenePresets
         return payload;
     }
 
-    /**
-     * Bundles a movable camera layer with the chosen character replays into one
-     * character-camera preset payload. Every character referenced by the layer's base binding or
-     * by any schedule switch is included automatically and its binding is stored as a slot index
-     * (the base one in {@code bind}, switch ones in each segment's {@code slot}).
-     *
-     * @throws IllegalStateException when the layer references a character that does not exist in
-     *                               {@code film}
-     */
+    private static MapType captureMap(MovableCameraClip clip, IFactory<Clip, ClipFactoryData> factory)
+    {
+        MapType data = factory != null ? factory.toData(clip) : (MapType) clip.toData();
+
+        if (!data.has("type") && factory != null)
+        {
+            data = (MapType) data.copy();
+            factory.appendId(clip, data);
+        }
+
+        return data;
+    }
+
     public static MapType captureScene(Film film, MovableCameraClip clip, List<Replay> chosen)
     {
         return captureScene(film, clip, chosen, defaultFactory());
     }
 
-    /** Factory-injected overload for headless capture/serialization tests. */
     public static MapType captureScene(Film film, MovableCameraClip clip, List<Replay> chosen, IFactory<Clip, ClipFactoryData> factory)
     {
-        List<Replay> replays = dedupe(chosen);
+        if (film == null || clip == null)
+        {
+            throw new IllegalArgumentException("Missing film or camera layer to capture.");
+        }
 
-        /* Every character referenced anywhere in the binding schedule (base + switches). */
+        List<Replay> replays = dedupe(chosen);
         List<Replay> referenced = new ArrayList<>();
 
         for (String id : clip.referencedCharacterIds())
@@ -155,7 +132,6 @@ public final class ScenePresets
             }
         }
 
-        /* Characters the layer depends on are added at the front so they always travel along. */
         for (int i = referenced.size() - 1; i >= 0; i--)
         {
             Replay replay = referenced.get(i);
@@ -166,24 +142,10 @@ public final class ScenePresets
             }
         }
 
-        Replay baseBound = null;
-
-        if (clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY)
-        {
-            String id = clip.anchorEntity.get();
-
-            if (id != null && !id.isEmpty())
-            {
-                baseBound = film.replays.getById(id);
-            }
-        }
-
+        Replay baseBound = boundReplay(film, clip);
         int referenceSlot = baseBound == null ? -1 : replays.indexOf(baseBound);
         boolean characterRooted = referenceSlot >= 0;
-
-        /* Origin: the base binding's character start position, or the camera anchor's position. */
         Vec3 root = characterRooted ? replayOrigin(baseBound) : anchorPosition(clip);
-
         ListType replayList = new ListType();
 
         for (Replay replay : replays)
@@ -194,12 +156,10 @@ public final class ScenePresets
             replayList.add(copy);
         }
 
-        MapType clipData = factory.toData(clip);
+        MapType clipData = (MapType) captureMap(clip, factory).copy();
 
         if (characterRooted)
         {
-            /* Relative to the character already: keep offset and local keys as they are, drop the
-             * save-local replay id and remember only the slot. */
             clipData.putString("anchor_entity", "");
             clipData.putInt("anchor_slot", referenceSlot);
         }
@@ -211,9 +171,6 @@ public final class ScenePresets
             clipData.putInt("anchor_slot", 0);
         }
 
-        /* Binding switches: character-bound ones drop the save-local replay id and keep only their
-         * bundled slot (their offset is already relative to that character); world-anchored ones
-         * are stored relative to the preset origin. */
         if (clipData.has("segments", BaseType.TYPE_LIST))
         {
             ListType segmentData = clipData.getList("segments");
@@ -272,10 +229,7 @@ public final class ScenePresets
         payload.put("replays", replayList);
         payload.put("cameras", cameraList);
         payload.putString("reference", characterRooted ? REFERENCE_CHARACTER : REFERENCE_WORLD);
-        /* Package time origin: character keys are film-timed while camera keys are clip-local
-         * (starting at clip.tick). Storing the shot start lets apply shift all replay tracks
-         * (position, properties, action ticks) so characters and cameras start together at cursor. */
-        payload.putFloat("time_origin", clip != null ? clip.tick.get() : packageTimeOrigin(replayList));
+        payload.putFloat("time_origin", clip.tick.get());
 
         return payload;
     }
@@ -301,7 +255,6 @@ public final class ScenePresets
         }
     }
 
-    /** Adds deltas to an {@code {"x","y","z"}} map stored under {@code key} in {@code holder}. */
     private static void translatePosition(MapType holder, String key, double dx, double dy, double dz)
     {
         if (dx == 0D && dy == 0D && dz == 0D)
@@ -319,10 +272,6 @@ public final class ScenePresets
         }
     }
 
-    /**
-     * Captures chosen replays without any camera as a pure character preset (a scene payload with
-     * an empty camera list). The origin is the first character's position at tick 0.
-     */
     public static MapType captureCharacters(List<Replay> chosen)
     {
         List<Replay> replays = dedupe(chosen);
@@ -355,71 +304,119 @@ public final class ScenePresets
 
     /* ------------------------------------------------------------ apply */
 
-    /**
-     * Applies a payload to a film at a world placement. The whole operation is one batched edit on
-     * the film; payload shape is validated before any change is made.
-     *
-     * @param entityId only for v1 legacy camera presets that reference a character without bundling
-     *                 it: the stable id of the replay in {@code film} to ride. Ignored otherwise.
-     */
     public static ApplyResult apply(MapType payload, Film film, Vec3 placement, int tick, String entityId)
     {
         return apply(defaultFactory(), payload, film, placement, tick, entityId);
     }
 
-    /** Factory-injected apply entry point. */
     public static ApplyResult apply(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, String entityId)
+    {
+        if (payload == null || film == null)
+        {
+            throw new IllegalArgumentException("Missing preset payload or target film.");
+        }
+
+        Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
+
+        validatePayload(payload);
+
+        if (!payload.has("replays", BaseType.TYPE_LIST)
+            && payload.getMap("camera").getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY
+            && (entityId == null || entityId.isEmpty()))
+        {
+            throw new IllegalStateException("This legacy preset references a character but does not bundle it; pick a target replay in the current film.");
+        }
+
+        /* Preflight-deserialize every camera layer before touching the film so an unreadable layer
+         * rejects the whole apply instead of leaving half-created characters or cameras behind. */
+        preflightClips(factory, payload, safePlacement);
+
+        final Vec3 targetPlacement = safePlacement;
+        ApplyResult result = new ApplyResult();
+
+        film.preNotify(IValueListener.FLAG_UNMERGEABLE);
+
+        try
+        {
+            if (payload.has("replays", BaseType.TYPE_LIST))
+            {
+                applyScene(factory, payload, film, targetPlacement, tick, result);
+            }
+            else
+            {
+                applyCamera(factory, payload, film, targetPlacement, tick, entityId, result);
+            }
+        }
+        finally
+        {
+            film.postNotify(IValueListener.FLAG_UNMERGEABLE);
+        }
+
+        return result;
+    }
+
+    /** Shape, binding-slot and reference validation that mutates nothing. */
+    public static void validatePayload(MapType payload)
     {
         if (payload == null)
         {
             throw new IllegalArgumentException("Empty preset payload.");
         }
 
-        ApplyResult result = new ApplyResult();
         boolean scene = payload.has("replays", BaseType.TYPE_LIST) && payload.has("cameras", BaseType.TYPE_LIST);
 
-        /* Validate before entering the batched edit, so a rejected apply never leaves the film
-         * inside an unbalanced preNotify/postNotify pair. */
         if (scene)
         {
             validateScene(payload);
         }
         else if (payload.has("camera", BaseType.TYPE_MAP))
         {
-            MapType camera = payload.getMap("camera");
-
-            if (camera.getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY
-                && (entityId == null || entityId.isEmpty()))
-            {
-                throw new IllegalStateException("This legacy preset references a character but does not bundle it; pick a target replay in the current film.");
-            }
+            /* Shape verified by has("camera", MAP); createClip enforces the movable camera type. */
         }
         else
         {
             throw new IllegalArgumentException("Unknown preset payload.");
         }
+    }
 
-        /* One batched edit on the film: listeners (replay list, timeline, undo bookkeeping) see a
-         * single change instead of one per inserted replay and clip. */
-        BaseValue.edit(film, (f) ->
+    private static void preflightClips(IFactory<Clip, ClipFactoryData> factory, MapType payload, Vec3 placement)
+    {
+        if (!payload.has("replays", BaseType.TYPE_LIST))
         {
-            if (scene)
-            {
-                applyScene(factory, payload, film, placement, tick, result);
-            }
-            else
-            {
-                applyCamera(factory, payload, film, placement, tick, entityId, result);
-            }
-        });
+            createClip(factory, prepareCameraMap(payload.getMap("camera"), placement, "preflight"));
 
-        return result;
+            return;
+        }
+
+        List<String> dummyIds = new ArrayList<>();
+        int replayCount = payload.getList("replays").size();
+
+        for (int i = 0; i < replayCount; i++)
+        {
+            dummyIds.add("preflight_slot");
+        }
+
+        for (BaseType type : payload.getList("cameras"))
+        {
+            MapType entry = type.asMap();
+
+            createClip(factory, prepareSceneCameraMap(entry.getMap("clip"), entry.getInt("bind", -1), dummyIds, placement));
+        }
     }
 
     private static void validateScene(MapType payload)
     {
-        int replayCount = payload.getList("replays").size();
+        ListType replaysList = payload.getList("replays");
+        int replayCount = replaysList.size();
         ListType cameras = payload.getList("cameras");
+
+        for (BaseType replayType : replaysList)
+        {
+            if (!replayType.isMap())
+            {
+                throw new IllegalArgumentException("Scene preset contains a malformed character entry.");
+            }
+        }
 
         for (BaseType type : cameras)
         {
@@ -433,14 +430,11 @@ public final class ScenePresets
             int bind = entry.getInt("bind", -1);
             boolean characterBound = clip.getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY;
 
-            /* A character-referenced layer must point at a bundled character slot. World-anchored
-             * layers ignore "bind" entirely (it is always -1 in payloads we write). */
             if (characterBound && (bind < 0 || bind >= replayCount))
             {
                 throw new IllegalArgumentException("A character-referenced camera layer does not point at a bundled character (slot " + bind + ").");
             }
 
-            /* Character-referenced binding switches must point at a bundled character too. */
             if (clip.has("segments", BaseType.TYPE_LIST))
             {
                 for (BaseType segmentType : clip.getList("segments"))
@@ -471,14 +465,28 @@ public final class ScenePresets
         result.cameras.add(applyCameraTo(factory, payload.getMap("camera"), film.camera, placement, tick, entityId));
     }
 
-    /**
-     * Applies a camera preset map into a {@link Clips} container. Placement translation and entity
-     * binding are applied on the data map before deserialization so keys/channels load intact.
-     */
     public static MovableCameraClip applyCameraTo(IFactory<Clip, ClipFactoryData> factory, MapType cameraMap, Clips target, Vec3 placement, int tick, String entityId)
+    {
+        if (cameraMap == null || target == null)
+        {
+            throw new IllegalArgumentException("Missing camera map or target clip container.");
+        }
+
+        Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
+        MapType map = prepareCameraMap(cameraMap, safePlacement, entityId);
+        MovableCameraClip clip = createClip(factory, map);
+
+        addClip(target, clip, tick);
+
+        return clip;
+    }
+
+    private static MapType prepareCameraMap(MapType cameraMap, Vec3 placement, String entityId)
     {
         MapType map = (MapType) cameraMap.copy();
         boolean world = map.getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_WORLD;
+
+        map.putBool("enabled", true);
 
         if (world)
         {
@@ -487,90 +495,57 @@ public final class ScenePresets
         }
         else
         {
-            /* Legacy camera-only preset (schema 1): its character was not bundled. */
-            map.putString("anchor_entity", entityId);
+            map.putString("anchor_entity", entityId == null ? "" : entityId);
             map.putInt("anchor_slot", 0);
         }
 
-        MovableCameraClip clip = createClip(factory, map);
-
-        addClip(target, clip, tick);
-
-        return clip;
+        return map;
     }
 
     private static void applyScene(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, ApplyResult result)
     {
         ListType replayList = payload.getList("replays");
         ListType cameraList = payload.getList("cameras");
-        List<Replay> created = new ArrayList<>();
         List<String> createdIds = new ArrayList<>();
 
-        for (int i = 0; i < replayList.size(); i++)
-        {
-            created.add(null);
-            createdIds.add(null);
-        }
-
         float originTick = payload.has("time_origin") && payload.get("time_origin").isNumeric()
-            ? payload.get("time_origin").asNumeric().floatValue()
+            ? payload.getFloat("time_origin")
             : packageTimeOrigin(replayList);
         float timeShift = (float) tick - originTick;
 
         for (int i = 0; i < replayList.size(); i++)
         {
             BaseType type = replayList.get(i);
-
-            if (!type.isMap())
-            {
-                continue;
-            }
-
             MapType data = (MapType) type.copy();
 
             shiftReplayMap(data, placement.x, placement.y, placement.z);
 
+            if (timeShift != 0F)
+            {
+                shiftReplayTimeMap(data, timeShift);
+            }
+
+            String category = Replay.normalizeCategory(data.getString("category", ""));
+
+            data.putString("category", category);
+
             Replay replay = film.replays.addReplay();
 
-            BaseValue.edit(replay, (r) ->
-            {
-                r.fromData(data);
-                r.category.set(Replay.normalizeCategory(r.category.get()));
+            replay.fromData(data);
 
-                if (timeShift != 0F)
-                {
-                    r.shift(timeShift);
-                }
-            });
-
-            String category = replay.category.get();
-
-            if (category != null && !category.isEmpty())
+            if (!category.isEmpty())
             {
                 film.replayCategories.ensure(category);
             }
 
-            created.set(i, replay);
-            createdIds.set(i, replay.getId());
-        }
-
-        for (Replay replay : created)
-        {
-            if (replay != null)
-            {
-                result.replays.add(replay);
-            }
+            createdIds.add(replay.getId());
+            result.replays.add(replay);
         }
 
         for (BaseType type : cameraList)
         {
-            if (!type.isMap() || !type.asMap().has("clip", BaseType.TYPE_MAP))
-            {
-                continue;
-            }
-
             MapType entry = type.asMap();
-            int cameraTick = tick + entry.getInt("offset_tick", 0);
+            int cameraTick = Math.max(0, tick + entry.getInt("offset_tick", 0));
             MovableCameraClip clip = applySceneCameraTo(factory, entry.getMap("clip"), entry.getInt("bind", -1), createdIds, film.camera, placement, cameraTick);
 
             result.cameras.add(clip);
@@ -579,7 +554,12 @@ public final class ScenePresets
 
     public static MovableCameraClip applySceneCameraTo(IFactory<Clip, ClipFactoryData> factory, MapType clipMap, int bind, List<String> createdIds, Clips target, Vec3 placement, int tick)
     {
-        MapType prepared = prepareSceneCameraMap(clipMap, bind, createdIds, placement);
+        if (clipMap == null || target == null)
+        {
+            throw new IllegalArgumentException("Missing scene camera map or target clip container.");
+        }
+
+        MapType prepared = prepareSceneCameraMap(clipMap, bind, createdIds, placement == null ? new Vec3(0D, 0D, 0D) : placement);
         MovableCameraClip clip = createClip(factory, prepared);
 
         addClip(target, clip, tick);
@@ -589,8 +569,11 @@ public final class ScenePresets
 
     public static MapType prepareSceneCameraMap(MapType clipMap, int bind, List<String> createdIds, Vec3 placement)
     {
+        Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
         MapType map = (MapType) clipMap.copy();
         boolean characterBound = map.getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY;
+
+        map.putBool("enabled", true);
 
         if (characterBound)
         {
@@ -604,7 +587,7 @@ public final class ScenePresets
             map.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
             map.putString("anchor_entity", "");
             map.putInt("anchor_slot", 0);
-            translatePosition(map, "anchor_pos", placement.x, placement.y, placement.z);
+            translatePosition(map, "anchor_pos", safePlacement.x, safePlacement.y, safePlacement.z);
         }
 
         if (map.has("segments", BaseType.TYPE_LIST))
@@ -627,7 +610,7 @@ public final class ScenePresets
                 }
                 else
                 {
-                    translatePosition(segment, "pos", placement.x, placement.y, placement.z);
+                    translatePosition(segment, "pos", safePlacement.x, safePlacement.y, safePlacement.z);
                 }
             }
         }
@@ -665,21 +648,79 @@ public final class ScenePresets
 
     private static MovableCameraClip createClip(IFactory<Clip, ClipFactoryData> factory, MapType clipMap)
     {
-        Clip created = factory.fromData(clipMap);
+        MapType map = (MapType) clipMap.copy();
 
-        if (!(created instanceof MovableCameraClip clip))
+        map.putString(factory != null ? factory.getTypeKey() : "type", MovableCameraClip.LINK.toString());
+
+        if (factory != null)
         {
-            throw new IllegalStateException("Preset camera layer has an unexpected type.");
+            try
+            {
+                Clip created = factory.fromData(map);
+
+                if (created instanceof MovableCameraClip clip)
+                {
+                    return clip;
+                }
+            }
+            catch (Exception ignored)
+            {
+                /* Fall through to direct deserialization so factory registration quirks never block apply. */
+            }
         }
+
+        MovableCameraClip clip = new MovableCameraClip();
+
+        clip.fromData(map);
 
         return clip;
     }
 
+    /**
+     * Places an applied layer above every camera clip overlapping its active window: BBS evaluates
+     * layers in ascending order and later non-additive layers overwrite earlier ones, while a film's
+     * default IdleClip commonly sits on layer 8. Starting findFreeLayer at that top avoids landing
+     * in a lower gap where an existing camera completely masks the applied preset.
+     */
     private static void addClip(Clips target, MovableCameraClip clip, int tick)
     {
         clip.tick.set(Math.max(0, tick));
-        clip.layer.set(target.findFreeLayer(clip));
+        clip.enabled.set(true);
+        clip.layer.set(findFreeLayerAboveOverlap(target, clip));
         target.addClip(clip);
+    }
+
+    /** Starting layer above overlapping camera clips, then the first non-overlapping slot from there. */
+    public static int findFreeLayerAboveOverlap(Clips target, Clip clip)
+    {
+        if (target == null)
+        {
+            return 0;
+        }
+
+        float a1 = clip.tick.get();
+        float a2 = a1 + Math.max(1, clip.duration.get());
+        int topOverlap = -1;
+
+        for (Clip other : target.get())
+        {
+            if (other == clip || !(other instanceof CameraClip))
+            {
+                continue;
+            }
+
+            float b1 = other.tick.get();
+            float b2 = b1 + Math.max(1, other.duration.get());
+
+            if (a1 < b2 && b1 < a2)
+            {
+                topOverlap = Math.max(topOverlap, other.layer.get());
+            }
+        }
+
+        clip.layer.set(Math.max(0, topOverlap + 1));
+
+        return Math.max(0, target.findFreeLayer(clip));
     }
 
     /* ------------------------------------------------------------ helpers */
@@ -714,7 +755,6 @@ public final class ScenePresets
         return id == null || id.isEmpty() ? null : film.replays.getById(id);
     }
 
-    /** A replay's position at tick 0 — the value used as the origin of character-rooted presets. */
     public static Vec3 replayOrigin(Replay replay)
     {
         return new Vec3(
@@ -741,12 +781,6 @@ public final class ScenePresets
         clipData.put("anchor_pos", pos);
     }
 
-    /**
-     * Pure data-tree counterpart of shifting a replay's position: adds {@code dx/dy/dz} to every
-     * keyframe value of the {@code x}, {@code y} and {@code z} channels inside
-     * {@code {"keyframes": {"x": {"keyframes": [...]}, ...}}}. Never touches rotation/FOV channels
-     * and never mutates a shared payload in place (callers pass a copy).
-     */
     public static void shiftReplayMap(MapType replayMap, double dx, double dy, double dz)
     {
         if (replayMap == null || !replayMap.has("keyframes", BaseType.TYPE_MAP))
@@ -791,8 +825,123 @@ public final class ScenePresets
     }
 
     /**
-     * Earliest keyframe tick across every channel of every bundled replay map; 0 when none has keys.
-     * Used as the fallback package time origin for payloads saved before {@code time_origin} existed.
+     * Shifts keyframe ticks, keyframe loop intervals, property track ticks/loops and action clip
+     * start ticks on a replay data map. BBS's Replay.shift omits KeyframeLoop intervals; handling
+     * them here keeps loops aligned with their shifted keys and runs before fromData in one pass.
+     */
+    public static void shiftReplayTimeMap(MapType replayMap, float delta)
+    {
+        if (replayMap == null || delta == 0F)
+        {
+            return;
+        }
+
+        if (replayMap.has("keyframes", BaseType.TYPE_MAP))
+        {
+            for (Map.Entry<String, BaseType> entry : replayMap.getMap("keyframes"))
+            {
+                if (entry.getValue() != null && entry.getValue().isMap())
+                {
+                    shiftChannelMapTime(entry.getValue().asMap(), delta);
+                }
+            }
+        }
+
+        for (MapType channel : propertyChannelMaps(replayMap))
+        {
+            shiftChannelMapTime(channel, delta);
+        }
+
+        if (replayMap.has("actions", BaseType.TYPE_LIST))
+        {
+            for (BaseType actionType : replayMap.getList("actions"))
+            {
+                if (!actionType.isMap())
+                {
+                    continue;
+                }
+
+                MapType action = actionType.asMap();
+                long shifted = Math.round(num(action, "tick", 0F) + delta);
+
+                action.putInt("tick", (int) Math.max(0L, Math.min(Integer.MAX_VALUE, shifted)));
+            }
+        }
+    }
+
+    private static void shiftChannelMapTime(MapType channelMap, float delta)
+    {
+        if (channelMap.has("keyframes", BaseType.TYPE_LIST))
+        {
+            for (BaseType keyType : channelMap.getList("keyframes"))
+            {
+                if (keyType.isMap())
+                {
+                    MapType key = keyType.asMap();
+
+                    key.putFloat("tick", num(key, "tick", 0F) + delta);
+                }
+            }
+        }
+
+        if (channelMap.has("loops", BaseType.TYPE_LIST))
+        {
+            for (BaseType loopType : channelMap.getList("loops"))
+            {
+                if (!loopType.isMap())
+                {
+                    continue;
+                }
+
+                MapType loop = loopType.asMap();
+
+                loop.putFloat("start", num(loop, "start", 0F) + delta);
+                loop.putFloat("source_end", num(loop, "source_end", 0F) + delta);
+                loop.putFloat("end", num(loop, "end", 0F) + delta);
+            }
+        }
+    }
+
+    /** All serialized KeyframeChannel maps of a replay's property tracks (modern "tracks" and legacy map forms). */
+    public static List<MapType> propertyChannelMaps(MapType replay)
+    {
+        List<MapType> out = new ArrayList<>();
+
+        if (replay == null || !replay.has("properties", BaseType.TYPE_MAP))
+        {
+            return out;
+        }
+
+        MapType props = replay.getMap("properties");
+
+        if (props.has("tracks", BaseType.TYPE_LIST))
+        {
+            for (BaseType item : props.getList("tracks"))
+            {
+                if (item.isMap() && item.asMap().has("channel", BaseType.TYPE_MAP))
+                {
+                    out.add(item.asMap().getMap("channel"));
+                }
+            }
+        }
+        else
+        {
+            for (Map.Entry<String, BaseType> entry : props)
+            {
+                if (!"tracks".equals(entry.getKey()) && entry.getValue() != null && entry.getValue().isMap()
+                    && entry.getValue().asMap().has("keyframes", BaseType.TYPE_MAP))
+                {
+                    out.add(entry.getValue().asMap());
+                }
+            }
+        }
+
+        return out;
+    }
+
+    /**
+     * Earliest tick across bundled keyframes, property tracks and action clips (0 when none).
+     * Fallback package time origin for payloads saved before {@code time_origin}.
      */
     public static float packageTimeOrigin(ListType replays)
     {
@@ -802,34 +951,126 @@ public final class ScenePresets
         {
             for (BaseType item : replays)
             {
-                if (!item.isMap() || !item.asMap().has("keyframes", BaseType.TYPE_MAP))
+                if (!item.isMap())
                 {
                     continue;
                 }
 
-                MapType keyframes = item.asMap().getMap("keyframes");
+                float[] bounds = {Float.MAX_VALUE, -Float.MAX_VALUE};
 
-                for (Map.Entry<String, BaseType> entry : keyframes)
-                {
-                    BaseType channelType = entry.getValue();
+                collectReplayTickBounds(item.asMap(), bounds);
 
-                    if (channelType == null || !channelType.isMap() || !channelType.asMap().has("keyframes", BaseType.TYPE_LIST))
-                    {
-                        continue;
-                    }
-
-                    for (BaseType keyType : channelType.asMap().getList("keyframes"))
-                    {
-                        if (keyType != null && keyType.isMap() && keyType.asMap().has("tick"))
-                        {
-                            min = Math.min(min, keyType.asMap().getFloat("tick"));
-                        }
-                    }
-                }
+                min = Math.min(min, bounds[0]);
             }
         }
 
         return min == Float.MAX_VALUE ? 0F : min;
+    }
+
+    /** Latest key/action tick of one replay map (film-relative ticks as stored), or 0 when keyless. */
+    public static float packageMaxTick(MapType replay)
+    {
+        if (replay == null)
+        {
+            return 0F;
+        }
+
+        float[] bounds = {Float.MAX_VALUE, -Float.MAX_VALUE};
+
+        collectReplayTickBounds(replay, bounds);
+
+        return bounds[1] == -Float.MAX_VALUE ? 0F : bounds[1];
+    }
+
+    private static void collectReplayTickBounds(MapType replay, float[] bounds)
+    {
+        if (replay.has("keyframes", BaseType.TYPE_MAP))
+        {
+            for (Map.Entry<String, BaseType> entry : replay.getMap("keyframes"))
+            {
+                if (entry.getValue() != null && entry.getValue().isMap())
+                {
+                    collectChannelTickBounds(entry.getValue().asMap(), bounds);
+                }
+            }
+        }
+
+        for (MapType channel : propertyChannelMaps(replay))
+        {
+            collectChannelTickBounds(channel, bounds);
+        }
+
+        if (replay.has("actions", BaseType.TYPE_LIST))
+        {
+            for (BaseType actionType : replay.getList("actions"))
+            {
+                if (actionType.isMap())
+                {
+                    float start = num(actionType.asMap(), "tick", 0F);
+
+                    bounds[0] = Math.min(bounds[0], start);
+                    bounds[1] = Math.max(bounds[1], start);
+                }
+            }
+        }
+    }
+
+    private static void collectChannelTickBounds(MapType channel, float[] bounds)
+    {
+        if (!channel.has("keyframes", BaseType.TYPE_LIST))
+        {
+            return;
+        }
+
+        for (BaseType keyType : channel.getList("keyframes"))
+        {
+            if (keyType.isMap())
+            {
+                float tick = num(keyType.asMap(), "tick", 0F);
+
+                bounds[0] = Math.min(bounds[0], tick);
+                bounds[1] = Math.max(bounds[1], tick);
+            }
+        }
+    }
+
+    private static float num(MapType map, String key, float fallback)
+    {
+        BaseType value = map.get(key);
+
+        return value != null && value.isNumeric() ? value.asNumeric().floatValue() : fallback;
+    }
+
+    /** Live Replay time shift (via BBS Replay.shift) that also moves KeyframeLoop intervals to match. */
+    public static void shiftReplayTimeWithLoops(Replay replay, float delta)
+    {
+        if (replay == null || delta == 0F)
+        {
+            return;
+        }
+
+        replay.preNotify(IValueListener.FLAG_UNMERGEABLE);
+
+        try
+        {
+            replay.shift(delta);
+
+            for (KeyframeChannel<?> channel : replay.keyframes.getChannels())
+            {
+                List<mchorse.bbs_mod.utils.keyframes.KeyframeLoop> loops =
+                    new ArrayList<>(channel.getLoops());
+
+                for (mchorse.bbs_mod.utils.keyframes.KeyframeLoop loop : loops)
+                {
+                    channel.removeLoop(loop.id());
+                    channel.putLoop(loop.move(delta));
+                }
+            }
+        }
+        finally
+        {
+            replay.postNotify(IValueListener.FLAG_UNMERGEABLE);
+        }
     }
 
     /** Adds a delta to every spatial keyframe of a replay (pure translation). */

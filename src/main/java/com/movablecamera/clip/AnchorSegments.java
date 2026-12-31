@@ -25,8 +25,8 @@ public class AnchorSegments extends ValueList<AnchorSegment>
     public AnchorSegment addSegment(AnchorSegment segment)
     {
         this.preNotify();
-        this.sync();
-        this.add(segment);
+        this.list.add(segment);
+        segment.setParent(this);
         this.sortByStart();
         this.sync();
         this.postNotify();
@@ -36,9 +36,10 @@ public class AnchorSegments extends ValueList<AnchorSegment>
 
     public void removeSegment(AnchorSegment segment)
     {
-        if (this.list.remove(segment))
+        if (this.list.contains(segment))
         {
             this.preNotify();
+            this.list.remove(segment);
             this.sync();
             this.postNotify();
         }
@@ -127,6 +128,7 @@ public class AnchorSegments extends ValueList<AnchorSegment>
 
         this.preNotify();
         this.list.clear();
+        this.sync();
         this.postNotify();
     }
 

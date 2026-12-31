@@ -118,6 +118,24 @@ public final class CameraTrajectory
 
         batch.box(now.x, now.y, now.z, 11F, CURRENT[0], CURRENT[1], CURRENT[2], 1F);
 
+        /* In orbit/free inspection views the viewport is not looking through the film camera, so
+         * draw its look direction and up/right ticks so the shot's heading is visible at a glance. */
+        if (panel.getController().getPovMode() != mchorse.bbs_mod.ui.film.controller.UIFilmController.CAMERA_MODE_CAMERA)
+        {
+            com.movablecamera.core.Vec3 forward = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 0D, -1D));
+            com.movablecamera.core.Vec3 right = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(1D, 0D, 0D));
+            com.movablecamera.core.Vec3 up = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 1D, 0D));
+            double fx = now.x + forward.x * 2.2D;
+            double fy = now.y + forward.y * 2.2D;
+            double fz = now.z + forward.z * 2.2D;
+
+            batch.line(now.x, now.y, now.z, fx, fy, fz, 2.8F, 1.0F, 0.72F, 0.2F, 0.95F);
+            batch.line(now.x - right.x * 0.6D, now.y - right.y * 0.6D, now.z - right.z * 0.6D,
+                now.x + right.x * 0.6D, now.y + right.y * 0.6D, now.z + right.z * 0.6D, 2F, 0.5F, 0.85F, 1F, 0.85F);
+            batch.line(now.x - up.x * 0.6D, now.y - up.y * 0.6D, now.z - up.z * 0.6D,
+                now.x + up.x * 0.6D, now.y + up.y * 0.6D, now.z + up.z * 0.6D, 2F, 0.5F, 1F, 0.55F, 0.85F);
+        }
+
         batch.finish();
     }
 

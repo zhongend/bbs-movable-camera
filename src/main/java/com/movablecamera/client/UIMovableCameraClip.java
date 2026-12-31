@@ -18,6 +18,7 @@ import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.settings.values.base.BaseValue;
 import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
 import mchorse.bbs_mod.ui.film.UIClipsPanel;
+import mchorse.bbs_mod.ui.film.controller.UIFilmController;
 import mchorse.bbs_mod.ui.film.clips.UIKeyframeClip;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.elements.UISection;
@@ -52,6 +53,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIButton rebaseButton;
     private UIButton presetBrowserButton;
     private UIButton presetCaptureButton;
+    private UIButton calibrationButton;
+    private UIButton viewModeButton;
     private UIButton resetButton;
     private UIToggle showPathToggle;
     private UIToggle showGizmoToggle;
@@ -149,6 +152,12 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
 
+        this.calibrationButton = new UIButton(MCKeys.CAL_OPEN_FROM_LAYER, (b) -> this.openCalibration());
+        this.calibrationButton.tooltip(MCKeys.CAL_OPEN_FROM_LAYER_TIP);
+
+        this.viewModeButton = new UIButton(MCKeys.VIEW_SWITCH_TO_ORBIT, (b) -> this.toggleLensOrbitView());
+        this.viewModeButton.tooltip(MCKeys.VIEW_SWITCH_TOOLTIP);
+
         return this.section(
             MCKeys.SECTION_ANCHOR,
             this.mode,
@@ -159,6 +168,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
             UI.row(this.rebaseButton, this.resetButton),
             this.showPathToggle,
             this.showGizmoToggle,
+            UI.row(this.calibrationButton, this.viewModeButton),
             UI.row(this.presetBrowserButton, this.presetCaptureButton)
         );
     }
@@ -234,16 +244,27 @@ public class UIMovableCameraClip extends UIKeyframeClip
     /** A trackpad editing one component of a {@link ValuePoint}, undo/selection aware. */
     private UITrackpad pointTrackpad(ValuePoint point, int axis)
     {
-        UITrackpad trackpad = new UITrackpad((v) -> this.editor.editMultiple(point, (value) ->
+        UITrackpad trackpad = new UITrackpad((v) ->
         {
-            Point current = value.get();
+            if (this.editor.getClip() != this.clip)
+            {
+                return;
+            }
 
-            value.set(new Point(
-                axis == 0 ? v : current.x,
-                axis == 1 ? v : current.y,
-                axis == 2 ? v : current.z
-            ));
-        }));
+            /* BBS editMultiple iterates UIClips.selection: if selection ever desyncs from the open
+             * properties clip (undo, programmatic pick), fall back to editing this layer directly. */
+            boolean inSelection = !(this.editor instanceof UIClipsPanel panel)
+                || panel.clips.getClipsFromSelection().contains(this.clip);
+
+            if (inSelection)
+            {
+                this.editor.editMultiple(point, (value) -> setPointAxis(value, axis, v));
+            }
+            else
+            {
+                BaseValue.edit(point, (value) -> setPointAxis(value, axis, v));
+            }
+        });
 
         return this.bind(trackpad, () ->
         {
@@ -251,6 +272,17 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
             trackpad.setValue(axis == 0 ? p.x : axis == 1 ? p.y : p.z);
         });
+    }
+
+    private static void setPointAxis(ValuePoint value, int axis, double v)
+    {
+        Point current = value.get();
+
+        value.set(new Point(
+            axis == 0 ? v : current.x,
+            axis == 1 ? v : current.y,
+            axis == 2 ? v : current.z
+        ));
     }
 
     @Override
@@ -266,6 +298,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.entityButton.setVisible(entityMode);
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
+        this.updateViewModeButton();
 
         this.refreshSwitchRows();
     }
@@ -311,11 +344,19 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private Rig anchorForKeying(MovableCameraClip clip, ClipContext context, float localTime)
     {
         Film film = this.editor.getFilm();
+        float filmTime = clip.tick.get() + localTime;
         MovableCameraClip.FrameLookup lookup = (id, followPitch) ->
         {
             if (id == null || id.isEmpty())
             {
                 return null;
+            }
+
+            Replay replay = this.boundReplay(film, id);
+
+            if (replay != null)
+            {
+                return MovableCameraClip.replayEntityFrame(replay, filmTime, followPitch);
             }
 
             if (context instanceof CameraClipContext cameraContext)
@@ -328,10 +369,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
                 }
             }
 
-            Replay replay = this.boundReplay(film, id);
-            float filmTime = clip.tick.get() + (context == null ? localTime : context.relativeTick + context.transition);
-
-            return replay == null ? null : MovableCameraClip.replayEntityFrame(replay, filmTime, followPitch);
+            return null;
         };
 
         return clip.anchorWorldAt(localTime, false, lookup);
@@ -559,8 +597,52 @@ public class UIMovableCameraClip extends UIKeyframeClip
         if (filmPanel != null && context != null)
         {
             UIUtils.playClick();
-            UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(filmPanel, MovableCameraStore.get()), 580, 0.82F);
+            UIOverlay.addOverlay(context, new UIPresetBrowserOverlay(filmPanel, MovableCameraStore.get()), 660, 0.86F);
         }
+    }
+
+    private void openCalibration()
+    {
+        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
+        UIContext context = this.getContext();
+
+        if (panel != null && context != null)
+        {
+            UIUtils.playClick();
+            UIOverlay.addOverlay(context, new UICalibrationOverlay(panel, (MovableCameraClip) this.clip), 580, 0.86F);
+        }
+    }
+
+    private void updateViewModeButton()
+    {
+        if (this.viewModeButton == null)
+        {
+            return;
+        }
+
+        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
+        boolean lens = panel == null || panel.getController().getPovMode() == UIFilmController.CAMERA_MODE_CAMERA;
+
+        this.viewModeButton.label = IKey.constant((lens ? MCKeys.VIEW_SWITCH_TO_ORBIT : MCKeys.VIEW_SWITCH_TO_LENS).get());
+    }
+
+    /** Switches between lens view (layer drives screen) and orbit view (external inspection + gizmo). */
+    private void toggleLensOrbitView()
+    {
+        mchorse.bbs_mod.ui.film.UIFilmPanel panel = this.filmPanel();
+
+        if (panel == null || panel.getController() == null)
+        {
+            return;
+        }
+
+        panel.setFlight(false);
+
+        int pov = panel.getController().getPovMode();
+        int target = pov == UIFilmController.CAMERA_MODE_CAMERA ? UIFilmController.CAMERA_MODE_ORBIT : UIFilmController.CAMERA_MODE_CAMERA;
+
+        panel.getController().setPov(target);
+        this.updateViewModeButton();
     }
 
     /** One-click capture of this layer into the preset library with the shared bundling rule. */

@@ -216,6 +216,50 @@ public class MovableCameraClip extends KeyframeClip
         };
     }
 
+    /**
+     * Deterministic lookup for live evaluation and keying: replay curves at the context's exact
+     * film tick (fractional transition included, independent of entity cache tick timing or a
+     * replay's enabled flag), falling back to live entities when the replay is not in the film.
+     */
+    public static FrameLookup curveFirstLookup(Film film, ClipContext context)
+    {
+        FrameLookup live = context == null ? null : contextLookup(context);
+        float filmTime = context == null ? 0F : context.ticks + context.transition;
+
+        return (id, followPitch) ->
+        {
+            if (film != null && id != null && !id.isEmpty())
+            {
+                Replay replay = film.replays.getById(id);
+
+                if (replay != null)
+                {
+                    return replayEntityFrame(replay, filmTime, followPitch);
+                }
+            }
+
+            return live == null ? null : live.frame(id, followPitch);
+        };
+    }
+
+    /** The Film owning this layer in the value tree, or null when detached / in a bare Clips test container. */
+    public Film owningFilm()
+    {
+        mchorse.bbs_mod.settings.values.base.BaseValue parent = this.getParent();
+
+        while (parent != null)
+        {
+            if (parent instanceof Film film)
+            {
+                return film;
+            }
+
+            parent = parent.getParent();
+        }
+
+        return null;
+    }
+
     /** Frame lookup evaluated from a film's replay curves at a film tick (no live entity needed). */
     public static FrameLookup curveFrames(Film film, float filmTime)
     {
@@ -290,9 +334,9 @@ public class MovableCameraClip extends KeyframeClip
 
         if (replay.looping.get() > 0)
         {
-            /* Looping replays wrap on whole ticks; keep the sub-tick fraction inside the window. */
+            /* Looping replays wrap on whole ticks; floorMod keeps negative pre-origin ticks in [0, loop). */
             float floor = (float) Math.floor(tick);
-            int base = replay.getTick((int) floor);
+            int base = Math.floorMod((int) floor, replay.looping.get());
 
             t = base + (tick - floor);
         }
@@ -397,6 +441,19 @@ public class MovableCameraClip extends KeyframeClip
         }
 
         return ids;
+    }
+
+    /** Non-empty referenced replay id when the base binding is character-referenced, else null. */
+    public String baseEntityIdOrNull()
+    {
+        if (this.anchorMode.get() != ANCHOR_ENTITY)
+        {
+            return null;
+        }
+
+        String id = this.anchorEntity.get();
+
+        return id == null || id.isEmpty() ? null : id;
     }
 
     /** The schedule segment active at {@code time}, or null when the base binding applies. */
@@ -510,16 +567,16 @@ public class MovableCameraClip extends KeyframeClip
     @Override
     public void applyClip(ClipContext context, Position position)
     {
-        float t = context.relativeTick + context.transition;
-        Rig anchor = this.anchorWorldAt(t, false, contextLookup(context));
+        float t = context == null ? 0F : context.relativeTick + context.transition;
+        FrameLookup lookup = context == null ? null : curveFirstLookup(owningFilm(), context);
+        Rig anchor = this.anchorWorldAt(t, false, lookup);
 
         if (this.additive.get())
         {
             this.underneath.set(position);
             this.evaluated = true;
 
-            /* Additive use: the layer contributes the change of its local keys between t=0 and t,
-             * with the offset direction turned by the anchor. Empty channels contribute nothing. */
+            /* Additive use: BBS convention (ref(0) - ref(t)) matching UIMovableCameraClip.insertAdditiveKeyframe. */
             double dx = this.delta(this.x, t);
             double dy = this.delta(this.y, t);
             double dz = this.delta(this.z, t);
@@ -538,13 +595,12 @@ public class MovableCameraClip extends KeyframeClip
 
         this.evaluated = false;
 
-        /* Channels without keys fall back to the underlying camera, pulled back into the layer's
-         * local frame — with an identity anchor this is exactly the stock overwrite behaviour. */
-        Rig localBase = RigMath.relative(anchor, poseOf(position));
+        /* Empty position/angle channels resolve to local 0, matching localPoseAt(t) so the drawn
+         * trajectory and the evaluated lens never diverge on partially keyed layers. FOV without
+         * keys keeps the underlying camera's FOV. */
         Position local = new Position();
 
-        local.point.set(localBase.x, localBase.y, localBase.z);
-        local.angle.set((float) localBase.yaw, (float) localBase.pitch, (float) localBase.roll, position.angle.fov);
+        local.angle.set(0F, 0F, 0F, position.angle.fov);
 
         this.applyLocalChannels(t, local);
 
@@ -564,7 +620,7 @@ public class MovableCameraClip extends KeyframeClip
         return channel.interpolate(0F) - channel.interpolate(t);
     }
 
-    /** Evaluates the eight keyframe channels into a local pose; same maths as KeyframeClip. */
+    /** Evaluates the keyframe channels into a local pose (position/angles = 0 fallback, fov inherited). */
     private void applyLocalChannels(float t, Position local)
     {
         if (!this.x.isEmpty()) local.point.x = this.x.interpolate(t);

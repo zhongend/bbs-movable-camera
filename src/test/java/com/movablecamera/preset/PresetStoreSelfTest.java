@@ -1,5 +1,6 @@
 package com.movablecamera.preset;
 
+import com.movablecamera.clip.LensCalibrator;
 import mchorse.bbs_mod.data.types.BaseType;
 import mchorse.bbs_mod.data.types.MapType;
 import mchorse.bbs_mod.data.types.StringType;
@@ -49,6 +50,10 @@ public final class PresetStoreSelfTest
         test("sceneSlotRebindingAndWorldSegments", PresetStoreSelfTest::sceneSlotRebindingAndWorldSegments);
         test("shiftReplayMapAndTimeOriginPure", PresetStoreSelfTest::shiftReplayMapAndTimeOriginPure);
         test("bbsNativeClipAndLibraryImport", PresetStoreSelfTest::bbsNativeClipAndLibraryImport);
+        test("appliedCameraAboveIdleLayer8DrivesLensThroughRealContainer", PresetStoreSelfTest::appliedCameraAboveIdleLayer8DrivesLensThroughRealContainer);
+        test("timeShiftMapAndOriginCoverLoopsPropertiesActions", PresetStoreSelfTest::timeShiftMapAndOriginCoverLoopsPropertiesActions);
+        test("storeCanonicalFileIdAndSubtreeSearch", PresetStoreSelfTest::storeCanonicalFileIdAndSubtreeSearch);
+        test("presetPrecheckSortAndLensCalibratorLoop", PresetStoreSelfTest::presetPrecheckSortAndLensCalibratorLoop);
 
         System.out.println();
         System.out.println("PresetStore self-test: " + passed + " passed, " + failed + " failed.");
@@ -1990,5 +1995,605 @@ public final class PresetStoreSelfTest
         channel.put("keyframes", list);
 
         return channel;
+    }
+
+    private static void appliedCameraAboveIdleLayer8DrivesLensThroughRealContainer()
+    {
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory = localClipFactory();
+        mchorse.bbs_mod.utils.clips.Clips target = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+
+        /* BBS's default film layout puts an IdleClip on layer 8 covering 0..200. */
+        mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip idle = new mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip();
+
+        idle.layer.set(8);
+        idle.tick.set(0);
+        idle.duration.set(200);
+        idle.x.insert(0, 555D);
+        idle.y.insert(0, 64D);
+        idle.z.insert(0, 555D);
+        target.addClip(idle);
+
+        com.movablecamera.clip.MovableCameraClip src = new com.movablecamera.clip.MovableCameraClip();
+
+        src.duration.set(60);
+        src.enabled.set(false); /* source disabled on purpose: applied instance must be active */
+        src.setBaseOffset(new com.movablecamera.core.Rig(100D, 64D, 50D, 0D, 0D, 0D));
+        src.x.insert(0, 0D);
+        src.x.insert(60, 30D);
+        src.z.insert(0, 0D);
+        src.z.insert(60, -12D);
+        src.yaw.insert(0, 0D);
+        src.yaw.insert(60, 90D);
+
+        MapType payload = ScenePresets.captureCamera(src, factory);
+
+        src.enabled.set(true); /* reference curve evaluated from an enabled source (payload already carries enabled=false) */
+
+        com.movablecamera.core.Vec3 placement = new com.movablecamera.core.Vec3(300D, 70D, -40D);
+        com.movablecamera.clip.MovableCameraClip applied = ScenePresets.applyCameraTo(factory, payload.getMap("camera"), target, placement, 20, "");
+
+        check(applied.layer.get() > idle.layer.get(), "applied preset layer must sit above overlapping layer-8 IdleClip, got " + applied.layer.get());
+        check(applied.enabled.get(), "applied preset layer is enabled even when source clip was disabled");
+
+        float[] localTicks = {0F, 15.25F, 30F, 59F};
+
+        for (float localT : localTicks)
+        {
+            int base = (int) Math.floor(localT);
+            float frac = localT - base;
+            int filmTick = applied.tick.get() + base;
+            mchorse.bbs_mod.camera.data.Position expected = evalLocal(src, base, frac);
+
+            mchorse.bbs_mod.camera.clips.CameraClipContext ctx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+
+            ctx.clips = target;
+            ctx.setup(filmTick, base, frac, 0);
+
+            mchorse.bbs_mod.camera.data.Position actual = new mchorse.bbs_mod.camera.data.Position();
+
+            for (mchorse.bbs_mod.utils.clips.Clip c : target.getClips(filmTick))
+            {
+                ctx.apply(c, actual);
+            }
+
+            double dx = placement.x - 100D;
+            double dy = placement.y - 64D;
+            double dz = placement.z - 50D;
+
+            assertClose("container arbitration t=" + localT + " x (not IdleClip 555)", expected.point.x + dx, actual.point.x, 1E-4);
+            assertClose("container arbitration t=" + localT + " y", expected.point.y + dy, actual.point.y, 1E-4);
+            assertClose("container arbitration t=" + localT + " z", expected.point.z + dz, actual.point.z, 1E-4);
+            assertClose("container arbitration yaw", expected.angle.yaw, actual.angle.yaw, 1E-3);
+        }
+
+        /* Non-overlapping higher-layer clip does not inflate the applied layer unnecessarily. */
+        mchorse.bbs_mod.utils.clips.Clips sparse = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+        mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip farClip = new mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip();
+
+        farClip.layer.set(8);
+        farClip.tick.set(500);
+        farClip.duration.set(20);
+        sparse.addClip(farClip);
+
+        com.movablecamera.clip.MovableCameraClip early = new com.movablecamera.clip.MovableCameraClip();
+
+        early.duration.set(40);
+        early.tick.set(20);
+
+        check(ScenePresets.findFreeLayerAboveOverlap(sparse, early) == 0, "non-overlapping layer-8 clip does not force layer 9");
+
+        /* Partially keyed non-additive clip: applyClip must equal trajectory formula compose(anchor, localPoseAt). */
+        com.movablecamera.clip.MovableCameraClip partial = new com.movablecamera.clip.MovableCameraClip();
+
+        partial.duration.set(40);
+        partial.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD);
+        partial.setBaseOffset(new com.movablecamera.core.Rig(10D, 20D, 30D, 40D, -15D, 8D));
+        partial.x.insert(0, 0D);
+        partial.x.insert(40, 20D); /* y, z, yaw, pitch, roll intentionally left empty */
+
+        for (float localT : new float[] {0F, 7.5F, 21.3F, 40F})
+        {
+            int base = (int) Math.floor(localT);
+            float frac = localT - base;
+            mchorse.bbs_mod.camera.data.Position viaApply = evalLocal(partial, base, frac);
+            com.movablecamera.core.Rig viaTrajectory = com.movablecamera.core.RigMath.compose(
+                partial.anchorWorldAt(localT, false, null), partial.localPoseAt(localT)
+            );
+
+            check(viaTrajectory.approximately(com.movablecamera.clip.MovableCameraClip.poseOf(viaApply), 1E-4D),
+                "applyClip matches trajectory formula on empty channels at t=" + localT + ": " + viaApply.point.x + " vs " + viaTrajectory.x);
+        }
+    }
+
+    private static void timeShiftMapAndOriginCoverLoopsPropertiesActions()
+    {
+        MapType xChannel = channel(key(10F, 100D), key(20F, 110D));
+        mchorse.bbs_mod.data.types.ListType loops = new mchorse.bbs_mod.data.types.ListType();
+        MapType loop = new MapType();
+
+        loop.putString("id", "L1");
+        loop.putFloat("start", 10F);
+        loop.putFloat("source_end", 20F);
+        loop.putFloat("end", 40F);
+        loops.add(loop);
+        xChannel.put("loops", loops);
+
+        MapType keyframes = new MapType();
+
+        keyframes.put("x", xChannel);
+
+        MapType propChannel = channel(key(12F, 1D), key(22F, 2D));
+        MapType track = new MapType();
+
+        track.put("channel", propChannel);
+        mchorse.bbs_mod.data.types.ListType tracks = new mchorse.bbs_mod.data.types.ListType();
+
+        tracks.add(track);
+
+        MapType props = new MapType();
+
+        props.put("tracks", tracks);
+
+        MapType action = new MapType();
+
+        action.putInt("tick", 14);
+        action.putInt("duration", 4);
+
+        mchorse.bbs_mod.data.types.ListType actions = new mchorse.bbs_mod.data.types.ListType();
+
+        actions.add(action);
+
+        MapType replayMap = new MapType();
+
+        replayMap.put("keyframes", keyframes);
+        replayMap.put("properties", props);
+        replayMap.put("actions", actions);
+
+        ScenePresets.shiftReplayTimeMap(replayMap, 100F);
+
+        check(xChannel.getList("keyframes").get(0).asMap().getFloat("tick") == 110F, "keyframe tick shifted");
+        MapType shiftedLoop = xChannel.getList("loops").get(0).asMap();
+
+        check(shiftedLoop.getFloat("start") == 110F && shiftedLoop.getFloat("source_end") == 120F && shiftedLoop.getFloat("end") == 140F, "KeyframeLoop interval shifted with keys");
+        check(propChannel.getList("keyframes").get(0).asMap().getFloat("tick") == 112F, "property track tick shifted");
+        check(action.getInt("tick") == 114, "action clip tick shifted");
+
+        ScenePresets.shiftReplayTimeMap(replayMap, -200F);
+
+        check(action.getInt("tick") == 0, "action tick clamps at 0 under negative shift");
+        check(xChannel.getList("loops").get(0).asMap().getFloat("start") == -90F, "loop start shifts without being dropped");
+
+        MapType originProbe = new MapType();
+        MapType kf = new MapType();
+
+        kf.put("x", channel(key(10F, 0D)));
+        originProbe.put("keyframes", kf);
+
+        MapType propOnly = new MapType();
+        MapType trackOnly = new MapType();
+        MapType propsOnly = new MapType();
+        mchorse.bbs_mod.data.types.ListType tracksOnly = new mchorse.bbs_mod.data.types.ListType();
+
+        trackOnly.put("channel", channel(key(3F, 1D)));
+        tracksOnly.add(trackOnly);
+        propsOnly.put("tracks", tracksOnly);
+        propOnly.put("properties", propsOnly);
+
+        MapType actionOnly = new MapType();
+        MapType act = new MapType();
+        mchorse.bbs_mod.data.types.ListType acts = new mchorse.bbs_mod.data.types.ListType();
+
+        act.putInt("tick", 7);
+        acts.add(act);
+        actionOnly.put("actions", acts);
+
+        mchorse.bbs_mod.data.types.ListType list = new mchorse.bbs_mod.data.types.ListType();
+
+        list.add(originProbe);
+        list.add(propOnly);
+        list.add(actionOnly);
+
+        check(ScenePresets.packageTimeOrigin(list) == 3F, "packageTimeOrigin includes property tracks, got " + ScenePresets.packageTimeOrigin(list));
+
+        MapType maxProbe = (MapType) propOnly.copy();
+        mchorse.bbs_mod.data.types.ListType lateTracks = new mchorse.bbs_mod.data.types.ListType();
+        MapType lateTrack = new MapType();
+
+        lateTrack.put("channel", channel(key(250F, 1D)));
+        lateTracks.add(lateTrack);
+        maxProbe.getMap("properties").put("tracks", lateTracks);
+
+        check(ScenePresets.packageMaxTick(maxProbe) == 250F, "packageMaxTick reads property track max tick");
+    }
+
+    private static void storeCanonicalFileIdAndSubtreeSearch() throws Exception
+    {
+        File dir = freshDir("store-canonical-id");
+        PresetStore store = new PresetStore(dir);
+
+        PresetEntry seed = new PresetEntry();
+
+        seed.name = "镜头A";
+        seed.kind = PresetKind.CAMERA;
+        seed.category = "Moves/Orbit";
+        seed.payload = new MapType();
+        seed.payload.put("camera", new MapType());
+        seed.id = "inside_id";
+
+        File nonAsciiFile = new File(store.getPresetsDir(), "镜头.json");
+
+        check(mchorse.bbs_mod.data.DataToString.writeSilently(nonAsciiFile, seed.toData(), true), "wrote seed preset with non-ASCII filename");
+
+        store.reload();
+
+        check(store.size() == 1, "one preset loaded after canonicalization");
+        check(!nonAsciiFile.exists(), "non-ASCII filename migrated away");
+
+        PresetEntry loaded = store.all().get(0);
+        File canonicalFile = new File(store.getPresetsDir(), loaded.id + ".json");
+
+        check(canonicalFile.isFile(), "canonical file exists for loaded id " + loaded.id);
+        check(store.save(loaded), "saving canonicalized preset succeeds");
+
+        File[] jsonFiles = store.getPresetsDir().listFiles((d, n) -> n.endsWith(".json"));
+
+        check(jsonFiles != null && jsonFiles.length == 1, "save after reload never spawns a duplicate file");
+
+        PresetStore reloaded = new PresetStore(dir);
+
+        check(reloaded.size() == 1 && reloaded.get(loaded.id) != null, "id stable across second reload");
+
+        PresetEntry root = new PresetEntry();
+
+        root.name = "RootItem";
+        root.category = "";
+        root.payload = new MapType();
+        root.payload.put("camera", new MapType());
+        check(store.create(root) != null, "root preset created");
+
+        PresetEntry parentOnly = new PresetEntry();
+
+        parentOnly.name = "ParentItem";
+        parentOnly.category = "Moves";
+        parentOnly.payload = new MapType();
+        parentOnly.payload.put("camera", new MapType());
+        check(store.create(parentOnly) != null, "parent category preset created");
+
+        check(store.search("", null, "Moves", null, false).size() == 2, "parent category filter matches subtree items");
+        check(store.search("", null, "", null, false).size() == 1, "empty category filter matches root items only");
+        check(store.countInCategoryTree("Moves") == 2 && store.countInCategory("Moves") == 1, "subtree vs exact category counts");
+
+        PresetEntry copy = store.duplicate(loaded.id, " copy");
+
+        check(copy != null && copy.name.endsWith(" copy"), "localized duplicate suffix applied");
+    }
+
+    private static void presetPrecheckSortAndLensCalibratorLoop()
+    {
+        mchorse.bbs_mod.utils.factory.MapFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory = localClipFactory();
+
+        com.movablecamera.clip.MovableCameraClip staticSrc = new com.movablecamera.clip.MovableCameraClip();
+
+        staticSrc.x.insert(0, 3D);
+        staticSrc.y.insert(0, 1D);
+
+        MapType staticPayload = ScenePresets.captureCamera(staticSrc, factory);
+        PresetEntry staticEntry = new PresetEntry();
+
+        staticEntry.kind = PresetKind.CAMERA;
+        staticEntry.payload = staticPayload;
+
+        PresetPrecheck.Result pre1 = PresetPrecheck.check(staticEntry);
+
+        check(pre1.staticCamera, "single-key camera preset flagged static");
+        check(pre1.cameraCount == 1 && !pre1.legacyNeedsEntity, "camera precheck basics");
+
+        staticEntry.kind = PresetKind.SCENE;
+        staticEntry.payload = new MapType();
+        staticEntry.payload.put("replays", new mchorse.bbs_mod.data.types.ListType());
+        mchorse.bbs_mod.data.types.ListType camList = new mchorse.bbs_mod.data.types.ListType();
+        MapType entryMap = new MapType();
+        MapType badClip = (MapType) factory.toData(staticSrc).copy();
+
+        badClip.putInt("anchor_mode", 1);
+        entryMap.put("clip", badClip);
+        entryMap.putInt("bind", 4);
+        camList.add(entryMap);
+        staticEntry.payload.put("cameras", camList);
+
+        PresetPrecheck.Result badSlot = PresetPrecheck.check(staticEntry);
+
+        check(badSlot.invalidSlotBinding && !badSlot.legacyNeedsEntity && badSlot.blockingWithoutFilmTarget(), "scene invalid slot flagged as slot error, not legacy target picker");
+
+        staticEntry.kind = PresetKind.CAMERA;
+        staticEntry.payload = ScenePresets.captureCamera(staticSrc, factory);
+        staticEntry.payload.getMap("camera").putInt("anchor_mode", 1);
+
+        PresetPrecheck.Result legacy = PresetPrecheck.check(staticEntry);
+
+        check(legacy.legacyNeedsEntity && !legacy.invalidSlotBinding, "legacy camera preset needs target entity and is solvable in film");
+
+        List<PresetEntry> sortInput = new java.util.ArrayList<>();
+        PresetEntry eA = new PresetEntry();
+
+        eA.name = "Beta";
+        eA.updatedAt = 200L;
+        eA.favorite = false;
+
+        PresetEntry eB = new PresetEntry();
+
+        eB.name = "Alpha";
+        eB.updatedAt = 100L;
+        eB.favorite = true;
+
+        PresetEntry eC = new PresetEntry();
+
+        eC.name = "Gamma";
+        eC.updatedAt = 300L;
+        eC.lastUsedAt = 500L;
+        eC.favorite = false;
+
+        sortInput.add(eA);
+        sortInput.add(eB);
+        sortInput.add(eC);
+
+        check(PresetSort.DEFAULT.sorted(sortInput).get(0).name.equals("Alpha"), "DEFAULT sort puts favorites first");
+        check(PresetSort.RECENTLY_UPDATED.sorted(sortInput).get(0).name.equals("Gamma"), "RECENTLY_UPDATED sort orders by updatedAt desc");
+        check(PresetSort.RECENTLY_USED.sorted(sortInput).get(0).name.equals("Gamma"), "RECENTLY_USED sort orders by lastUsedAt desc");
+        check(PresetSort.NAME.sorted(sortInput).get(0).name.equals("Alpha") && sortInput.get(0).name.equals("Beta"), "NAME sort alphabetical and never mutates input list");
+
+        /* LensCalibrator end-to-end inspect -> apply -> verify on real clip + Clips. */
+        mchorse.bbs_mod.utils.clips.Clips container = new mchorse.bbs_mod.utils.clips.Clips("camera", factory);
+        mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip blocker = new mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip();
+
+        blocker.layer.set(8);
+        blocker.tick.set(0);
+        blocker.duration.set(200);
+        blocker.x.insert(0, 999D);
+        container.addClip(blocker);
+
+        com.movablecamera.clip.MovableCameraClip clip = new com.movablecamera.clip.MovableCameraClip();
+
+        clip.duration.set(60);
+        clip.tick.set(10);
+        clip.layer.set(1);
+        clip.enabled.set(false);
+        clip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        clip.anchorEntity.set("missing_char");
+        clip.setBaseOffset(new com.movablecamera.core.Rig(2D, 3D, -1D, 0D, 0D, 0D));
+        clip.x.insert(0, 0D);
+        clip.x.insert(60, 12D);
+        clip.y.insert(0, 0D);
+        clip.y.insert(60, 3D);
+
+        container.addClip(clip);
+
+        LensCalibrator.EntityFrameAt frames = (id, filmTime, follow) ->
+            "hero".equals(id) ? com.movablecamera.core.RigMath.entityFrame(50D + filmTime, 64D, 100D, 30F, 0F, follow) : null;
+
+        LensCalibrator.Session session = new LensCalibrator.Session();
+
+        session.clip = clip;
+        session.cameraClips = container;
+        session.entityFrames = frames;
+        session.cursorFilmTick = 20F; /* local time 10 inside clip */
+
+        com.movablecamera.core.LensCalibration.Report initial = LensCalibrator.inspect(session);
+
+        check(initial.has(com.movablecamera.core.LensCalibration.Code.LAYER_DISABLED), "disabled layer detected by LensCalibrator");
+        check(initial.has(com.movablecamera.core.LensCalibration.Code.HIGHER_LAYER_OCCLUSION), "layer-8 blocker detected by LensCalibrator");
+        check(initial.has(com.movablecamera.core.LensCalibration.Code.BROKEN_BASE_BINDING), "missing character binding detected");
+
+        com.movablecamera.core.LensCalibration.Plan plan = com.movablecamera.core.LensCalibration.Plan.recommended(
+            LensCalibrator.inspectInput(session), initial
+        );
+        LensCalibrator.ApplyResult applied = LensCalibrator.apply(session, plan);
+
+        check(!applied.rejected, "recommended calibration not rejected");
+        check(clip.enabled.get() && clip.layer.get() > 8, "layer enabled and lifted above blocker");
+        check(clip.anchorMode.get() == com.movablecamera.clip.MovableCameraClip.ANCHOR_WORLD && clip.anchorEntity.get().isEmpty(), "broken base binding converted to world anchor");
+        check(!applied.afterReport.has(com.movablecamera.core.LensCalibration.Code.LAYER_DISABLED)
+            && !applied.afterReport.has(com.movablecamera.core.LensCalibration.Code.HIGHER_LAYER_OCCLUSION), "post-calibration report cleared state blockers");
+
+        /* Real container arbitration moves the camera after calibration. */
+        mchorse.bbs_mod.camera.data.Position pA = evalContainerAt(container, clip, 11, 0F);
+        mchorse.bbs_mod.camera.data.Position pB = evalContainerAt(container, clip, 61, 0F);
+
+        check(Math.abs(pB.point.x - pA.point.x) > 5D, "camera position changes over time through real Clips + CameraClipContext path");
+
+        /* Idempotency: running the exact same plan again makes zero changes. */
+        LensCalibrator.ApplyResult second = LensCalibrator.apply(session, plan);
+
+        check(second.changes.isEmpty(), "state calibration is idempotent (second run has empty change list), got " + second.changes);
+
+        /* Anchor position calibration to target XYZ with closed-loop verification. */
+        com.movablecamera.core.LensCalibration.Plan posPlan = new com.movablecamera.core.LensCalibration.Plan();
+
+        posPlan.alignAnchorPosition = true;
+        posPlan.targetX = 123.5D;
+        posPlan.targetY = 80.25D;
+        posPlan.targetZ = -45.75D;
+
+        LensCalibrator.ApplyResult posResult = LensCalibrator.apply(session, posPlan);
+
+        check(!posResult.rejected && posResult.verification.passed && posResult.verification.positionError <= 1E-4D, "anchor position aligned with verified error <= 1e-4");
+        check(Math.abs(clip.anchorPos.get().x - 123.5D) < 1E-6D && Math.abs(clip.anchorPos.get().z - (-45.75D)) < 1E-6D, "anchorPos value equals requested XYZ");
+
+        /* Counterexample 1: NaN target is rejected with zero partial writes. */
+        com.movablecamera.core.Rig snapshotAnchor = clip.anchorOffset();
+        com.movablecamera.core.LensCalibration.Plan badPlan = new com.movablecamera.core.LensCalibration.Plan();
+
+        badPlan.enableLayer = false;
+        badPlan.liftAboveOccluders = false;
+        badPlan.repairBrokenBindingsToWorld = false;
+        badPlan.alignAnchorPosition = true;
+        badPlan.targetX = Double.NaN;
+        badPlan.targetY = 80D;
+        badPlan.targetZ = 10D;
+
+        LensCalibrator.ApplyResult badResult = LensCalibrator.apply(session, badPlan);
+
+        check(badResult.rejected && clip.anchorOffset().approximately(snapshotAnchor, 1E-9D), "NaN target rejected and anchor untouched");
+
+        /* Counterexample 2: entity binding with missing frame and repair disabled -> rejected cleanly. */
+        com.movablecamera.clip.MovableCameraClip charClip = new com.movablecamera.clip.MovableCameraClip();
+
+        charClip.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        charClip.anchorEntity.set("ghost");
+        charClip.setBaseOffset(new com.movablecamera.core.Rig(1D, 2D, 3D, 0D, 0D, 0D));
+
+        LensCalibrator.Session ghostSession = new LensCalibrator.Session();
+
+        ghostSession.clip = charClip;
+        ghostSession.entityFrames = (id, t, fp) -> null;
+        ghostSession.cursorFilmTick = 0F;
+
+        com.movablecamera.core.LensCalibration.Plan ghostPlan = new com.movablecamera.core.LensCalibration.Plan();
+
+        ghostPlan.alignAnchorPosition = true;
+        ghostPlan.repairBrokenBindingsToWorld = false;
+        ghostPlan.targetX = 10D;
+        ghostPlan.targetY = 70D;
+        ghostPlan.targetZ = 10D;
+
+        LensCalibrator.ApplyResult ghostResult = LensCalibrator.apply(ghostSession, ghostPlan);
+
+        check(ghostResult.rejected && "ghost".equals(charClip.anchorEntity.get()) && charClip.anchorMode.get() == 1, "unresolvable character binding rejected without mutating mode or entity");
+
+        /* Character-relative position calibration: offset solved in moving character frame. */
+        LensCalibrator.Session charOkSession = new LensCalibrator.Session();
+
+        charOkSession.clip = charClip;
+        charOkSession.entityFrames = frames;
+        charOkSession.cursorFilmTick = 5F;
+
+        charClip.anchorEntity.set("hero"); /* switch to the character id the test lookup resolves */
+
+        LensCalibrator.ApplyResult charPosResult = LensCalibrator.apply(charOkSession, charAlignPlan(frames, 500D, 90D, -200D));
+
+        check(!charPosResult.rejected && charPosResult.verification.passed, "character-bound anchor position calibrated in entity frame with verified residual");
+
+        /* Bake viewport pose at cursor with yaw wrap near 350 -> small positive target yaw (no 350-deg spin). */
+        com.movablecamera.clip.MovableCameraClip yawClip = new com.movablecamera.clip.MovableCameraClip();
+
+        yawClip.duration.set(100);
+        yawClip.yaw.insert(0, 348D);
+        yawClip.yaw.insert(100, 352D);
+        yawClip.x.insert(0, 0D);
+        yawClip.x.insert(100, 20D);
+
+        LensCalibrator.Session bakeSession = new LensCalibrator.Session();
+
+        bakeSession.clip = yawClip;
+        bakeSession.cursorFilmTick = 50F;
+        bakeSession.viewportPose = new com.movablecamera.core.Rig(5D, 70D, -3D, 6D, -12D, 0D);
+
+        com.movablecamera.core.LensCalibration.Plan bakePlan = new com.movablecamera.core.LensCalibration.Plan();
+
+        bakePlan.bakePoseAtCursor = true;
+
+        LensCalibrator.ApplyResult bakeResult = LensCalibrator.apply(bakeSession, bakePlan);
+
+        check(!bakeResult.rejected && bakeResult.verification.passed && bakeResult.verification.positionError <= 1E-4D && bakeResult.verification.angleErrorDeg <= 0.05D, "baked pose at cursor verified");
+        check(yawClip.yaw.interpolate(50F) > 350D && yawClip.yaw.interpolate(50F) < 370D, "baked yaw unwrapped near curve instead of jumping 350->6, got " + yawClip.yaw.interpolate(50F));
+
+        /* Baking on an additive layer turns additive off automatically and drives applyClip to target. */
+        com.movablecamera.clip.MovableCameraClip addClip = new com.movablecamera.clip.MovableCameraClip();
+
+        addClip.duration.set(40);
+        addClip.additive.set(true);
+        addClip.x.insert(0, 0D);
+        addClip.x.insert(40, 10D);
+
+        LensCalibrator.Session addSession = new LensCalibrator.Session();
+
+        addSession.clip = addClip;
+        addSession.cursorFilmTick = 12F;
+        addSession.viewportPose = new com.movablecamera.core.Rig(42D, 75D, -19D, 33D, -8D, 0D);
+
+        com.movablecamera.core.LensCalibration.Plan addBake = new com.movablecamera.core.LensCalibration.Plan();
+
+        addBake.bakePoseAtCursor = true;
+        LensCalibrator.ApplyResult addRes = LensCalibrator.apply(addSession, addBake);
+
+        check(!addRes.rejected && !addClip.additive.get() && addClip.getUnderneath() == null, "bake on additive turns additive off");
+
+        /* Evaluate through real CameraClip.apply -> applyClip non-additive path (no below clip -> identity underneath). */
+        mchorse.bbs_mod.camera.clips.CameraClipContext bakeCtx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+
+        bakeCtx.setup(addClip.tick.get() + 12, 12, 0F, 0);
+        mchorse.bbs_mod.camera.data.Position bakedActual = new mchorse.bbs_mod.camera.data.Position();
+
+        bakeCtx.apply(addClip, bakedActual);
+
+        com.movablecamera.core.Rig evaluatedPose = com.movablecamera.clip.MovableCameraClip.poseOf(bakedActual);
+
+        check(com.movablecamera.core.LensCalibration.verifyTarget(addSession.viewportPose, evaluatedPose).passed, "real applyClip evaluates to baked target pose after additive disable");
+
+        /* Character time alignment: overlap reported, align shifts span once, idempotent second run. */
+        final float[] spanBox = {200F, 260F};
+        com.movablecamera.clip.MovableCameraClip timed = new com.movablecamera.clip.MovableCameraClip();
+
+        timed.tick.set(50);
+        timed.duration.set(60);
+        timed.anchorMode.set(com.movablecamera.clip.MovableCameraClip.ANCHOR_ENTITY);
+        timed.anchorEntity.set("hero");
+
+        LensCalibrator.Session timeSession = new LensCalibrator.Session();
+
+        timeSession.clip = timed;
+        timeSession.entityFrames = frames;
+        timeSession.cursorFilmTick = 50F;
+        timeSession.replayTickSpan = (id) -> spanBox.clone();
+        timeSession.characterTimeShifter = (id, delta) ->
+        {
+            spanBox[0] += delta;
+            spanBox[1] += delta;
+            return true;
+        };
+
+        check(LensCalibrator.inspect(timeSession).has(com.movablecamera.core.LensCalibration.Code.CHARACTER_TIME_MISALIGN), "zero-overlap character timing flagged");
+
+        com.movablecamera.core.LensCalibration.Plan timePlan = new com.movablecamera.core.LensCalibration.Plan();
+
+        timePlan.alignCharacterTime = true;
+
+        LensCalibrator.ApplyResult timeResult = LensCalibrator.apply(timeSession, timePlan);
+
+        check(!timeResult.rejected && timeResult.changes.contains("character_time") && Math.abs(spanBox[0] - 50F) < 1E-4F, "character track shifted so its start matches clip start");
+
+        LensCalibrator.ApplyResult timeSecond = LensCalibrator.apply(timeSession, timePlan);
+
+        check(!timeSecond.changes.contains("character_time"), "character time alignment idempotent when already aligned");
+    }
+
+    private static com.movablecamera.core.LensCalibration.Plan charAlignPlan(LensCalibrator.EntityFrameAt frames, double x, double y, double z)
+    {
+        com.movablecamera.core.LensCalibration.Plan plan = new com.movablecamera.core.LensCalibration.Plan();
+
+        plan.alignAnchorPosition = true;
+        plan.repairBrokenBindingsToWorld = false;
+        plan.targetX = x;
+        plan.targetY = y;
+        plan.targetZ = z;
+
+        return plan;
+    }
+
+    private static mchorse.bbs_mod.camera.data.Position evalContainerAt(mchorse.bbs_mod.utils.clips.Clips container, com.movablecamera.clip.MovableCameraClip clip, int filmTick, float transition)
+    {
+        mchorse.bbs_mod.camera.clips.CameraClipContext ctx = new mchorse.bbs_mod.camera.clips.CameraClipContext();
+
+        ctx.clips = container;
+        ctx.setup(filmTick, filmTick - clip.tick.get(), transition, 0);
+
+        mchorse.bbs_mod.camera.data.Position pos = new mchorse.bbs_mod.camera.data.Position();
+
+        for (mchorse.bbs_mod.utils.clips.Clip c : container.getClips(filmTick))
+        {
+            ctx.apply(c, pos);
+        }
+
+        return pos;
     }
 }

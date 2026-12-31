@@ -85,7 +85,7 @@ public class AnchorGizmo
 
     /**
      * The movable camera layer eligible for preview overlays at all, or null when overlays must
-     * stay hidden (playback, paused playback preview, camera/actor first-person, recording/export,
+     * stay hidden (playback, paused playback preview, actor first-person, recording/export,
      * flying or hidden camera timeline). Deliberately independent of {@code showGizmo} and
      * {@code showPath} so the two overlays are toggled independently.
      */
@@ -128,7 +128,6 @@ public class AnchorGizmo
             panel.isFlying(),
             panel.isRunning(),
             controller.isPlaying(),
-            pov == UIFilmController.CAMERA_MODE_CAMERA,
             pov == UIFilmController.CAMERA_MODE_FIRST_PERSON,
             controller.isRecording(),
             panel.recorder != null && panel.recorder.isRecording(),
@@ -372,6 +371,8 @@ public class AnchorGizmo
         Rig anchor = this.anchorWorldAt(clip, localTime);
         Vector3d p = new Vector3d(anchor.x, anchor.y, anchor.z);
         double ppw = this.pixelsToWorldAt(p, cam, viewport);
+
+        panel.flushUndo();
 
         this.dragAxis = hit.axis;
         this.dragRotate = hit.rotate;
@@ -628,15 +629,30 @@ public class AnchorGizmo
         }
 
         Rig offset = reference == null ? targetWorld : RigMath.relative(reference, targetWorld);
+        boolean fallbackWorld = mode == MovableCameraClip.ANCHOR_ENTITY && reference == null;
 
         BaseValue.edit(clip, (c) ->
         {
             if (segment != null)
             {
+                if (fallbackWorld)
+                {
+                    segment.mode.set(MovableCameraClip.ANCHOR_WORLD);
+                    segment.entity.set("");
+                    segment.slot.set(0);
+                }
+
                 segment.setOffset(offset);
             }
             else
             {
+                if (fallbackWorld)
+                {
+                    clip.anchorMode.set(MovableCameraClip.ANCHOR_WORLD);
+                    clip.anchorEntity.set("");
+                    clip.anchorSlot.set(0);
+                }
+
                 clip.setBaseOffset(offset);
             }
         });

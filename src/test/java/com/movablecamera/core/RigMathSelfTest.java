@@ -43,6 +43,9 @@ public final class RigMathSelfTest
         test("overlayVisibilityAndToggleRules", RigMathSelfTest::overlayVisibilityAndToggleRules);
         test("viewDepthAcrossCameraAngles", RigMathSelfTest::viewDepthAcrossCameraAngles);
         test("adaptiveRebaseCurveFit", RigMathSelfTest::adaptiveRebaseCurveFit);
+        test("lensCalibrationMotionSpanLoopAndGeodesicAngles", RigMathSelfTest::lensCalibrationMotionSpanLoopAndGeodesicAngles);
+        test("lensCalibrationIssueCodesAndRecommendedPlan", RigMathSelfTest::lensCalibrationIssueCodesAndRecommendedPlan);
+        test("lensCalibrationAngleUnwrapAndVerificationCounterexamples", RigMathSelfTest::lensCalibrationAngleUnwrapAndVerificationCounterexamples);
 
         System.out.println();
         System.out.println("RigMath self-test: " + passed + " passed, " + failed + " failed.");
@@ -645,19 +648,120 @@ public final class RigMathSelfTest
         }
     }
 
+    private static void lensCalibrationMotionSpanLoopAndGeodesicAngles()
+    {
+        /* Path goes out 12 blocks and returns to the start: start/end distance is 0 but span is 12. */
+        java.util.List<Rig> loop = new java.util.ArrayList<>();
+
+        loop.add(Rig.position(0D, 0D, 0D));
+        loop.add(Rig.position(0D, 0D, -6D));
+        loop.add(Rig.position(0D, 0D, -12D));
+        loop.add(Rig.position(0D, 0D, -6D));
+        loop.add(Rig.position(0D, 0D, 0D));
+
+        LensCalibration.MotionSpan span = LensCalibration.motionSpan(loop);
+
+        assertTrue(!span.isStatic(), "out-and-back path must not be misclassified as static");
+        assertSame("loop spatial span is 12", 12D, span.maxTranslation, 1E-9D);
+
+        /* Yaw wrap 350 -> 10 degrees is 20 degrees, never 340; pole pitch never yields NaN. */
+        Rig yawA = new Rig(0D, 0D, 0D, 350D, 0D, 0D);
+        Rig yawB = new Rig(0D, 0D, 0D, 10D, 0D, 0D);
+
+        assertSame("SO(3) angle across 0/360 wrap", 20D, LensCalibration.angleBetweenDegrees(yawA, yawB), 1E-6D);
+
+        Rig poleUp = new Rig(0D, 0D, 0D, 40D, -90D, 0D);
+        Rig poleDown = new Rig(0D, 0D, 0D, 40D, 90D, 0D);
+
+        assertSame("antipodal poles differ by 180 degrees", 180D, LensCalibration.angleBetweenDegrees(poleUp, poleDown), 1E-6D);
+    }
+
+    private static void lensCalibrationIssueCodesAndRecommendedPlan()
+    {
+        LensCalibration.Input input = new LensCalibration.Input();
+
+        input.enabled = false;
+        input.flying = true;
+        input.lensPov = false;
+        input.cursorFilmTick = 500F;
+        input.clipStartTick = 10F;
+        input.clipDuration = 40;
+        input.higherOverwriteCount = 2;
+        input.highestBlockingLayer = 8;
+        input.baseEntityBound = true;
+        input.baseBindingResolved = false;
+        input.brokenSegmentCount = 2;
+        input.positionSpan = 0D;
+        input.angleSpan = 0D;
+
+        LensCalibration.Report report = LensCalibration.analyze(input);
+
+        assertTrue(report.has(LensCalibration.Code.LAYER_DISABLED) && report.has(LensCalibration.Code.FLIGHT_MANUAL_OVERRIDE), "disabled & flight reported");
+        assertTrue(report.has(LensCalibration.Code.HIGHER_LAYER_OCCLUSION) && report.has(LensCalibration.Code.CURSOR_OUTSIDE_CLIP), "occlusion & cursor reported");
+        assertTrue(report.has(LensCalibration.Code.BROKEN_BASE_BINDING) && report.has(LensCalibration.Code.BROKEN_SEGMENT_BINDING), "broken bindings reported");
+        assertTrue(report.has(LensCalibration.Code.STATIC_PATH) && report.has(LensCalibration.Code.NON_CAMERA_POV), "static path & non-camera POV reported");
+        assertTrue(!report.healthy() && report.errorCount() >= 5 && report.fixableCount() >= 6, "error and fixable counts match injected faults");
+
+        LensCalibration.Plan plan = LensCalibration.Plan.recommended(input, report);
+
+        assertTrue(plan.enableLayer && plan.liftAboveOccluders && plan.switchToLensView && plan.stopFlight && plan.moveCursorIntoClip, "recommended plan fixes state blockers");
+        assertTrue(plan.repairBrokenBindingsToWorld, "recommended plan repairs broken bindings");
+        assertTrue(!plan.alignAnchorPosition && !plan.bakePoseAtCursor && !plan.alignCharacterTime && !plan.alignClipStartToCursor, "recommended plan never silently moves origin, bakes keys or shifts shared replays");
+
+        LensCalibration.Input clean = new LensCalibration.Input();
+
+        clean.positionSpan = 3D;
+        clean.angleSpan = 12D;
+
+        assertTrue(LensCalibration.analyze(clean).healthy(), "healthy moving layer has empty issue list");
+    }
+
+    private static void lensCalibrationAngleUnwrapAndVerificationCounterexamples()
+    {
+        assertSame("unwrap yaw 10 near 350 -> 370", 370D, LensCalibration.unwrapAngleNear(10D, 350D), 1E-9D);
+        assertSame("unwrap yaw 350 near 10 -> -10", -10D, LensCalibration.unwrapAngleNear(350D, 10D), 1E-9D);
+
+        Rig target = new Rig(10D, 64D, -5D, 90D, 10D, 0D);
+        Rig exact = new Rig(10D, 64D, -5D, 90D, 10D, 0D);
+        Rig shifted = new Rig(10.5D, 64D, -5D, 90D, 10D, 0D);
+        Rig turned = new Rig(10D, 64D, -5D, 100D, 10D, 0D);
+
+        assertTrue(LensCalibration.verifyTarget(target, exact).passed, "identical target passes verification");
+        assertTrue(!LensCalibration.verifyTarget(target, shifted).passed, "0.5m error must fail target verification");
+        assertTrue(!LensCalibration.verifyTarget(target, turned).passed, "10 degree error must fail target verification");
+        assertTrue(!LensCalibration.verifyTarget(target, new Rig(Double.NaN, 64D, -5D, 90D, 10D, 0D)).passed, "NaN pose must fail (never pass via NaN comparison)");
+
+        java.util.List<Rig> before = new java.util.ArrayList<>();
+        java.util.List<Rig> after = new java.util.ArrayList<>();
+
+        for (int i = 0; i < 32; i++)
+        {
+            before.add(Rig.position(i, 0D, 0D));
+            after.add(Rig.position(i, 0D, 0D));
+        }
+
+        assertTrue(LensCalibration.verifyInvariant(before, after).passed, "unchanged curve passes invariance");
+
+        after.set(17, Rig.position(17D, 1D, 0D));
+
+        assertTrue(!LensCalibration.verifyInvariant(before, after).passed, "single-point outlier drift must fail invariance (no mean averaging blind spot)");
+
+        after.set(17, Rig.position(17D, 0.005D, 0D));
+        assertTrue(LensCalibration.verifyInvariant(before, after).passed, "sub-tolerance curve-fit drift passes invariance");
+    }
+
     private static void overlayVisibilityAndToggleRules()
     {
-        /* Clean paused edit preview in free/orbit view: allowed. */
-        assertTrue(OverlayMath.allowOverlays(false, false, false, false, false, false, false, false), "clean edit preview allows overlays");
+        /* Clean paused edit preview (both lens and orbit views): allowed. */
+        assertTrue(OverlayMath.allowOverlays(false, false, false, false, false, false, false), "clean edit preview allows overlays");
 
-        /* Every forbidden state individually hides overlays: flying, running, paused playback preview,
-         * camera-POV (CAMERA_MODE_CAMERA), actor first-person (CAMERA_MODE_FIRST_PERSON), take recording,
-         * video capture, video export (including warm-up). */
-        for (int i = 0; i < 8; i++)
+        /* Forbidden states individually hide overlays: flying, running, playback preview active,
+         * actor first-person, take recording, video capture, video export. */
+        for (int i = 0; i < 7; i++)
         {
-            boolean f = i == 0, r = i == 1, pl = i == 2, cp = i == 3, fp = i == 4, tr = i == 5, vr = i == 6, ex = i == 7;
+            boolean f = i == 0, r = i == 1, pl = i == 2, fp = i == 3, tr = i == 4, vr = i == 5, ex = i == 6;
 
-            assertTrue(!OverlayMath.allowOverlays(f, r, pl, cp, fp, tr, vr, ex), "forbidden flag #" + i + " must hide overlays");
+            assertTrue(!OverlayMath.allowOverlays(f, r, pl, fp, tr, vr, ex), "forbidden flag #" + i + " must hide overlays");
         }
 
         /* Toggles are independent: turning gizmo off leaves trajectory on, and vice versa. */

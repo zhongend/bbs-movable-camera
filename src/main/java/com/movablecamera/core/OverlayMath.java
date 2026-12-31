@@ -10,16 +10,15 @@ public final class OverlayMath
     {}
 
     /**
-     * Editing affordances (trajectory and anchor manipulator) may only be drawn in a paused,
-     * non-camera-lens preview outside any recording or export. Camera-POV and actor first-person
-     * views are both first-person frames and both excluded, as are playback (running or paused
-     * playback preview), take recording, video capture and video export warm-up.
+     * Editing affordances (trajectory and anchor manipulator) are drawn in a paused, non-recording
+     * preview — including the lens camera view ({@code CAMERA_MODE_CAMERA}), where dragging the
+     * anchor gives immediate framing feedback. Actor first-person view, flight, playback and any
+     * recording/export still hide them so handles never fight live camera control.
      */
     public static boolean allowOverlays(
         boolean flying,
         boolean running,
         boolean playing,
-        boolean cameraPov,
         boolean firstPersonPov,
         boolean takeRecording,
         boolean videoRecording,
@@ -29,7 +28,6 @@ public final class OverlayMath
         return !flying
             && !running
             && !playing
-            && !cameraPov
             && !firstPersonPov
             && !takeRecording
             && !videoRecording

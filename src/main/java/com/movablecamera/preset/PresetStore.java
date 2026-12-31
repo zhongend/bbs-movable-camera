@@ -150,37 +150,36 @@ public final class PresetStore
 
     /* ------------------------------------------------------------ load / save */
 
-    /** Re-reads every preset file from disk. Malformed files are logged and skipped. */
+    /**
+     * Re-reads every preset file from disk; the file stem is the canonical id so reloading or
+     * saving never renames an entry in memory or spawns a second file. Files with non-ASCII/invalid
+     * stems or mismatched embedded ids are migrated onto their canonical file name and rewritten.
+     */
     public void reload()
     {
         this.entries.clear();
 
-        File[] files = this.presetsDir.listFiles();
+        File[] files = this.presetsDir.listFiles((dir, name) -> name.toLowerCase(Locale.ROOT).endsWith(".json"));
 
         if (files != null)
         {
+            java.util.Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
             for (File file : files)
             {
-                if (!file.isFile() || !file.getName().toLowerCase(Locale.ROOT).endsWith(".json"))
+                if (!file.isFile())
                 {
                     continue;
                 }
 
                 try
                 {
-                    PresetEntry entry = this.readFile(file);
+                    PresetEntry entry = this.canonicalizeFile(file);
 
-                    if (entry.id.isEmpty() || !validId(entry.id))
+                    if (!this.entries.containsKey(entry.id))
                     {
-                        entry.id = this.newId();
+                        this.entries.put(entry.id, entry);
                     }
-
-                    if (this.entries.containsKey(entry.id))
-                    {
-                        entry.id = this.newId();
-                    }
-
-                    this.entries.put(entry.id, entry);
                 }
                 catch (Exception e)
                 {
@@ -190,6 +189,44 @@ public final class PresetStore
         }
 
         this.notifyListeners();
+    }
+
+    private PresetEntry canonicalizeFile(File file) throws IOException
+    {
+        PresetEntry entry = this.readFile(file);
+        String name = file.getName();
+        String stem = name.substring(0, name.length() - 5);
+        String originalId = entry.id == null ? "" : entry.id;
+        String targetId;
+
+        if (validId(stem) && !this.entries.containsKey(stem))
+        {
+            targetId = stem;
+        }
+        else if (validId(originalId) && !this.entries.containsKey(originalId) && !this.fileOf(originalId).exists())
+        {
+            targetId = originalId;
+        }
+        else
+        {
+            targetId = this.newId();
+        }
+
+        entry.id = targetId;
+        File canonical = this.fileOf(targetId);
+        boolean moved = !canonical.equals(file);
+
+        if (moved)
+        {
+            Files.move(file.toPath(), canonical.toPath());
+        }
+
+        if (moved || !targetId.equals(originalId))
+        {
+            this.write(entry, false);
+        }
+
+        return entry;
     }
 
     private PresetEntry readFile(File file) throws IOException
@@ -470,7 +507,7 @@ public final class PresetStore
     /**
      * @param query        free text matched against name, description, category, tags and id
      * @param kind         {@code null} for all kinds
-     * @param category     {@code null} for all; {@code ""} for the library root only
+     * @param category     {@code null} for all; {@code ""} for the library root only; a non-empty folder matches its whole subtree
      * @param tag          {@code null} for all tags
      * @param favoritesOnly only favourites
      */
@@ -485,7 +522,7 @@ public final class PresetStore
                 continue;
             }
 
-            if (category != null && !category.equals(entry.category))
+            if (category != null && !matchesCategory(entry.category, category))
             {
                 continue;
             }
@@ -561,6 +598,37 @@ public final class PresetStore
         return sorted;
     }
 
+    private static boolean matchesCategory(String entryCategory, String filterCategory)
+    {
+        if (filterCategory.isEmpty())
+        {
+            return entryCategory == null || entryCategory.isEmpty();
+        }
+
+        return filterCategory.equals(entryCategory) || (entryCategory != null && entryCategory.startsWith(filterCategory + "/"));
+    }
+
+    /** Counts presets in a category subtree (or root only when category is empty). */
+    public int countInCategoryTree(String category)
+    {
+        if (category == null)
+        {
+            return 0;
+        }
+
+        int count = 0;
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            if (matchesCategory(entry.category, category))
+            {
+                count += 1;
+            }
+        }
+
+        return count;
+    }
+
     /** Counts presets that use the given category exactly. */
     public int countInCategory(String category)
     {
@@ -581,6 +649,12 @@ public final class PresetStore
 
     public PresetEntry duplicate(String id)
     {
+        return this.duplicate(id, " (副本)");
+    }
+
+    /** Duplicate with a caller-localized suffix. */
+    public PresetEntry duplicate(String id, String copySuffix)
+    {
         PresetEntry source = this.entries.get(id);
 
         if (source == null)
@@ -591,7 +665,7 @@ public final class PresetStore
         PresetEntry copy = source.copy();
 
         copy.id = "";
-        copy.name = source.name + " (副本)";
+        copy.name = source.name + (copySuffix == null ? "" : copySuffix);
         copy.usageCount = 0;
         copy.lastUsedAt = 0L;
 
@@ -779,17 +853,24 @@ public final class PresetStore
      */
     public List<PresetEntry> importBbsPresets(File replaysDir, File clipsDir, IFactory<Clip, ClipFactoryData> clipFactory, int[] skippedCount)
     {
+        return this.importBbsPresets(replaysDir, clipsDir, clipFactory, skippedCount, null);
+    }
+
+    /** Overload reporting concrete skip reasons (file: reason) for UI feedback instead of a bare count. */
+    public List<PresetEntry> importBbsPresets(File replaysDir, File clipsDir, IFactory<Clip, ClipFactoryData> clipFactory, int[] skippedCount, List<String> failureReasonsOut)
+    {
         List<PresetEntry> imported = new ArrayList<>();
         int[] skipped = skippedCount != null ? skippedCount : new int[1];
+
         skipped[0] = 0;
 
-        this.collectBbsNative(replaysDir, replaysDir, true, clipFactory, imported, skipped);
-        this.collectBbsNative(clipsDir, clipsDir, false, clipFactory, imported, skipped);
+        this.collectBbsNative(replaysDir, replaysDir, true, clipFactory, imported, skipped, failureReasonsOut);
+        this.collectBbsNative(clipsDir, clipsDir, false, clipFactory, imported, skipped, failureReasonsOut);
 
         return imported;
     }
 
-    private void collectBbsNative(File root, File dir, boolean replays, IFactory<Clip, ClipFactoryData> clipFactory, List<PresetEntry> imported, int[] skipped)
+    private void collectBbsNative(File root, File dir, boolean replays, IFactory<Clip, ClipFactoryData> clipFactory, List<PresetEntry> imported, int[] skipped, List<String> failureReasonsOut)
     {
         if (root == null || dir == null || !dir.isDirectory())
         {
@@ -814,7 +895,7 @@ public final class PresetStore
 
             if (file.isDirectory())
             {
-                this.collectBbsNative(root, file, replays, clipFactory, imported, skipped);
+                this.collectBbsNative(root, file, replays, clipFactory, imported, skipped, failureReasonsOut);
                 continue;
             }
 
@@ -841,6 +922,7 @@ public final class PresetStore
                 if (type == null || !type.isMap())
                 {
                     skipped[0] += 1;
+                    noteBbsFailure(failureReasonsOut, file.getName(), "not a data map");
                     continue;
                 }
 
@@ -858,6 +940,7 @@ public final class PresetStore
                 else
                 {
                     skipped[0] += 1;
+                    noteBbsFailure(failureReasonsOut, file.getName(), "unrecognized preset format");
                     continue;
                 }
 
@@ -873,6 +956,7 @@ public final class PresetStore
                 if (created == null)
                 {
                     skipped[0] += 1;
+                    noteBbsFailure(failureReasonsOut, file.getName(), "disk write failed");
                 }
                 else
                 {
@@ -882,8 +966,17 @@ public final class PresetStore
             catch (Exception e)
             {
                 skipped[0] += 1;
+                noteBbsFailure(failureReasonsOut, file.getName(), e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 LOGGER.warn("Skipping BBS preset {}: {}", file.getName(), e.getMessage());
             }
+        }
+    }
+
+    private static void noteBbsFailure(List<String> sink, String fileName, String reason)
+    {
+        if (sink != null)
+        {
+            sink.add(fileName + ": " + reason);
         }
     }
 
@@ -906,9 +999,15 @@ public final class PresetStore
      */
     public List<PresetEntry> importFromFolder()
     {
+        return this.importFromFolder(null);
+    }
+
+    /** Imports from imports/ and appends per-file failure messages (file: reason) to errorsOut when non-null. */
+    public List<PresetEntry> importFromFolder(List<String> errorsOut)
+    {
         List<PresetEntry> imported = new ArrayList<>();
 
-        this.collectImports(this.importsDir, "", new File(this.importsDir, "imported"), imported);
+        this.collectImports(this.importsDir, "", new File(this.importsDir, "imported"), imported, errorsOut);
 
         if (!imported.isEmpty())
         {
@@ -918,7 +1017,7 @@ public final class PresetStore
         return imported;
     }
 
-    private void collectImports(File dir, String relative, File doneRoot, List<PresetEntry> imported)
+    private void collectImports(File dir, String relative, File doneRoot, List<PresetEntry> imported, List<String> errorsOut)
     {
         File[] files = dir.listFiles();
 
@@ -936,7 +1035,7 @@ public final class PresetStore
                     continue;
                 }
 
-                this.collectImports(file, relative.isEmpty() ? file.getName() : relative + "/" + file.getName(), doneRoot, imported);
+                this.collectImports(file, relative.isEmpty() ? file.getName() : relative + "/" + file.getName(), doneRoot, imported, errorsOut);
 
                 continue;
             }
@@ -966,6 +1065,11 @@ public final class PresetStore
             catch (Exception e)
             {
                 LOGGER.warn("Could not import {}: {}", file.getName(), e.getMessage());
+
+                if (errorsOut != null)
+                {
+                    errorsOut.add(file.getName() + ": " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                }
             }
         }
     }
