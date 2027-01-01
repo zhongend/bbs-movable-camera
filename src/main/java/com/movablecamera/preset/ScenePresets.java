@@ -482,6 +482,13 @@ public final class ScenePresets
         return apply(defaultFactory(), payload, film, placement, tick, entityId, referencePlacement);
     }
 
+    /** Applies preset reusing {@code reuseCamera} in place as the main camera layer (when preset has cameras). */
+    public static ApplyResult apply(MapType payload, Film film, Vec3 placement, int tick, String entityId, Vec3 referencePlacement,
+        MovableCameraClip reuseCamera)
+    {
+        return apply(defaultFactory(), payload, film, placement, tick, entityId, referencePlacement, reuseCamera);
+    }
+
     public static ApplyResult apply(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, String entityId)
     {
         return apply(factory, payload, film, placement, tick, entityId, null);
@@ -489,13 +496,19 @@ public final class ScenePresets
 
     public static ApplyResult apply(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, String entityId, Vec3 referencePlacement)
     {
+        return apply(factory, payload, film, placement, tick, entityId, referencePlacement, null);
+    }
+
+    public static ApplyResult apply(IFactory<Clip, ClipFactoryData> factory, MapType payload, Film film, Vec3 placement, int tick, String entityId,
+        Vec3 referencePlacement, MovableCameraClip reuseCamera)
+    {
         if (film == null)
         {
             throw new IllegalArgumentException("Missing target film.");
         }
 
         AtomicApplyResult atomic = applyAtomicToTarget(new FilmSceneTarget(film, factory), factory, payload, placement, tick, entityId,
-            referencePlacement, mchorse.bbs_mod.settings.values.core.StableIds::generate);
+            referencePlacement, mchorse.bbs_mod.settings.values.core.StableIds::generate, reuseCamera);
 
         ApplyResult result = new ApplyResult();
 
@@ -520,6 +533,19 @@ public final class ScenePresets
         MapType payload, Vec3 placement, int tick, String entityId, Vec3 referencePlacement,
         java.util.function.Supplier<String> idSupplier)
     {
+        return applyAtomicToTarget(target, factory, payload, placement, tick, entityId, referencePlacement, idSupplier, null);
+    }
+
+    /**
+     * Same atomic apply with optional in-place main-layer reuse: {@code reuseCamera} (verified by instance
+     * identity inside target's existing camera list, and only when the preset actually contains cameras)
+     * is overwritten in place from the detached built main camera without calling addClip/detach, keeping
+     * its instance, list position and {@code layer} number. Extra preset cameras are attached normally.
+     */
+    public static AtomicApplyResult applyAtomicToTarget(SceneTarget target, IFactory<Clip, ClipFactoryData> factory,
+        MapType payload, Vec3 placement, int tick, String entityId, Vec3 referencePlacement,
+        java.util.function.Supplier<String> idSupplier, MovableCameraClip reuseCamera)
+    {
         if (target == null || payload == null)
         {
             throw new IllegalArgumentException("Missing target or preset payload.");
@@ -535,6 +561,7 @@ public final class ScenePresets
         }
 
         boolean scene = shape == PresetStructure.Shape.SCENE;
+        MovableCameraClip effectiveReuse = resolveReuseCamera(target, payload, scene, reuseCamera);
 
         if (!scene
             && payload.getMap("camera").getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY
@@ -628,7 +655,7 @@ public final class ScenePresets
         {
             MapType prepared = prepareCameraMap(payload.getMap("camera"), safePlacement, entityId, referencePlacement, target.framesAt(tick));
             int cameraTick = Math.max(0, tick);
-            int plannedLayer = planLayerOn(simLayers, prepared, cameraTick);
+            int plannedLayer = effectiveReuse != null ? effectiveReuse.layer.get() : planLayerOn(simLayers, prepared, cameraTick);
             MovableCameraClip clip = target.buildCamera(prepared, cameraTick, plannedLayer);
 
             if (clip == null)
@@ -671,7 +698,8 @@ public final class ScenePresets
                 int cameraTick = Math.max(0, tick + entry.getInt("offset_tick", 0));
                 MapType prepared = prepareSceneCameraMap(entry.getMap("clip"), entry.getInt("bind", -1), plannedIds,
                     safePlacement, frames, cameraTick);
-                int plannedLayer = planLayerOn(simLayers, prepared, cameraTick);
+                int plannedLayer = effectiveReuse != null && builtCameras.isEmpty()
+                    ? effectiveReuse.layer.get() : planLayerOn(simLayers, prepared, cameraTick);
                 MovableCameraClip clip = target.buildCamera(prepared, cameraTick, plannedLayer);
 
                 if (clip == null)
@@ -685,6 +713,7 @@ public final class ScenePresets
         }
 
         /* Phase 2 (commit): attach pre-built objects under atomic LIFO rollback protection. */
+        final MapType reuseBackupData = effectiveReuse != null ? (MapType) effectiveReuse.toData() : null;
         java.util.Set<String> priorCategories = new java.util.HashSet<>(target.categoryPaths());
         java.util.Set<String> ensuredNew = new java.util.HashSet<>();
         com.movablecamera.core.AtomicTransaction tx = new com.movablecamera.core.AtomicTransaction();
@@ -743,11 +772,26 @@ public final class ScenePresets
                 }
             }
 
-            for (MovableCameraClip clip : builtCameras)
+            for (int ci = 0; ci < builtCameras.size(); ci++)
             {
-                tx.onRollback(() -> target.detachCamera(clip));
-                target.attachCamera(clip);
-                out.cameras.add(clip);
+                MovableCameraClip clip = builtCameras.get(ci);
+
+                if (effectiveReuse != null && ci == 0)
+                {
+                    final MovableCameraClip reuseRef = effectiveReuse;
+                    final MapType restoreData = reuseBackupData;
+                    final int originalLayer = effectiveReuse.layer.get();
+
+                    tx.onRollback(() -> writeClipInPlace(reuseRef, restoreData, originalLayer));
+                    writeClipInPlace(effectiveReuse, (MapType) clip.toData(), originalLayer);
+                    out.cameras.add(effectiveReuse);
+                }
+                else
+                {
+                    tx.onRollback(() -> target.detachCamera(clip));
+                    target.attachCamera(clip);
+                    out.cameras.add(clip);
+                }
             }
 
             tx.commit();
@@ -764,6 +808,48 @@ public final class ScenePresets
         {
             target.endBatch(success);
         }
+    }
+
+    private static MovableCameraClip resolveReuseCamera(SceneTarget target, MapType payload, boolean scene, MovableCameraClip candidate)
+    {
+        if (candidate == null || target == null)
+        {
+            return null;
+        }
+
+        int cameraCount;
+
+        if (scene)
+        {
+            cameraCount = payload.has("cameras", BaseType.TYPE_LIST) ? payload.getList("cameras").size() : 0;
+        }
+        else
+        {
+            cameraCount = payload.has("camera", BaseType.TYPE_MAP) ? 1 : 0;
+        }
+
+        /* Pure character preset (zero camera layers) never modifies any camera layer. */
+        if (cameraCount <= 0)
+        {
+            return null;
+        }
+
+        for (Clip existing : target.existingCameraClips())
+        {
+            if (existing == candidate)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /** Replaces clip values in place on the SAME instance (never touches container membership or layer number). */
+    private static void writeClipInPlace(MovableCameraClip dst, MapType sourceMap, int keepLayer)
+    {
+        dst.fromData((MapType) sourceMap.copy());
+        dst.layer.set(keepLayer);
     }
 
     private static int planLayerOn(Clips simLayers, MapType preparedMap, int cameraTick)

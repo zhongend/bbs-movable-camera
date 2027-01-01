@@ -338,7 +338,9 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
         try
         {
-            PlacementStage.start(filmPanel, entry, targetId);
+            /* Layer-panel import reuses this layer in place as the main camera on confirm (recorded now,
+             * verified by identity at confirm); ScenePresets skips reuse for pure character presets. */
+            PlacementStage.start(filmPanel, entry, targetId, null, (MovableCameraClip) this.clip);
         }
         catch (Exception e)
         {

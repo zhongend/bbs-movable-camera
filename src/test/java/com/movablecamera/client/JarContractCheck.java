@@ -188,6 +188,31 @@ public final class JarContractCheck
             require(launchOrderOk[0], "jar bytecode: launchStage calls PlacementStage.start before closePresetOverlays");
             passed += 1;
             System.out.println("  PASS  jar UIPresetLibrarySettingsView launch-before-close order");
+
+            /* PresetUi.applyWithOptions passes ApplyOptions.reuseCamera into ScenePresets.apply. */
+            byte[] presetUiBytes = read(jar, "com/movablecamera/client/PresetUi.class");
+            final boolean[] passesReuseIntoApply = {false};
+            new ClassReader(presetUiBytes).accept(new ClassVisitor(Opcodes.ASM9)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions)
+                {
+                    if (!name.equals("applyWithOptions")) return null;
+                    return new MethodVisitor(Opcodes.ASM9)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf)
+                        {
+                            if (owner.equals("com/movablecamera/preset/ScenePresets") && mName.equals("apply")
+                                && mDesc.contains("MovableCameraClip")) passesReuseIntoApply[0] = true;
+                            super.visitMethodInsn(opcode, owner, mName, mDesc, itf);
+                        }
+                    };
+                }
+            }, 0);
+            require(passesReuseIntoApply[0], "jar bytecode: applyWithOptions forwards reuseCamera to ScenePresets.apply");
+            passed += 1;
+            System.out.println("  PASS  jar PresetUi reuseCamera forwarding contract");
         }
 
         System.out.println("Jar bytecode contract check passed (" + passed + " checks) for " + jarPath);

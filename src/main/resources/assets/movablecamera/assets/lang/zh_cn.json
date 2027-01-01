@@ -362,6 +362,7 @@
   "movablecamera.place.conflict.control": "当前正在控制角色（Control 模式），请先退出角色控制再进入放置预览。",
   "movablecamera.place.enter.failed": "无法进入放置预览（已恢复原编辑状态）：%s",
   "movablecamera.place.dock.failed": "右侧属性面板未能正确挂载或显示放置控制区",
+  "movablecamera.place.target_layer_gone": "原目标图层已被移除或替换，未应用预设（请取消预览后重新选择图层）",
   "movablecamera.deps.continue.ok": "继续",
   "movablecamera.clip.section.presets": "图层预设",
   "movablecamera.preset.search": "搜索预设…",

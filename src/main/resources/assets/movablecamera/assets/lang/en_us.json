@@ -362,6 +362,7 @@
   "movablecamera.place.conflict.control": "You are controlling an actor. Exit control mode before entering placement preview.",
   "movablecamera.place.enter.failed": "Could not enter placement preview (editor state restored): %s",
   "movablecamera.place.dock.failed": "The right properties area could not mount or display the placement controls",
+  "movablecamera.place.target_layer_gone": "The original target layer was removed or replaced; preset was not applied",
   "movablecamera.deps.continue.ok": "Continue",
   "movablecamera.clip.section.presets": "Layer Presets",
   "movablecamera.preset.search": "Search presets…",

@@ -196,10 +196,15 @@ public final class PlacementStage
     private final List<PathCache> pathCaches = new ArrayList<>();
     private final List<Vec3> baselinePoints = new ArrayList<>();
 
-    private PlacementStage(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride)
+    /** Target layer instance recorded at preview start for layer-entry import (null = create new layers). */
+    public final MovableCameraClip targetLayer;
+
+    private PlacementStage(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride,
+        MovableCameraClip targetLayer)
     {
         this.filmPanel = filmPanel;
         this.targetFilm = filmPanel.getData();
+        this.targetLayer = targetLayer;
         this.initialWorld = MinecraftClient.getInstance().world;
         this.entry = entry.copy();
         this.targetEntityId = targetEntityId == null ? "" : targetEntityId;
@@ -396,11 +401,18 @@ public final class PlacementStage
     /** Starts a placement session with default placement. */
     public static PlacementStage start(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId)
     {
-        return start(filmPanel, entry, targetEntityId, null);
+        return start(filmPanel, entry, targetEntityId, null, null);
     }
 
     /** Starts a placement session; optional placementOverride seeds the gizmo's starting position. */
     public static PlacementStage start(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride)
+    {
+        return start(filmPanel, entry, targetEntityId, placementOverride, null);
+    }
+
+    /** Starts a placement session with optional layer target to reuse in place on confirm. */
+    public static PlacementStage start(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride,
+        MovableCameraClip targetLayer)
     {
         if (filmPanel == null || filmPanel.getData() == null)
         {
@@ -459,7 +471,7 @@ public final class PlacementStage
 
         try
         {
-            stage = new PlacementStage(filmPanel, entry, targetEntityId, placementOverride);
+            stage = new PlacementStage(filmPanel, entry, targetEntityId, placementOverride, targetLayer);
         }
         catch (RuntimeException e)
         {
@@ -1139,6 +1151,19 @@ public final class PlacementStage
         }
     }
 
+    private static boolean presetHasCameraLayers(PresetEntry entry)
+    {
+        com.movablecamera.preset.PresetStructure.Shape shape = com.movablecamera.preset.PresetStructure.validate(entry.kind, entry.payload);
+
+        if (shape == com.movablecamera.preset.PresetStructure.Shape.SINGLE_CAMERA)
+        {
+            return entry.payload.has("camera", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP);
+        }
+
+        return entry.payload.has("cameras", mchorse.bbs_mod.data.types.BaseType.TYPE_LIST)
+            && !entry.payload.getList("cameras").isEmpty();
+    }
+
     public boolean confirm(boolean openCalibration)
     {
         if (this.closed || this.confirming)
@@ -1182,6 +1207,35 @@ public final class PlacementStage
         int tick = this.baseTick;
         String targetId = this.targetEntityId;
         boolean autoPlay = this.autoPlayOnConfirm;
+        MovableCameraClip reuseForApply = null;
+
+        if (this.targetLayer != null && presetHasCameraLayers(snapshot))
+        {
+            for (mchorse.bbs_mod.utils.clips.Clip c : panel.getData().camera.get())
+            {
+                if (c == this.targetLayer)
+                {
+                    reuseForApply = this.targetLayer;
+                    break;
+                }
+            }
+
+            if (reuseForApply == null)
+            {
+                /* Identity verification failed: the recorded layer instance is no longer in the film.
+                 * Refuse cleanly without touching formal data and without closing the preview. */
+                try
+                {
+                    PresetUi.notify(panel.getContext(), true, MCKeys.PLACE_TARGET_LAYER_GONE.get());
+                }
+                catch (RuntimeException notifyError)
+                {
+                    MovableCameraClientAddon.LOGGER.warn("Could not display target layer identity notice", notifyError);
+                }
+
+                return false;
+            }
+        }
 
         this.closed = true;
         this.cleanupStageObjects(false);
@@ -1198,6 +1252,7 @@ public final class PlacementStage
             options.targetEntityId = targetId;
             options.autoPlay = autoPlay;
             options.switchToCameraPov = true;
+            options.reuseCamera = reuseForApply;
 
             /* Formal commit happens here; ScenePresets.apply rolls back atomically on failure. */
             outcome = PresetUi.applyWithOptions(panel, snapshot, options);
@@ -1766,6 +1821,7 @@ public final class PlacementStage
         return true;
     }
 
+    /** Orbit view for left-drag on empty space (0) or right-drag (1); pan view for middle-drag (2). */
     public boolean tryStartViewDrag(UIContext context, Area viewport)
     {
         if (this.closed || this.inputGuard.isDragging() || !viewport.isInside(context) || this.insideHud(context))
@@ -1773,7 +1829,7 @@ public final class PlacementStage
             return false;
         }
 
-        if (context.mouseButton != 1 && context.mouseButton != 2)
+        if (context.mouseButton != 0 && context.mouseButton != 1 && context.mouseButton != 2)
         {
             return false;
         }
@@ -1785,7 +1841,7 @@ public final class PlacementStage
 
         this.dragMode = 0;
         this.dragButton = -1;
-        this.viewDragMode = context.mouseButton == 1 ? 1 : 2;
+        this.viewDragMode = context.mouseButton == 2 ? 2 : 1;
         this.viewDragButton = context.mouseButton;
         this.lastMouseX = context.mouseX;
         this.lastMouseY = context.mouseY;

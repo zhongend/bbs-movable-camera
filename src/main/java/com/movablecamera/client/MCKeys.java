@@ -332,6 +332,7 @@ public final class MCKeys
     public static final IKey PLACE_CONFLICT_CONTROL = k("place.conflict.control");
     public static final IKey PLACE_ENTER_FAILED = k("place.enter.failed");
     public static final IKey PLACE_DOCK_FAILED = k("place.dock.failed");
+    public static final IKey PLACE_TARGET_LAYER_GONE = k("place.target_layer_gone");
     public static final IKey PLACE_PAUSE_PREVIEW = k("place.pause.preview");
     public static final IKey PLACE_PLAY_PREVIEW = k("place.play.preview");
     public static final IKey PLACE_RESET_BTN = k("place.reset.btn");

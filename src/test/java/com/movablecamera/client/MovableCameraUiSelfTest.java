@@ -23,6 +23,7 @@ import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetStore;
 import com.movablecamera.preset.ScenePresets;
+import com.movablecamera.preset.PresetPrecheck;
 
 import mchorse.bbs_mod.BBSMod;
 import mchorse.bbs_mod.BBSModClient;
@@ -82,7 +83,8 @@ public final class MovableCameraUiSelfTest
         test("settingsLaunchFailureKeepsSettingsOpenWithError", MovableCameraUiSelfTest::settingsLaunchFailureKeepsSettingsOpenWithError);
         test("largeBrowserFailureKeepsBrowserOpenAndSuccessWorks", MovableCameraUiSelfTest::largeBrowserFailureKeepsBrowserOpenAndSuccessWorks);
         test("contextWorldFilmAndEditorClosureExitPreviewSafely", MovableCameraUiSelfTest::contextWorldFilmAndEditorClosureExitPreviewSafely);
-        test("viewOrbitPanZoomAndNoPerFrameDockRebuild", MovableCameraUiSelfTest::viewOrbitPanZoomAndNoPerFrameDockRebuild);
+        test("freeViewRotationFullMouseDispatchAndFinalCamera", MovableCameraUiSelfTest::freeViewRotationFullMouseDispatchAndFinalCamera);
+        test("layerEntryReuseMultiCharacterCancelUndoAndIdentity", MovableCameraUiSelfTest::layerEntryReuseMultiCharacterCancelUndoAndIdentity);
         test("scenePresetConfirmKeepsCameraAndCharactersIndependent", MovableCameraUiSelfTest::scenePresetConfirmKeepsCameraAndCharactersIndependent);
         test("compiledBytecodeContractsHold", MovableCameraUiSelfTest::compiledBytecodeContractsHold);
 
@@ -512,6 +514,9 @@ public final class MovableCameraUiSelfTest
         int clipsBefore = beforeClips.size();
         String payloadBefore = DataToString.toString(preset.payload);
         int usageBefore = store().get(preset.id).usageCount;
+        String layerDataBeforePreview = DataToString.toString(layer.toData());
+        int layerNumberBefore = layer.layer.get();
+        int layerListIndexBefore = identityIndexOf(film.camera.get(), layer);
 
         /* Press the real place button via UIButton.subMouseClicked, then release mouse over it. */
         placeBtn.area.set(100, 100, 200, 22);
@@ -521,6 +526,9 @@ public final class MovableCameraUiSelfTest
 
         check(PlacementStage.isActive(), "placement stage active immediately after place button press");
         PlacementStage stage = PlacementStage.get();
+        check(stage.targetLayer == layer, "stage recorded exact target layer instance from layer entry");
+        check(film.camera.get().size() == clipsBefore && layerDataBeforePreview.equals(DataToString.toString(layer.toData())),
+            "preview stage itself never modifies formal target layer before confirm");
 
         /* The exact reported killer: mouse release over the right dock (outside preview viewport). */
         fp.dashboard.mouseReleased(150, 110, 0);
@@ -539,19 +547,20 @@ public final class MovableCameraUiSelfTest
         tool.stopTool();
         check(PlacementStage.isActive(), "MovableCameraTool.stopTool must NOT cancel placement preview");
 
-        /* Stage drag release: start a view drag then release its button -> drag ends, stage stays. */
+        /* Stage drag release via full mouse event dispatch (no direct tryStartViewDrag calls). */
         AreaHolder vp = viewport(fp);
-        ctx.setMouse(vp.x + vp.w / 2, vp.y + vp.h / 2, 1);
-        boolean startedViewDrag = stage.tryStartViewDrag(ctx, new mchorse.bbs_mod.ui.utils.Area(vp.x, vp.y, vp.w, vp.h));
-        check(startedViewDrag && stage.inputGuard.isDragging(), "view drag starts inside viewport");
+        int dxStart = vp.x + vp.w / 2;
+        int dyStart = vp.y + vp.h / 2;
+        fp.dashboard.mouseClicked(dxStart, dyStart, 1);
+        check(stage.inputGuard.isDragging(), "full mouseClicked dispatch starts a stage drag inside viewport");
 
-        fp.dashboard.mouseReleased(vp.x + vp.w / 2, vp.y + vp.h / 2, 1);
+        fp.dashboard.mouseReleased(dxStart, dyStart, 1);
         check(!stage.inputGuard.isDragging() && stage.dragMode == 0 && stage.viewDragMode == 0, "matching mouse release ends stage view drag");
         check(PlacementStage.isActive(), "stage still active after drag release");
 
-        /* Mid-drag stopTool must end drag safely without cancelling preview. */
-        ctx.setMouse(vp.x + vp.w / 2, vp.y + vp.h / 2, 1);
-        stage.tryStartViewDrag(ctx, new mchorse.bbs_mod.ui.utils.Area(vp.x, vp.y, vp.w, vp.h));
+        /* Mid-drag stopTool must end drag safely without cancelling preview (started via mouseClicked). */
+        fp.dashboard.mouseClicked(dxStart, dyStart, 1);
+        check(stage.inputGuard.isDragging(), "second full mouseClicked started a stage drag");
         tool.stopTool();
         check(!stage.inputGuard.isDragging(), "stopTool ended in-progress stage drag");
         check(PlacementStage.isActive(), "stopTool mid-drag left placement session active");
@@ -598,27 +607,44 @@ public final class MovableCameraUiSelfTest
         check(findDockPanel(fp) == null, "dockPanel removed from editArea after confirm");
         check(stage.confirm(false) == false, "calling confirm again on closed stage is a no-op (never double-applies)");
 
-        List<MovableCameraClip> added = new ArrayList<>();
+        List<Clip> added = new ArrayList<>();
         for (Clip c : film.camera.get())
         {
-            if (!beforeClips.contains(c) && c instanceof MovableCameraClip mc)
+            if (!beforeClips.contains(c))
             {
-                added.add(mc);
+                added.add(c);
             }
         }
 
-        check(added.size() == 1, "preset loaded exactly once into target film (expected 1 new camera layer, got " + added.size() + ")");
-        check(film.camera.get().size() == clipsBefore + 1, "target film clip count grew by exactly 1");
+        /* Layer-entry single-camera import reuses target layer: zero new layers, identity & layer number kept. */
+        check(added.isEmpty(), "layer-entry single-camera import must NOT create any new camera layer (got " + added.size() + ")");
+        check(film.camera.get().size() == clipsBefore, "layer-entry single-camera import keeps camera layer count unchanged");
+        check(identityIndexOf(film.camera.get(), layer) == layerListIndexBefore, "target layer instance and list position unchanged");
+        check(layer.layer.get() == layerNumberBefore, "target layer 'layer' number (level) unchanged");
         check(store().get(preset.id).usageCount == usageBefore + 1, "usageCount incremented exactly once");
 
-        MovableCameraClip applied = added.get(0);
-        check(Math.abs(applied.x.interpolate(0F) - 0D) < 1E-6
-            && Math.abs(applied.x.interpolate(20F) - 5D) < 1E-6
-            && Math.abs(applied.x.interpolate(40F) - 10D) < 1E-6, "applied clip local keyframes unchanged by placement translation");
+        check(layer.x.getKeyframes().size() == 3
+            && Math.abs(layer.x.getKeyframes().get(0).getValue() - 0D) < 1E-6
+            && Math.abs(layer.x.getKeyframes().get(1).getValue() - 5D) < 1E-6
+            && Math.abs(layer.x.getKeyframes().get(2).getValue() - 10D) < 1E-6, "reused layer received preset's keyframes");
+        check(layer.anchorMode.get() == MovableCameraClip.ANCHOR_WORLD, "imported camera stays independent (world anchor, no auto-follow)");
 
         PresetEntry reloaded = store().get(preset.id);
         check(DataToString.toString(reloaded.payload).equals(payloadBefore), "preset payload in library untouched after apply");
         check(store().get(preset.id).usageCount == usageBefore + 1, "repeated confirm on closed stage never touches usageCount again");
+    }
+
+    private static int identityIndexOf(List<Clip> list, Object target)
+    {
+        for (int i = 0; i < list.size(); i++)
+        {
+            if (list.get(i) == target)
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private record AreaHolder(int x, int y, int w, int h) {}
@@ -1061,58 +1087,515 @@ public final class MovableCameraUiSelfTest
         }
     }
 
-    private static void viewOrbitPanZoomAndNoPerFrameDockRebuild() throws Exception
+    private static void layerEntryReuseMultiCharacterCancelUndoAndIdentity() throws Exception
     {
-        Film film = HeadlessBbsEnvironment.openFreshFilm("ui_view_nav");
+        /* A. Multi-camera preset reuses current layer as main, creates only count-1 extra layers. */
+        Film film = HeadlessBbsEnvironment.openFreshFilm("reuse_multi");
         UIFilmPanel fp = HeadlessBbsEnvironment.filmPanel();
+        layout(fp);
+
+        MovableCameraClip l1 = addMovableLayer(film, "OtherLayer1", 0D, 4D);
+        MovableCameraClip target = addMovableLayer(film, "TargetLayer", 10D, 14D);
+        target.layer.set(7); // custom non-trivial layer number
+        target.y.insert(10F, 55D); // extra channel keys that preset should overwrite cleanly
+        layout(fp);
+
+        PresetEntry multi = makeMultiCameraPreset("MultiThreeCams", film.getId(), 3);
+        clickPlaceFromLayerPanel(fp, target, multi.id);
+
+        PlacementStage stage = PlacementStage.get();
+        int camBeforeMulti = 2;
+        String targetDataBeforeMulti = DataToString.toString(target.toData());
+        int listIdxBeforeMulti = identityIndexOf(film.camera.get(), target);
+
+        check(PlacementStage.isActive(), "multi-camera placement started from layer button");
+        check(stage.targetLayer == target, "multi stage recorded target instance");
+        check(film.camera.get().size() == camBeforeMulti && DataToString.toString(target.toData()).equals(targetDataBeforeMulti),
+            "multi preview does not touch formal camera layers before confirm");
+
+        clickReal(fp, findDockPanel(fp).confirmButton());
+        check(!PlacementStage.isActive(), "multi confirm closed stage");
+
+        check(film.camera.get().size() == camBeforeMulti + 2, "3-camera preset creates only 2 extra layers (got total " + film.camera.get().size() + ")");
+        check(identityIndexOf(film.camera.get(), target) == listIdxBeforeMulti, "reused main layer keeps list position");
+        check(target.layer.get() == 7, "reused main layer keeps custom layer number 7");
+
+        check(target.x.getKeyframes().size() == 2 && Math.abs(target.x.getKeyframes().get(0).getValue() - 100D) < 1E-5,
+            "target layer holds MAIN camera's curve (first key x=100)");
+        List<Double> extraFirstKeys = new ArrayList<>();
+        for (Clip c : film.camera.get())
+        {
+            if (c != target && c != l1 && c instanceof MovableCameraClip mc)
+            {
+                extraFirstKeys.add(mc.x.getKeyframes().get(0).getValue());
+            }
+        }
+        check(extraFirstKeys.size() == 2
+            && extraFirstKeys.stream().anyMatch(v -> Math.abs(v - 200D) < 1E-4)
+            && extraFirstKeys.stream().anyMatch(v -> Math.abs(v - 300D) < 1E-4),
+            "only the two extra preset cameras (200 and 300) were created");
+
+        /* B. Pure character preset from layer entry does not modify camera layers at all. */
+        PresetEntry pureChar = makePureCharacterPreset("PureCharPreset", film.getId());
+        int camBeforeChar = film.camera.get().size();
+        int replaysBeforeChar = film.replays.getList().size();
+        String targetBeforeChar = DataToString.toString(target.toData());
+
+        clickPlaceFromLayerPanel(fp, target, pureChar.id);
+        check(PlacementStage.isActive(), "pure character placement started from layer button");
+        check(film.replays.getList().size() == replaysBeforeChar && film.camera.get().size() == camBeforeChar,
+            "pure character preview does not touch formal film before confirm");
+
+        clickReal(fp, findDockPanel(fp).confirmButton());
+        check(!PlacementStage.isActive(), "pure character confirm closed stage");
+        check(film.replays.getList().size() == replaysBeforeChar + 1, "pure character preset adds character on confirm");
+        check(film.camera.get().size() == camBeforeChar, "pure character preset keeps camera layer count unchanged");
+        check(targetBeforeChar.equals(DataToString.toString(target.toData())), "pure character preset leaves target layer data completely unchanged");
+
+        /* C. Cancel on target-layer preview leaves original layer unchanged. */
+        PresetEntry single = makeCameraPreset("CancelReusePreset", film.getId());
+        int camBeforeCancel = film.camera.get().size();
+        String targetBeforeCancel = DataToString.toString(target.toData());
+
+        clickPlaceFromLayerPanel(fp, target, single.id);
+        check(PlacementStage.isActive(), "cancel-test stage started");
+        clickReal(fp, findDockPanel(fp).cancelButton());
+        check(!PlacementStage.isActive(), "cancel button closed stage");
+        check(film.camera.get().size() == camBeforeCancel && targetBeforeCancel.equals(DataToString.toString(target.toData())),
+            "cancel leaves target layer data, keyframes and layer count unchanged");
+
+        /* D. Ctrl+Z after reuse fully restores pre-import layer data (including tick, layer and old channel keys). */
+        Film undoFilm = HeadlessBbsEnvironment.openFreshFilm("reuse_undo");
+        UIFilmPanel fpU = HeadlessBbsEnvironment.filmPanel();
+        MovableCameraClip orig = addMovableLayer(undoFilm, "OrigTarget", 77D, 88D);
+        orig.y.insert(10F, 55D);
+        orig.tick.set(15);
+        orig.layer.set(4);
+        fp.setCursor(30);
+        layout(fpU);
+        PresetEntry presetU = makeCameraPreset("UndoSinglePreset", undoFilm.getId());
+        clickPlaceFromLayerPanel(fpU, orig, presetU.id);
+        clickReal(fpU, findDockPanel(fpU).confirmButton());
+
+        check(undoFilm.camera.get().size() == 1, "undo-test single preset kept layer count at 1 after confirm");
+        check(orig.tick.get() == 30 && orig.layer.get() == 4, "reuse applied preset tick (30) while keeping layer number (4)");
+        check(orig.y.getKeyframes().size() == 1 && Math.abs(orig.y.getKeyframes().get(0).getValue() - 1D) < 1E-5,
+            "reuse replaced old channel keys (tick 10 value 55 removed, replaced by preset tick 0 value 1)");
+
+        fpU.undo(); // real UIFilmPanel.undo() (same path as Ctrl+Z)
+
+        check(undoFilm.camera.get().size() == 1, "Ctrl+Z leaves original camera layer count (1)");
+        MovableCameraClip restored = null;
+        for (Clip c : undoFilm.camera.get())
+        {
+            if (c instanceof MovableCameraClip mc && Math.abs(mc.layer.get() - 4) < 1E-6 && "OrigTarget".equals(mc.title.get()))
+            {
+                restored = mc;
+            }
+        }
+        check(restored != null, "Ctrl+Z restored original layer identity data (layer=4, title)");
+        check(restored.tick.get() == 15, "Ctrl+Z restored original layer tick (15)");
+        check(restored.x.getKeyframes().size() == 2
+            && Math.abs(restored.x.getKeyframes().get(0).getValue() - 77D) < 1E-4
+            && Math.abs(restored.x.getKeyframes().get(1).getValue() - 88D) < 1E-4, "Ctrl+Z restored original x keyframes (77, 88)");
+        check(restored.y.getKeyframes().size() == 1 && restored.y.getKeyframes().get(0).getTick() == 10F
+            && Math.abs(restored.y.getKeyframes().get(0).getValue() - 55D) < 1E-4, "Ctrl+Z restored original y channel key (tick 10 value 55)");
+        check(restored.anchorMode.get() == MovableCameraClip.ANCHOR_WORLD || restored.anchorMode.get() == orig.anchorMode.get(), "anchor mode restored consistently");
+
+        /* E. Confirm identity verification: target removed/replaced during preview -> refuse without writing. */
+        Film idFilm = HeadlessBbsEnvironment.openFreshFilm("reuse_identity");
+        UIFilmPanel fpI = HeadlessBbsEnvironment.filmPanel();
+        layout(fpI);
+        PresetEntry idPreset = makeCameraPreset("IdentityPreset", idFilm.getId());
+        MovableCameraClip victim = addMovableLayer(idFilm, "VictimLayer", 5D, 6D);
+
+        PlacementStage stI = PlacementStage.start(fpI, idPreset, "", null, victim);
+        check(PlacementStage.isActive() && stI.targetLayer == victim, "identity-test stage active with recorded victim");
+
+        /* Simulate target layer deleted/replaced by another instance before confirm. */
+        idFilm.camera.remove(victim);
+        MovableCameraClip replacement = addMovableLayer(idFilm, "ReplacementLookalike", 12D, 13D);
+        String replacementBefore = DataToString.toString(replacement.toData());
+        int countAtConfirm = idFilm.camera.get().size();
+
+        boolean confirmed = stI.confirm(false);
+        check(!confirmed, "confirm returns false when recorded target layer instance is no longer in film");
+        check(idFilm.camera.get().size() == countAtConfirm, "identity mismatch confirm never adds camera layers");
+        check(replacementBefore.equals(DataToString.toString(replacement.toData())), "identity mismatch confirm never overwrites replacement layer");
+        check(PlacementStage.isActive(), "refused confirm leaves preview open for user to cancel");
+        stI.cancel(true);
+        check(!PlacementStage.isActive(), "cleanup identity-test stage");
+    }
+
+    private static void clickPlaceFromLayerPanel(UIFilmPanel fp, MovableCameraClip target, String presetId) throws Exception
+    {
+        /* Pure character apply switches BBS to replay editor; switch back to camera editor first. */
+        fp.showPanel(fp.cameraEditor);
+        layout(fp);
+        fp.cameraEditor.pickClip(null);
+        fp.cameraEditor.pickClip(target);
+        UIMovableCameraClip ui = findClipUiPanel(fp.cameraEditor, target);
+        check(ui != null, "UIMovableCameraClip panel present for target layer");
+        HeadlessBbsEnvironment.set(ui, "selectedPresetId", presetId);
+        ui.fillData();
+        UIButton placeBtn = (UIButton) HeadlessBbsEnvironment.get(ui, "presetPlaceButton");
+        clickReal(fp, placeBtn);
+        check(PlacementStage.isActive(), "layer panel place button click started placement stage for preset " + presetId);
+    }
+
+    private static PresetEntry makeMultiCameraPreset(String name, String filmId, int count) throws Exception
+    {
+        mchorse.bbs_mod.data.types.MapType payload = new mchorse.bbs_mod.data.types.MapType();
+        payload.put("replays", new mchorse.bbs_mod.data.types.ListType());
+        mchorse.bbs_mod.data.types.ListType cameras = new mchorse.bbs_mod.data.types.ListType();
+
+        for (int i = 0; i < count; i++)
+        {
+            MovableCameraClip c = new MovableCameraClip();
+            c.anchorMode.set(MovableCameraClip.ANCHOR_WORLD);
+            c.duration.set(40);
+            c.x.insert(0F, 100.0 * (i + 1));
+            c.x.insert(40F, 100.0 * (i + 1) + 10D);
+
+            mchorse.bbs_mod.data.types.MapType entry = new mchorse.bbs_mod.data.types.MapType();
+            entry.put("clip", ScenePresets.captureCamera(c).getMap("camera"));
+            entry.putInt("bind", -1);
+            entry.putInt("offset_tick", i * 4);
+            cameras.add(entry);
+        }
+
+        payload.put("cameras", cameras);
+        PresetEntry e = new PresetEntry();
+        e.kind = PresetKind.SCENE;
+        e.name = name;
+        e.source = filmId;
+        e.payload = payload;
+        PresetEntry saved = store().create(e);
+        check(saved != null && !PresetPrecheck.check(saved).blockingWithoutFilmTarget(), "multi preset valid");
+        return saved;
+    }
+
+    private static PresetEntry makePureCharacterPreset(String name, String filmId) throws Exception
+    {
+        mchorse.bbs_mod.data.types.MapType payload = new mchorse.bbs_mod.data.types.MapType();
+        mchorse.bbs_mod.data.types.ListType replays = new mchorse.bbs_mod.data.types.ListType();
+        mchorse.bbs_mod.data.types.MapType replay = new mchorse.bbs_mod.data.types.MapType();
+        replay.putString("id", "PureChar1");
+        replay.putString("label", "PureChar1");
+        mchorse.bbs_mod.data.types.MapType form = new mchorse.bbs_mod.data.types.MapType();
+        form.putString("id", "bbs:label");
+        form.putString("type", "bbs:label");
+        replay.put("form", form);
+        mchorse.bbs_mod.data.types.MapType kf = new mchorse.bbs_mod.data.types.MapType();
+        kf.put("x", simpleChannel(new double[][] {{0D, 0D}, {20D, 5D}}));
+        replay.put("keyframes", kf);
+        replays.add(replay);
+        payload.put("replays", replays);
+        payload.put("cameras", new mchorse.bbs_mod.data.types.ListType());
+
+        PresetEntry e = new PresetEntry();
+        e.kind = PresetKind.SCENE;
+        e.name = name;
+        e.source = filmId;
+        e.payload = payload;
+        PresetEntry saved = store().create(e);
+        check(saved != null && !PresetPrecheck.check(saved).blockingWithoutFilmTarget(), "pure character preset valid");
+        check(com.movablecamera.preset.PresetDependencies.analyze(saved).ok(), "pure character preset has clean dependencies");
+        return saved;
+    }
+
+    private static void freeViewRotationFullMouseDispatchAndFinalCamera() throws Exception
+    {
+        Film film = HeadlessBbsEnvironment.openFreshFilm("ui_view_free_rot");
+        UIFilmPanel fp = HeadlessBbsEnvironment.filmPanel();
+        MovableCameraClip baseLayer = addMovableLayer(film, "BaseUntouched", 3D, 9D);
         PresetEntry preset = makeCameraPreset("ViewNavPreset", film.getId());
         layout(fp);
 
-        PlacementStage stage = PlacementStage.start(fp, preset, "");
-        layout(fp);
+        /* Start placement from layer button through real mouse dispatch. */
+        fp.cameraEditor.pickClip(baseLayer);
+        UIMovableCameraClip ui = findClipUiPanel(fp.cameraEditor, baseLayer);
+        HeadlessBbsEnvironment.set(ui, "selectedPresetId", preset.id);
+        ui.fillData();
+        UIButton placeBtn = (UIButton) HeadlessBbsEnvironment.get(ui, "presetPlaceButton");
+        clickReal(fp, placeBtn);
+        check(PlacementStage.isActive(), "placement started through real mouse dispatch");
+
+        PlacementStage stage = PlacementStage.get();
+        MovableCameraTool tool = findMovableCameraTool(fp.getController());
+        check(tool != null, "MovableCameraTool present");
+
+        /* Preview overlay layer mounted so wheel scroll reaches placement stage. */
+        check(!descendants(fp.preview, PlacementOverlayElement.class).isEmpty(), "PlacementOverlayElement is mounted on preview");
+
+        String filmCamBeforeAll = cameraFilmSnapshot(film);
+        int replaysBeforeAll = film.replays.getList().size();
+        String presetPayloadBefore = DataToString.toString(preset.payload);
 
         UIPlacementDockPanel dpBefore = findDockPanel(fp);
-        check(dpBefore != null, "dock panel before updates");
         int editAreaChildrenBefore = fp.editArea.getChildren().size();
         int scrollChildrenBefore = dpBefore.scrollView().getChildren().size();
 
         UIContext ctx = fp.dashboard.context;
         mchorse.bbs_mod.ui.utils.Area vp = fp.preview.getViewport();
+        check(vp != null && vp.w > 0 && vp.h > 0, "preview viewport has positive size");
 
-        /* 15 simulated frames of stage.update: no UI rebuilds, no child-list churn. */
+        /* Simulate 15 frames via production MovableCameraTool.updateTool: no UI rebuild. */
         for (int i = 0; i < 15; i++)
         {
-            ctx.setMouse(vp.x + vp.w / 2, vp.y + vp.h / 2, 0);
-            stage.update(ctx, vp);
-            check(fp.editArea.getChildren().size() == editAreaChildrenBefore, "editArea child count stable across frames");
-            check(dpBefore.scrollView().getChildren().size() == scrollChildrenBefore, "dock scroll children count stable across frames");
+            ctx.setMouse(vp.mx(), vp.my(), 0);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+            check(fp.editArea.getChildren().size() == editAreaChildrenBefore, "editArea child count stable across updateTool frames");
+            check(dpBefore.scrollView().getChildren().size() == scrollChildrenBefore, "dock scroll children stable across updateTool frames");
+        }
+        check(findDockPanel(fp) == dpBefore, "same UIPlacementDockPanel instance across updateTool frames");
+
+        /* Locate Gizmo handle screen point and empty space point using production hover updates. */
+        Vec3 gOrigin = stage.gizmoOrigin();
+        mchorse.bbs_mod.camera.Camera camTmp = new mchorse.bbs_mod.camera.Camera();
+        camTmp.copy(fp.getWorldCamera());
+        camTmp.view.set(fp.lastView);
+        camTmp.projection.set(fp.lastProjection);
+        org.joml.Vector2d center2 = new org.joml.Vector2d();
+        com.movablecamera.client.WorldOverlayDraw.project(gOrigin.x, gOrigin.y, gOrigin.z, camTmp, vp, center2);
+        int centerX = (int) Math.round(center2.x);
+        int centerY = (int) Math.round(center2.y);
+
+        int[] gizmoPoint = null;
+        for (int radius = 0; radius <= 90 && gizmoPoint == null; radius += 3)
+        {
+            for (int ox = -radius; ox <= radius && gizmoPoint == null; ox += 3)
+            {
+                for (int oy = -radius; oy <= radius && gizmoPoint == null; oy += 3)
+                {
+                    int tx = centerX + ox, ty = centerY + oy;
+                    if (!vp.isInside(tx, ty) || fp.preview.icons.area.isInside(tx, ty)) continue;
+                    ctx.setMouse(tx, ty, 0);
+                    tool.updateTool(ctx);
+                    if (stage.hoverMode != 0)
+                    {
+                        gizmoPoint = new int[]{tx, ty};
+                    }
+                }
+            }
+        }
+        check(gizmoPoint != null, "found Gizmo handle screen point via hover hit-test");
+
+        int[] emptyPoint = null;
+        int[][] corners = {
+            {vp.x + 20, vp.y + 20}, {vp.x + vp.w - 20, vp.y + 20},
+            {vp.x + 20, vp.y + vp.h / 3}, {vp.x + vp.w - 20, vp.y + vp.h / 3}
+        };
+        for (int[] cand : corners)
+        {
+            if (!vp.isInside(cand[0], cand[1]) || fp.preview.icons.area.isInside(cand[0], cand[1])) continue;
+            ctx.setMouse(cand[0], cand[1], 0);
+            tool.updateTool(ctx);
+            if (stage.hoverMode == 0)
+            {
+                emptyPoint = new int[]{cand[0], cand[1]};
+                break;
+            }
+        }
+        check(emptyPoint != null, "found empty-space screen point (hoverMode==0) inside viewport");
+
+        mchorse.bbs_mod.camera.controller.CameraController cc = BBSModClient.getCameraController();
+
+        /* A. Left button on Gizmo drags preset, not view. */
+        Vec3 placeBeforeG = stage.placement;
+        double yawBeforeG = stage.orbitYaw;
+        fp.dashboard.mouseClicked(gizmoPoint[0], gizmoPoint[1], 0);
+        check(stage.inputGuard.isDragging() && stage.inputGuard.owner() == com.movablecamera.core.PlacementInputGuard.OWNER_GIZMO
+            && stage.dragMode != 0, "left press on Gizmo via full dispatch starts Gizmo drag, not view rotation");
+
+        int gx = gizmoPoint[0], gy = gizmoPoint[1];
+        for (int i = 1; i <= 6; i++)
+        {
+            gx = gizmoPoint[0] + i * 6;
+            gy = gizmoPoint[1] + i * 2;
+            ctx.setMouse(gx, gy, 0);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+        }
+        fp.dashboard.mouseReleased(gx, gy, 0);
+        check(!stage.inputGuard.isDragging() && PlacementStage.isActive(), "Gizmo release ends drag and keeps preview active");
+        check(!stage.placement.equals(placeBeforeG), "left-drag Gizmo moved preset placement");
+        check(Math.abs(stage.orbitYaw - yawBeforeG) < 1E-9, "left-drag Gizmo did not rotate view");
+
+        /* B. Left button on empty space rotates view: camera position and yaw change, placement unchanged. */
+        Vec3 placeBeforeView = stage.placement;
+        double orbitYawBefore = stage.orbitYaw;
+        double camYawBefore = cc.getYaw();
+        double camPitchBefore = cc.getPitch();
+        org.joml.Vector3d posBefore = new org.joml.Vector3d(cc.getPosition());
+
+        fp.dashboard.mouseClicked(emptyPoint[0], emptyPoint[1], 0);
+        check(stage.inputGuard.isDragging() && stage.inputGuard.owner() == com.movablecamera.core.PlacementInputGuard.OWNER_VIEW
+            && stage.viewDragMode == 1 && stage.dragMode == 0, "left press on empty space via full dispatch starts view orbit (not gizmo)");
+
+        int lx = emptyPoint[0], ly = emptyPoint[1];
+        boolean intermediateCameraMoved = false;
+        for (int step = 1; step <= 8; step++)
+        {
+            lx = emptyPoint[0] + step * 55;
+            ly = emptyPoint[1] + step * 5;
+            ctx.setMouse(lx, ly, 0);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+            syncRenderCamera(fp); // simulate renderWorld applying camera controller after tool update
+            if (cc.getPosition().distance(posBefore.x, posBefore.y, posBefore.z) > 0.05D)
+            {
+                intermediateCameraMoved = true;
+            }
+            checkCameraLooksAtPivot(cc, stage, "during left view orbit");
         }
 
-        check(findDockPanel(fp) == dpBefore, "exact same UIPlacementDockPanel instance reused across frames (no rebuild)");
+        fp.dashboard.mouseReleased(lx, ly, 0);
+        check(!stage.inputGuard.isDragging() && PlacementStage.isActive(), "left view release via mouseReleased keeps preview active");
+        check(intermediateCameraMoved, "final camera position updated progressively during drag frames");
+        check(Math.abs(stage.orbitYaw - orbitYawBefore) > 150D, "orbitYaw rotated strongly (dx*0.45)");
+        check(Math.abs(cc.getYaw() - camYawBefore) > 100D, "CameraMixin-facing camera yaw (getYaw) changed with rotation");
+        check(Math.abs(cc.getPitch() - camPitchBefore) > 1D, "CameraMixin-facing camera pitch (getPitch) changed with vertical drag");
+        check(cc.getPosition().distance(posBefore.x, posBefore.y, posBefore.z) > 2D, "final camera position moved on orbit sphere");
+        check(stage.placement.equals(placeBeforeView), "view orbit never changed preset placement");
 
-        /* Rotate observation view with right-drag: orbitYaw changes, placement unchanged. */
-        double yawBefore = stage.orbitYaw;
-        Vec3 placementBefore = stage.placement;
-        ctx.setMouse(vp.mx(), vp.my(), 1);
-        boolean dragStarted = stage.tryStartViewDrag(ctx, vp);
-        check(dragStarted && stage.viewDragMode != 0, "right mouse drag starts view rotation");
-        ctx.setMouse(vp.mx() + 60, vp.my() + 20, 1);
-        stage.update(ctx, vp);
-        check(Math.abs(stage.orbitYaw - yawBefore) > 1E-3, "view orbit yaw changed during placement");
-        check(stage.placement.equals(placementBefore), "view orbit drag did not move preset placement");
-        stage.handleToolRelease(ctx);
-        check(PlacementStage.isActive(), "preview remains active after orbit drag and release");
+        /* Continue horizontal rotation to exceed 360 degrees total. */
+        fp.dashboard.mouseClicked(emptyPoint[0], emptyPoint[1], 0);
+        check(stage.inputGuard.owner() == com.movablecamera.core.PlacementInputGuard.OWNER_VIEW, "second left empty press starts orbit");
+        double yawAccumStart = stage.orbitYaw;
+        for (int step = 1; step <= 8; step++)
+        {
+            ctx.setMouse(emptyPoint[0] + step * 120, emptyPoint[1], 0);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+        }
+        fp.dashboard.mouseReleased(emptyPoint[0] + 960, emptyPoint[1], 0);
+        check(Math.abs(stage.orbitYaw - yawAccumStart) >= 360D, "supports full 360-degree horizontal rotation (got " + Math.abs(stage.orbitYaw - yawAccumStart) + " deg)");
+        syncRenderCamera(fp);
+        checkCameraLooksAtPivot(cc, stage, "after >360 horizontal rotation");
 
-        /* Scroll zoom changes orbitDistance. */
-        double distBefore = stage.orbitDistance;
-        ctx.setMouse(vp.mx(), vp.my(), 0);
-        ctx.mouseWheel = 2.0;
-        boolean zoomHandled = stage.scrollZoom(ctx, vp);
-        check(zoomHandled && Math.abs(stage.orbitDistance - distBefore) > 1E-6, "mouse wheel zoom adjusts orbit distance");
-        ctx.mouseWheel = 0D;
+        /* Pitch approaches +/-90 without flipping. */
+        for (int i = 0; i < 3; i++)
+        {
+            fp.dashboard.mouseClicked(emptyPoint[0], emptyPoint[1], 0);
+            int sign = i == 0 ? -1 : 1; // push pitch toward one pole then far past other pole
+            if (i == 2) sign = -1;
+            for (int step = 1; step <= 5; step++)
+            {
+                ctx.setMouse(emptyPoint[0], emptyPoint[1] + sign * step * 200, 0);
+                syncRenderCamera(fp);
+                tool.updateTool(ctx);
+            }
+            fp.dashboard.mouseReleased(emptyPoint[0], emptyPoint[1] + sign * 1000, 0);
+            check(stage.orbitPitch >= -89.01D && stage.orbitPitch <= 89.01D, "pitch stays within [-89, 89] near poles");
+        }
+        syncRenderCamera(fp);
+        check(!Double.isNaN(cc.getPitch()) && !Double.isNaN(cc.getYaw()), "final camera angles finite at extreme pitch");
+
+        /* C. Right button drag also rotates view via full dispatch. */
+        double yawBeforeRight = stage.orbitYaw;
+        org.joml.Vector3d posBeforeRight = new org.joml.Vector3d(cc.getPosition());
+        fp.dashboard.mouseClicked(emptyPoint[0], emptyPoint[1], 1);
+        check(stage.inputGuard.isDragging() && stage.inputGuard.owner() == com.movablecamera.core.PlacementInputGuard.OWNER_VIEW
+            && stage.viewDragMode == 1, "right button press starts view orbit");
+        for (int step = 1; step <= 4; step++)
+        {
+            ctx.setMouse(emptyPoint[0] - step * 25, emptyPoint[1] + step * 8, 1);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+            syncRenderCamera(fp);
+        }
+        fp.dashboard.mouseReleased(emptyPoint[0] - 100, emptyPoint[1] + 32, 1);
+        check(Math.abs(stage.orbitYaw - yawBeforeRight) > 20D, "right-drag rotated orbit yaw");
+        check(cc.getPosition().distance(posBeforeRight.x, posBeforeRight.y, posBeforeRight.z) > 0.2D, "right-drag changed final camera position");
+        check(PlacementStage.isActive(), "preview active after right-drag release");
+
+        /* D. Middle button drag pans view (viewCenter & camera position move, yaw unchanged). */
+        double vxBefore = stage.viewCenterX, vyBefore = stage.viewCenterY, vzBefore = stage.viewCenterZ;
+        double yawBeforePan = stage.orbitYaw;
+        org.joml.Vector3d posBeforePan = new org.joml.Vector3d(cc.getPosition());
+        fp.dashboard.mouseClicked(emptyPoint[0], emptyPoint[1], 2);
+        check(stage.inputGuard.isDragging() && stage.inputGuard.owner() == com.movablecamera.core.PlacementInputGuard.OWNER_VIEW
+            && stage.viewDragMode == 2, "middle button press starts view pan");
+        for (int step = 1; step <= 4; step++)
+        {
+            ctx.setMouse(emptyPoint[0] + step * 15, emptyPoint[1] - step * 10, 2);
+            syncRenderCamera(fp);
+            tool.updateTool(ctx);
+            syncRenderCamera(fp);
+        }
+        fp.dashboard.mouseReleased(emptyPoint[0] + 60, emptyPoint[1] - 40, 2);
+        check(Math.abs(stage.viewCenterX - vxBefore) + Math.abs(stage.viewCenterY - vyBefore) + Math.abs(stage.viewCenterZ - vzBefore) > 1E-3,
+            "middle-drag changed viewCenter (pan)");
+        check(cc.getPosition().distance(posBeforePan.x, posBeforePan.y, posBeforePan.z) > 1E-3, "middle-drag moved final camera position");
+        check(Math.abs(stage.orbitYaw - yawBeforePan) < 1E-9, "middle-drag pan did not rotate yaw");
+        check(stage.placement.equals(placeBeforeView), "pan did not move preset placement");
+
+        /* E. Wheel zoom via full UIBaseMenu.mouseScrolled dispatch. */
+        double distBeforeWheel = stage.orbitDistance;
+        double camDistBeforeWheel = cc.getPosition().distance(stage.viewCenterX, stage.viewCenterY, stage.viewCenterZ);
+        fp.dashboard.mouseScrolled(vp.mx(), vp.my(), 4.0);
+        double camDistAfterWheel = cc.getPosition().distance(stage.viewCenterX, stage.viewCenterY, stage.viewCenterZ);
+        syncRenderCamera(fp);
+        camDistAfterWheel = cc.getPosition().distance(stage.viewCenterX, stage.viewCenterY, stage.viewCenterZ);
+        check(stage.orbitDistance < distBeforeWheel, "wheel scroll through full mouseScrolled dispatch zooms orbitDistance");
+        check(camDistAfterWheel < camDistBeforeWheel, "final camera position moved closer on wheel zoom");
+        check(stage.placement.equals(placeBeforeView), "wheel zoom did not move preset placement");
+
+        /* F. Formal film and preset never modified by observation rotation/pan/zoom. */
+        check(cameraFilmSnapshot(film).equals(filmCamBeforeAll), "formal film camera layers (keyframes, anchors, layer numbers) untouched by view/Gizmo preview");
+        check(film.replays.getList().size() == replaysBeforeAll, "formal film replays untouched by preview observation");
+        check(DataToString.toString(preset.payload).equals(presetPayloadBefore), "preset payload untouched by preview observation");
 
         stage.cancel(true);
-        check(!PlacementStage.isActive(), "cleanup after view navigation test");
+        check(!PlacementStage.isActive(), "cancel cleanup after free view test");
+    }
+
+    /** Mirrors GameRendererMixin's controller.setup + renderInWorld/UIFilmPreview matrix copies without GL. */
+    private static void syncRenderCamera(UIFilmPanel fp)
+    {
+        mchorse.bbs_mod.camera.controller.CameraController cc = BBSModClient.getCameraController();
+        cc.setup(cc.camera, 0F);
+
+        mchorse.bbs_mod.ui.utils.Area vp = fp.preview.getViewport();
+        mchorse.bbs_mod.camera.Camera rc = new mchorse.bbs_mod.camera.Camera();
+        rc.copy(cc.camera);
+        rc.fov = mchorse.bbs_mod.BBSSettings.getFov();
+        rc.updateView();
+        rc.updatePerspectiveProjection(Math.max(1, vp.w), Math.max(1, vp.h));
+
+        fp.lastView.set(rc.view);
+        fp.lastProjection.set(rc.projection);
+        fp.getCamera().copy(rc);
+    }
+
+    private static void checkCameraLooksAtPivot(mchorse.bbs_mod.camera.controller.CameraController cc, PlacementStage stage, String label)
+    {
+        org.joml.Vector3d pos = cc.getPosition();
+        com.movablecamera.core.Rig rig = new com.movablecamera.core.Rig(
+            0D, 0D, 0D, Math.toDegrees(cc.camera.rotation.y), Math.toDegrees(cc.camera.rotation.x), 0D);
+        com.movablecamera.core.Vec3 fwd = com.movablecamera.core.RigMath.vector(rig, new com.movablecamera.core.Vec3(0D, 0D, -1D));
+        double vx = stage.viewCenterX - pos.x, vy = stage.viewCenterY - pos.y, vz = stage.viewCenterZ - pos.z;
+        double len = Math.sqrt(vx * vx + vy * vy + vz * vz);
+        double dot = len > 1E-6 ? (fwd.x * vx + fwd.y * vy + fwd.z * vz) / len : 1D;
+        check(dot > 0.99D, label + ": final camera orientation points at orbit pivot (dot=" + dot + ")");
+        check(Math.abs(fpCamX(cc) - pos.x) < 1E-6, "controller camera position accessible via CameraMixin getters");
+    }
+
+    private static double fpCamX(mchorse.bbs_mod.camera.controller.CameraController cc)
+    {
+        return cc.camera.position.x;
+    }
+
+    private static String cameraFilmSnapshot(Film film)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (Clip c : film.camera.get())
+        {
+            sb.append(c.toData()).append('\n');
+        }
+        return sb.toString();
     }
 
     private static void scenePresetConfirmKeepsCameraAndCharactersIndependent() throws Exception
@@ -1174,6 +1657,7 @@ public final class MovableCameraUiSelfTest
         double expectedDeltaX = 25D;
         stage.setPlacement(stage.placement.x + expectedDeltaX, stage.placement.y, stage.placement.z + 35D);
         double actualDeltaX = stage.placement.x - stage.initialPlacement.x;
+        double finalPlacementX = stage.placement.x;
         boolean ok = stage.confirm(false);
         check(ok, "SCENE placement confirm succeeded");
         check(!PlacementStage.isActive(), "stage closed after SCENE confirm");
@@ -1207,8 +1691,8 @@ public final class MovableCameraUiSelfTest
         check(addedReplay != null, "new bundled replay found in film");
         List<mchorse.bbs_mod.utils.keyframes.Keyframe<Double>> rx = addedReplay.keyframes.x.getKeyframes();
         check(Math.abs(actualDeltaX - expectedDeltaX) < 1E-5, "placement delta X as requested");
-        check(rx.size() >= 2 && Math.abs(rx.get(0).getValue() - (0D + actualDeltaX)) < 1E-3
-            && Math.abs(rx.get(rx.size() - 1).getValue() - (10D + actualDeltaX)) < 1E-3,
+        check(rx.size() >= 2 && Math.abs(rx.get(0).getValue() - (0D + finalPlacementX)) < 1E-3
+            && Math.abs(rx.get(rx.size() - 1).getValue() - (10D + finalPlacementX)) < 1E-3,
             "bundled character replay rigidly shifted by group delta exactly once (got " + describeChannel(addedReplay.keyframes.x) + ", deltaX=" + actualDeltaX + ")");
 
         check(DataToString.toString(store().get(saved.id).payload).equals(payloadSnapshot), "original SCENE preset payload untouched after apply");
