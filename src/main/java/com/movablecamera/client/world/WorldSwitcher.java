@@ -7,23 +7,37 @@ import mchorse.bbs_mod.film.FrozenFilmController;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ConfirmScreen;
+import net.minecraft.client.gui.screen.DownloadingTerrainScreen;
+import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
 import net.minecraft.network.ClientConnection;
 import net.minecraft.server.integrated.IntegratedServer;
+import net.minecraft.screen.ScreenTexts;
 import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.Util;
+import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -31,29 +45,48 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** Client-thread coordinator. Only one operation owns a destination session at a time. */
+/** The client thread owns the queue and login state. File work and server work stay on their own executors. */
 public final class WorldSwitcher implements ClientModInitializer
 {
     static final Logger LOG = LoggerFactory.getLogger("movablecamera/worlds");
     private static final Identifier SAVE_BARRIER = new Identifier("movablecamera", "save_barrier");
+    private static WorldSwitcher instance;
     private record Barrier(IntegratedServer server, int id, CompletableFuture<Void> received) {}
     private volatile Barrier pending;
     private int sequence;
-    enum Phase { EMPTY, BACKUP, PRELOADING, READY, SAVING, LOGOUT, LOGIN, RETURNING, CLOSING }
-    Phase phase = Phase.EMPTY;
-    String targetName = "";
+    enum Phase { IDLE, SAVING, LOGOUT, LOGIN, RETURNING }
+
+    final Map<String, WorldJob> jobs = new LinkedHashMap<>();
+    WorldSelections selections;
+    KeyBinding quickKey;
+    Phase phase = Phase.IDLE;
     Text error;
     private IntegratedServer owner;
     private IntegratedServer background;
-    private boolean preload;
-    private CompletableFuture<WorldProtection.Target> preparing;
+    private VoxyHandoff voxy;
+    private WorldJob running;
+    private WorldProtection.Target coldTarget;
     private CompletableFuture<Void> checkpoint;
+    private Screen selectionScreen;
     private ClientConnection login;
     private long deadline;
+    private long selectedAt;
+    private long logoutAt;
+    private long loginAt;
+    private long firstFrameFrom;
+    private long lastFrame;
+    private long measureUntil;
+    private long longestFrame;
+    private int lowMemoryTicks;
 
     @Override
     public void onInitializeClient()
     {
+        this.quickKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.movablecamera.quick_world",
+            InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_V, "key.categories.gameplay"));
+        this.selections = new WorldSelections(FabricLoader.getInstance().getConfigDir().resolve("movablecamera/worlds.json"));
+        try { this.selections.read(); }
+        catch (IOException failure) { LOG.warn("Cannot read automatic world selection", failure); }
         WorldSlot.registerStorageTracking();
         ServerPlayNetworking.registerGlobalReceiver(SAVE_BARRIER, (server, player, handler, buf, sender) ->
         {
@@ -62,19 +95,54 @@ public final class WorldSwitcher implements ClientModInitializer
                 && buf.readableBytes() == Integer.BYTES && buf.readInt() == barrier.id()) barrier.received().complete(null);
         });
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> WorldSwitchScreen.addButton(client, screen, this));
+        WorldRenderEvents.END.register(context -> this.rendered());
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
         ClientLifecycleEvents.CLIENT_STOPPING.register(this::closeAll);
+        instance = this;
+    }
+
+    /** Measure actual frames after login as well as the time spent getting to the first one. */
+    private void rendered()
+    {
+        if (this.voxy != null && this.phase == Phase.IDLE) this.voxy.rendered();
+        if (this.firstFrameFrom == 0 && this.lastFrame == 0) return;
+        long now = Util.getMeasuringTimeMs();
+        if (this.firstFrameFrom != 0)
+        {
+            LOG.info("Hot first world render completed {} ms after selection", now - this.firstFrameFrom);
+            this.firstFrameFrom = 0;
+            this.lastFrame = now;
+            this.measureUntil = now + 1000;
+            this.longestFrame = 0;
+            return;
+        }
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.currentScreen != null || client.getOverlay() != null || !client.isWindowFocused() || this.phase != Phase.IDLE)
+        {
+            this.lastFrame = 0;
+            return;
+        }
+        this.longestFrame = Math.max(this.longestFrame, now - this.lastFrame);
+        this.lastFrame = now;
+        if (now >= this.measureUntil)
+        {
+            LOG.info("Hot first second: longest world frame interval {} ms", this.longestFrame);
+            this.lastFrame = 0;
+        }
     }
 
     /** BBS sends a film as multiple ordered packets. Wait for its final write on the same local channel. */
-    private CompletableFuture<Void> afterFilmPackets(IntegratedServer server)
+    CompletableFuture<Void> afterFilmPackets(IntegratedServer server)
     {
         Barrier barrier = new Barrier(server, ++this.sequence, new CompletableFuture<>());
         this.pending = barrier;
         var buffer = PacketByteBufs.create();
         buffer.writeInt(barrier.id());
         ClientPlayNetworking.send(SAVE_BARRIER, buffer);
-        return barrier.received().orTimeout(15, TimeUnit.SECONDS);
+        return barrier.received().orTimeout(15, TimeUnit.SECONDS).whenComplete((ignored, error) ->
+        {
+            if (this.pending == barrier) this.pending = null;
+        });
     }
 
     static boolean available(MinecraftClient client)
@@ -85,16 +153,31 @@ public final class WorldSwitcher implements ClientModInitializer
 
     private static void checkClient(MinecraftClient client) throws WorldProtection.Blocked
     {
-        if (!available(client) || !(client.currentScreen instanceof WorldSwitchScreen)) throw new WorldProtection.Blocked("local");
-        var films = BBSModClient.getFilms();
-        if (PlacementStage.isActive() || ExportGuard.suppressesEditingOverlays() || BBSModClient.isVideoExportDelayPending()
-            || films.getRecorder() != null || films.getControllers().stream().anyMatch(controller -> !(controller instanceof FrozenFilmController)))
-        {
-            throw new WorldProtection.Blocked("busy");
-        }
+        if (!available(client) || !(client.currentScreen instanceof WorldSwitchScreen || client.currentScreen instanceof QuickWorldScreen
+            || client.currentScreen instanceof DirectSwitchScreen))
+            throw new WorldProtection.Blocked("local");
+        if (busy()) throw new WorldProtection.Blocked("busy");
     }
 
-    private static <T> CompletableFuture<T> task(Executor executor, Callable<T> work)
+    static boolean busy()
+    {
+        var films = BBSModClient.getFilms();
+        return PlacementStage.isActive() || ExportGuard.suppressesEditingOverlays() || BBSModClient.isVideoExportDelayPending()
+            || films.getRecorder() != null || films.getControllers().stream().anyMatch(controller -> !(controller instanceof FrozenFilmController));
+    }
+
+    boolean loadingPacks()
+    {
+        return this.running != null && (this.running.state == WorldJob.State.PACKS || this.running.direct);
+    }
+
+    boolean restoreViewNow(MinecraftClient client, IntegratedServer expected)
+    {
+        return this.phase == Phase.IDLE && this.owner == expected && this.voxy != null
+            && !busy() && !this.loadingPacks() && this.voxy.restoreNow(client);
+    }
+
+    static <T> CompletableFuture<T> task(Executor executor, Callable<T> work)
     {
         return CompletableFuture.supplyAsync(() ->
         {
@@ -103,128 +186,349 @@ public final class WorldSwitcher implements ClientModInitializer
         }, executor);
     }
 
-    void prepare(MinecraftClient client, WorldProtection.Entry entry, boolean preload)
+    int readyCount()
     {
-        if (this.phase != Phase.EMPTY || entry.issue() != null) return;
-        try
-        {
-            checkClient(client);
-            if (preload) WorldProtection.checkHeap();
-            IntegratedServer source = client.getServer();
-            var storage = client.getLevelStorage();
-            var path = WorldProtection.root(source);
-            this.owner = source;
-            this.targetName = entry.id();
-            this.preload = preload;
-            this.error = null;
-            this.phase = Phase.BACKUP;
-            this.preparing = this.afterFilmPackets(source).thenCompose(received -> task(source, () ->
-            {
-                if (preload) WorldProtection.compatible(source);
-                WorldProtection.checkpoint(source, storage, true);
-                return null;
-            })).thenCompose(ignored -> task(Util.getIoWorkerExecutor(), () -> new WorldProtection.Target(storage, path, entry.id())));
-        }
-        catch (Exception failure) { this.fail(failure); }
+        return (int) this.jobs.values().stream().filter(job -> job.state == WorldJob.State.READY).count();
     }
 
-    void swap(MinecraftClient client)
+    List<WorldJob> readyJobs()
     {
-        if (this.phase != Phase.READY) return;
-        try
+        return this.jobs.values().stream().filter(job -> job.state == WorldJob.State.READY && job.preview != null).toList();
+    }
+
+    Text rememberHint()
+    {
+        return WorldSwitchScreen.text(this.selections.automatic() ? "remember" : "remember_manual");
+    }
+
+    boolean showSaving()
+    {
+        return this.phase == Phase.SAVING && Util.getMeasuringTimeMs() - this.selectedAt >= 200;
+    }
+
+    void prepareMenu(MinecraftClient client)
+    {
+        if (this.owner == client.getServer() && this.owner != null && this.readyCount() > 0 && !busy())
+            WorldSlot.of(this.owner).armPause();
+    }
+
+    /** Called by the game's client-thread key callback. Repeats and releases never reach this method. */
+    public static boolean directKey(long window, int code, int scan, int modifiers)
+    {
+        WorldSwitcher worlds = instance;
+        if (worlds == null || worlds.phase != Phase.IDLE) return false;
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.getWindow().getHandle() != window || !client.isWindowFocused() || !client.isOnThread()) return false;
+        // Capture before global controls such as screenshots or fullscreen can eat the chord.
+        if (client.currentScreen instanceof WorldKeysScreen keys && keys.listening())
+            return keys.keyPressed(code, scan, modifiers);
+        if (client.currentScreen != null || client.getOverlay() != null || worlds.selections.hotkeys().isEmpty()) return false;
+        WorldKey key = WorldKey.fromEvent(code, modifiers);
+        if (key == null) return false;
+        String id = worlds.selections.target(key);
+        if (id == null) return false;
+        if (!available(client) || worlds.owner != client.getServer() || !client.player.isAlive() || client.player.isSleeping()
+            || InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_F3) || key.conflict(client.options.allKeys, scan) != null) return false;
+        if (WorldProtection.id(worlds.owner).equals(id)) return true;
+        if (busy() || worlds.running != null && worlds.running.direct)
         {
-            checkClient(client);
-            if (client.getServer() != this.owner) throw new WorldProtection.Blocked("local");
-            IntegratedServer source = this.owner;
-            IntegratedServer target = this.background;
-            this.error = null;
-            this.phase = Phase.SAVING;
-            this.checkpoint = this.afterFilmPackets(source).thenCompose(received -> task(target, () ->
-            {
-                WorldProtection.checkStandby(target);
-                WorldSlot slot = WorldSlot.of(target);
-                if (slot.address == null) slot.address = target.getNetworkIo().bindLocal();
-                return target.getSaveProperties().getDataConfiguration().dataPacks().getEnabled();
-            })).thenCompose(packs -> task(source, () ->
-            {
-                WorldProtection.compatible(source);
-                if (!packs.equals(source.getSaveProperties().getDataConfiguration().dataPacks().getEnabled()))
-                    throw new WorldProtection.Blocked("packs");
-                WorldProtection.checkpoint(source, client.getLevelStorage(), false);
-                return null;
-            }));
+            client.player.sendMessage(WorldSwitchScreen.text("busy"), true);
+            return true;
         }
-        catch (Exception failure) { this.fail(failure); }
+        worlds.direct(client, id);
+        return true;
+    }
+
+    private void direct(MinecraftClient client, String id)
+    {
+        WorldJob job = this.jobs.get(id);
+        if (job != null && job.state == WorldJob.State.STOPPING)
+        {
+            client.player.sendMessage(WorldSwitchScreen.text("state.stopping"), true);
+            return;
+        }
+        boolean start = job == null || job.state == WorldJob.State.FAILED;
+        int count = this.pendingCount() + this.readyCount() + 1;
+        long free = WorldSelections.headroom();
+        if (start && WorldSelections.warn(count, free))
+        {
+            IntegratedServer expected = this.owner;
+            client.setScreen(new ConfirmScreen(yes ->
+            {
+                if (yes && expected == this.owner && expected == client.getServer() && available(client)
+                    && this.phase == Phase.IDLE && !busy()) this.openDirect(client, id, true);
+                else client.setScreen(null);
+            }, WorldSwitchScreen.text("warning_title").copy().formatted(Formatting.RED, Formatting.BOLD),
+                WorldSwitchScreen.text("warning", count, free >> 20), WorldSwitchScreen.text("proceed"), ScreenTexts.CANCEL));
+            return;
+        }
+        this.openDirect(client, id, start);
+    }
+
+    private void openDirect(MinecraftClient client, String id, boolean start)
+    {
+        if (start) this.request(id, false);
+        WorldJob job = this.jobs.get(id);
+        if (job == null) return;
+        this.error = null;
+        DirectSwitchScreen screen = new DirectSwitchScreen(this, this.owner, job, start);
+        client.setScreen(screen);
+        if (client.currentScreen == screen && job.state == WorldJob.State.READY) this.swap(client, id);
+    }
+
+    private void handleShortcut(MinecraftClient client)
+    {
+        if (!this.quickKey.wasPressed()) return;
+        if (client.currentScreen != null || client.getOverlay() != null || !client.isWindowFocused()
+            || !this.quickKey.isPressed() || !client.player.isAlive() || client.player.isSleeping()) return;
+        if (busy())
+        {
+            client.player.sendMessage(WorldSwitchScreen.text("busy"), true);
+            return;
+        }
+        this.error = null;
+        this.prepareMenu(client);
+        client.setScreen(new QuickWorldScreen(this));
+    }
+
+    int pendingCount()
+    {
+        return (int) this.jobs.values().stream().filter(WorldJob::pending).count();
+    }
+
+    WorldJob currentJob()
+    {
+        if (this.running != null && this.running.pending()) return this.running;
+        return this.jobs.values().stream().filter(WorldJob::pending).findFirst().orElse(null);
+    }
+
+    boolean canSwitch()
+    {
+        return this.phase == Phase.IDLE && (this.running == null || !this.running.direct
+            && this.running.state != WorldJob.State.PROTECT && this.running.state != WorldJob.State.PACKS
+            && this.running.state != WorldJob.State.STOPPING);
+    }
+
+    boolean canLoad()
+    {
+        return this.phase == Phase.IDLE && this.running == null && this.pendingCount() == 0;
+    }
+
+    void request(String id, boolean direct)
+    {
+        if (this.phase != Phase.IDLE || !WorldSelections.valid(id) || this.owner == null || WorldProtection.id(this.owner).equals(id)) return;
+        WorldJob existing = this.jobs.get(id);
+        if (existing != null && existing.state != WorldJob.State.FAILED) return;
+        if (direct && !this.canLoad()) return;
+        this.error = null;
+        this.jobs.put(id, new WorldJob(id, direct));
+    }
+
+    void cancel(String id)
+    {
+        if (this.phase != Phase.IDLE) return;
+        WorldJob job = this.jobs.get(id);
+        if (job == null) return;
+        if (job.state == WorldJob.State.QUEUED || job.state == WorldJob.State.FAILED) this.jobs.remove(id);
+        else job.cancel();
+        this.error = null;
+    }
+
+    void cancelAll()
+    {
+        for (WorldJob job : List.copyOf(this.jobs.values())) if (job.pending()) this.cancel(job.id);
+    }
+
+    private void beginSession(MinecraftClient client)
+    {
+        this.owner = client.getServer();
+        this.error = null;
+        if (!this.selections.automatic()) return;
+        for (String id : this.selections.ids()) this.request(id, false);
+        int count = this.pendingCount();
+        if (count > 0 && WorldSelections.warn(count, WorldSelections.headroom()))
+            client.player.sendMessage(WorldSwitchScreen.text("auto_warning", count).copy().formatted(Formatting.RED), false);
     }
 
     private void tick(MinecraftClient client)
     {
-        if (this.phase == Phase.EMPTY) return;
-        try
+        LocalWorld.expireRenderCache();
+        if (this.phase == Phase.LOGOUT || this.phase == Phase.LOGIN || this.phase == Phase.RETURNING)
         {
-            if (this.phase == Phase.LOGOUT || this.phase == Phase.LOGIN || this.phase == Phase.RETURNING)
+            this.advanceLogin(client);
+            return;
+        }
+        if (this.owner != null && (this.owner != client.getServer() || !available(client)))
+        {
+            this.closeAll(client);
+            return;
+        }
+        if (this.owner == null)
+        {
+            if (!available(client) || client.currentScreen instanceof DownloadingTerrainScreen) return;
+            this.beginSession(client);
+        }
+        if (this.phase == Phase.SAVING)
+        {
+            if (this.checkpoint.isDone()) this.finishSave(client, this.checkpoint);
+            else if (this.background != null && !WorldSlot.alive(this.background)) this.failedSwitch(new WorldProtection.Blocked("failed"));
+            return;
+        }
+        this.handleShortcut(client);
+        if (this.voxy != null)
+        {
+            if (!this.selections.autoVoxy()) LocalWorld.finishTransition();
+            this.voxy.tick(client, this);
+            if (this.voxy.finished()) this.voxy = null;
+        }
+        if (this.jobs.isEmpty()) return;
+        this.pollServers(client);
+        // Avoid starting a new registry load while the user is pointing at a ready world.
+        if (client.currentScreen instanceof QuickWorldScreen && this.readyCount() > 0
+            && (this.running == null || this.running.state == WorldJob.State.BACKUP)) return;
+        if (this.running == null)
+        {
+            if (client.currentScreen instanceof DirectSwitchScreen screen)
             {
-                this.handoff(client);
-                return;
+                WorldJob requested = screen.requestedJob();
+                if (requested.state != WorldJob.State.QUEUED) return;
+                this.running = requested;
             }
-            if (this.owner != client.getServer() || !available(client))
+            else this.running = this.jobs.values().stream().filter(job -> job.state == WorldJob.State.QUEUED).findFirst().orElse(null);
+            if (this.running != null && (busy() || client.getOverlay() != null))
             {
-                this.closeAll(client);
+                if (this.running.direct) this.fail(this.running, new WorldProtection.Blocked("busy"));
+                else this.running = null;
                 return;
-            }
-            switch (this.phase)
-            {
-                case BACKUP ->
-                {
-                    if (this.preparing.isDone()) this.start(client);
-                }
-                case PRELOADING, READY ->
-                {
-                    if (!WorldSlot.alive(this.background)) throw new WorldProtection.Blocked("failed");
-                    if (this.phase == Phase.PRELOADING && this.background.isLoading())
-                    {
-                        WorldSlot.of(this.background).checkStorage();
-                        this.phase = Phase.READY;
-                        client.player.sendMessage(WorldSwitchScreen.text("ready", this.targetName), true);
-                    }
-                }
-                case SAVING ->
-                {
-                    if (!WorldSlot.alive(this.background)) throw new WorldProtection.Blocked("failed");
-                    if (this.checkpoint.isDone()) this.leave(client);
-                }
-                case CLOSING ->
-                {
-                    if (this.background.isStopping()) this.reset();
-                }
             }
         }
-        catch (Exception failure)
+        WorldJob job = this.running;
+        if (job == null || job.state == WorldJob.State.STOPPING) return;
+        try
         {
-            if (this.phase == Phase.LOGOUT || this.phase == Phase.LOGIN || this.phase == Phase.RETURNING) this.restore(client, failure);
-            else this.fail(failure);
+            if (job.direct && !(client.currentScreen instanceof WorldSwitchScreen)) job.cancel();
+            if (job.state == WorldJob.State.QUEUED) job.start(this.owner, client.getLevelStorage());
+            if (!job.direct && WorldSelections.headroom() < (160L << 20))
+            {
+                if (++this.lowMemoryTicks >= 20) throw new WorldProtection.Blocked("memory");
+            }
+            else this.lowMemoryTicks = 0;
+            job.advance(client, this);
+        }
+        catch (Exception failure) { this.fail(job, failure); }
+    }
+
+    private void pollServers(MinecraftClient client)
+    {
+        var iterator = this.jobs.values().iterator();
+        while (iterator.hasNext())
+        {
+            WorldJob job = iterator.next();
+            if (job.state == WorldJob.State.STOPPING)
+            {
+                if (!job.drained()) continue;
+                if (job == this.running) this.running = null;
+                if (job.error == null) iterator.remove();
+                else job.state = WorldJob.State.FAILED;
+                continue;
+            }
+            if (job.server == null || job.state == WorldJob.State.FAILED) continue;
+            try
+            {
+                boolean warming = job.state == WorldJob.State.TERRAIN;
+                job.checkServer(warming && !(client.currentScreen instanceof DirectSwitchScreen)
+                    && this.selections.primeSpawn(job.id, this.jobs.size(), WorldSelections.headroom()));
+                if (warming && job.state == WorldJob.State.READY)
+                {
+                    if (job == this.running) this.running = null;
+                    client.player.sendMessage(WorldSwitchScreen.text("ready", job.id), true);
+                }
+            }
+            catch (Exception failure) { this.fail(job, failure); }
         }
     }
 
-    private void start(MinecraftClient client) throws Exception
+    void swap(MinecraftClient client, String id)
     {
-        this.pending = null;
-        var completed = this.preparing;
-        this.preparing = null;
-        try (WorldProtection.Target target = completed.join())
+        WorldJob job = this.jobs.get(id);
+        if (!this.canSwitch() || job == null || job.state != WorldJob.State.READY) return;
+        try
         {
             checkClient(client);
-            if (this.preload)
+            IntegratedServer destination = job.server;
+            this.background = destination;
+            this.saveBeforeLeaving(client, destination);
+        }
+        catch (Exception failure) { this.failedSwitch(failure); }
+    }
+
+    void open(MinecraftClient client, WorldProtection.Target target) throws Exception
+    {
+        checkClient(client);
+        this.saveBeforeLeaving(client, null);
+        this.coldTarget = target;
+        this.jobs.remove(this.running.id);
+        this.running = null;
+    }
+
+    private void saveBeforeLeaving(MinecraftClient client, IntegratedServer destination) throws Exception
+    {
+        IntegratedServer source = this.owner;
+        if (source != client.getServer()) throw new WorldProtection.Blocked("local");
+        this.error = null;
+        this.phase = Phase.SAVING;
+        this.selectionScreen = client.currentScreen;
+        this.selectedAt = Util.getMeasuringTimeMs();
+        if (this.selectionScreen instanceof DirectSwitchScreen direct && direct.wasReady())
+            this.selectedAt = direct.openedAt();
+        var storage = client.getLevelStorage();
+        int viewDistance = Math.max(2, client.options.getViewDistance().getValue());
+        CompletableFuture<List<String>> target = destination == null ? CompletableFuture.completedFuture(null) :
+            task(destination, () ->
             {
-                WorldProtection.checkHeap();
-                this.background = LocalWorld.preload(client, this.owner, target);
-                this.phase = Phase.PRELOADING;
-            }
-            else
+                WorldProtection.checkStandby(destination);
+                // Keep the client's render distance stable across login. The landing ticket
+                // controls the standby footprint independently of the player's packet radius.
+                WorldSlot.of(destination).prepareStream(destination, viewDistance);
+                return List.copyOf(destination.getSaveProperties().getDataConfiguration().dataPacks().getEnabled());
+            });
+        // The BBS network barrier orders source writes. The dormant destination is independent.
+        WorldSlot slot = WorldSlot.of(source);
+        var hold = this.selectionScreen instanceof DirectSwitchScreen ? slot.holdForSwitch(source) : null;
+        var barrier = this.afterFilmPackets(source);
+        if (destination != null) barrier = CompletableFuture.allOf(barrier, hold != null ? hold : slot.afterPause());
+        CompletableFuture<List<String>> origin = barrier.thenCompose(ignored -> task(source, () ->
+        {
+            if (hold != null && !slot.ownsHold(hold)) throw new WorldProtection.Blocked("local");
+            if (destination == null)
             {
-                this.reset();
-                LocalWorld.load(client, target);
+                WorldProtection.checkpoint(source, storage, null);
+                return null;
             }
+            WorldProtection.compatible(source);
+            long start = Util.getMeasuringTimeMs();
+            boolean reused = WorldProtection.hotCheckpoint(source, storage);
+            LOG.info("Source checkpoint {} in {} ms", reused ? "verified from pause" : "saved", Util.getMeasuringTimeMs() - start);
+            return List.copyOf(source.getSaveProperties().getDataConfiguration().dataPacks().getEnabled());
+        }));
+        CompletableFuture<Void> saving = origin.thenAcceptBoth(target, (activePacks, standbyPacks) ->
+        {
+            if (standbyPacks != null && !standbyPacks.equals(activePacks))
+                throw new CompletionException(new WorldProtection.Blocked("packs"));
+        });
+        this.checkpoint = saving;
+        // Run in the next client task drain, without an extra wait for the next 20 Hz tick.
+        saving.whenComplete((ignored, error) -> client.send(() -> this.finishSave(client, saving)));
+    }
+
+    private void finishSave(MinecraftClient client, CompletableFuture<Void> saving)
+    {
+        if (this.phase != Phase.SAVING || this.checkpoint != saving) return;
+        try { this.leave(client); }
+        catch (Exception failure)
+        {
+            if (this.phase == Phase.LOGOUT) this.restore(client, failure);
+            else this.failedSwitch(failure);
         }
     }
 
@@ -234,13 +538,47 @@ public final class WorldSwitcher implements ClientModInitializer
         this.checkpoint.join();
         this.checkpoint = null;
         checkClient(client);
+        if (this.owner != client.getServer() || this.selectionScreen != client.currentScreen) throw new WorldProtection.Blocked("local");
+        if (this.selectionScreen instanceof DirectSwitchScreen && (!client.isWindowFocused() || !client.player.isAlive()
+            || client.player.isSleeping() || client.getOverlay() != null)) throw new WorldProtection.Blocked("local");
+        WorldSlot.of(this.owner).checkStorage();
+        if (this.coldTarget != null)
+        {
+            try (WorldProtection.Target target = this.coldTarget)
+            {
+                this.coldTarget = null;
+                this.closeAll(client);
+                LocalWorld.load(client, target);
+            }
+            return;
+        }
+        if (!WorldSlot.alive(this.background)) throw new WorldProtection.Blocked("failed");
         WorldSlot slot = WorldSlot.of(this.owner);
+        // A late write can invalidate the source while the independent target check completes.
+        if (slot.pausedSave == null) throw new WorldProtection.Blocked("save");
+        WorldSlot.of(this.background).checkStorage();
+        slot.radius(WorldSelections.radius(client.options.getViewDistance().getValue(), WorldSelections.headroom()));
         slot.address = client.getNetworkHandler().getConnection().getAddress();
         if (slot.address == null) throw new WorldProtection.Blocked("failed");
         this.phase = Phase.LOGOUT;
-        this.deadline = Util.getMeasuringTimeMs() + 30000;
-        slot.beginLogout();
+        this.voxy = null;
+        this.logoutAt = Util.getMeasuringTimeMs();
+        this.deadline = this.logoutAt + 30000;
+        var loggedOut = slot.beginLogout(WorldSelections.retainSpawn(this.jobs.size(), WorldSelections.headroom()));
+        IntegratedServer source = this.owner;
         LocalWorld.disconnect(client, true);
+        // disconnect() clears pending client tasks, so bind the completion only afterwards.
+        if (slot.loggedOut()) this.advanceLogin(client);
+        else loggedOut.thenRun(() -> client.send(() ->
+        {
+            if (this.phase == Phase.LOGOUT && this.owner == source) this.advanceLogin(client);
+        }));
+    }
+
+    private void advanceLogin(MinecraftClient client)
+    {
+        try { this.handoff(client); }
+        catch (Exception failure) { this.restore(client, failure); }
     }
 
     private void handoff(MinecraftClient client) throws Exception
@@ -256,28 +594,45 @@ public final class WorldSwitcher implements ClientModInitializer
             WorldSlot.of(this.owner).checkStorage();
             WorldSlot.of(this.background).checkStorage();
             this.owner.getThread().setPriority(Thread.NORM_PRIORITY - 1);
-            this.login = LocalWorld.join(client, this.background);
+            this.loginAt = Util.getMeasuringTimeMs();
+            this.login = LocalWorld.join(client, this.background, false);
             this.phase = Phase.LOGIN;
+            ClientConnection expected = this.login;
+            WorldSlot.of(this.background).onLanding(() -> client.send(() ->
+            {
+                if (this.phase == Phase.LOGIN && this.login == expected) this.advanceLogin(client);
+            }));
             return;
         }
         if (client.getServer() != destination || !this.login.isOpen()) throw new WorldProtection.Blocked("failed");
         if (client.world == null || client.player == null) return;
         if (client.getNetworkHandler().getConnection() != this.login) throw new WorldProtection.Blocked("failed");
         WorldSlot slot = WorldSlot.of(destination);
+        if (!slot.arrivalReady()) ArrivalScreen.checkLanding(client);
+        if (!slot.arrivalReady()) return;
         if (!returning) slot.checkStorage();
         slot.entered();
+        this.voxy = slot.viewDeferred() ? new VoxyHandoff(destination, client.world) : null;
         if (returning)
         {
             client.player.sendMessage(WorldSwitchScreen.text("returned"), false);
-            this.reset();
+            this.endSwitch();
             return;
         }
         IntegratedServer previous = this.owner;
         this.owner = this.background;
-        this.background = previous;
-        this.targetName = WorldProtection.id(previous);
-        this.login = null;
-        this.phase = Phase.READY;
+        long now = Util.getMeasuringTimeMs();
+        slot.logArrival(this.loginAt, now);
+        this.firstFrameFrom = this.selectedAt;
+        if (this.selectionScreen instanceof DirectSwitchScreen direct)
+            LOG.info("World shortcut to {} in {} ms (already ready {})", WorldProtection.id(this.owner), now - direct.openedAt(), direct.wasReady());
+        LOG.info("Hot switch {} -> {} in {} ms (checks {} ms, logout {} ms, login and terrain {} ms)",
+            WorldProtection.id(previous), WorldProtection.id(this.owner), now - this.selectedAt,
+            this.logoutAt - this.selectedAt, this.loginAt - this.logoutAt, now - this.loginAt);
+        this.jobs.remove(WorldProtection.id(this.owner));
+        WorldJob parked = WorldJob.returning(previous);
+        this.jobs.put(parked.id, parked);
+        this.endSwitch();
     }
 
     private void restore(MinecraftClient client, Exception failure)
@@ -285,6 +640,7 @@ public final class WorldSwitcher implements ClientModInitializer
         LOG.error("World handoff failed. Returning to the last checkpoint", failure);
         if (this.login != null) this.login.disconnect(Text.translatable("disconnect.genericReason", failure.getMessage()));
         LocalWorld.clearLogin(client);
+        if (this.background != null) this.jobs.remove(WorldProtection.id(this.background));
         stop(this.background);
         try
         {
@@ -295,7 +651,7 @@ public final class WorldSwitcher implements ClientModInitializer
                 this.background = null;
                 this.phase = Phase.RETURNING;
                 this.deadline = Util.getMeasuringTimeMs() + 30000;
-                this.login = LocalWorld.join(client, this.owner);
+                this.login = LocalWorld.join(client, this.owner, true);
                 return;
             }
         }
@@ -303,9 +659,8 @@ public final class WorldSwitcher implements ClientModInitializer
         {
             LOG.error("Could not reconnect to the previous world", recovery);
         }
-        this.finish(client, this.owner);
+        this.closeAll(client);
         client.setScreen(new TitleScreen());
-        this.reset();
         this.error = WorldSwitchScreen.text("failed");
     }
 
@@ -322,64 +677,64 @@ public final class WorldSwitcher implements ClientModInitializer
         return WorldSwitchScreen.text(cause instanceof IOException ? "io" : "failed");
     }
 
-    private void fail(Exception failure)
+    private void fail(WorldJob job, Exception failure)
     {
-        this.pending = null;
-        this.checkpoint = null;
         Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
-        LOG.warn("World operation stopped during {} for {}", this.phase, this.targetName, cause);
-        this.error = failureMessage(cause);
-        if (this.background == null) this.reset();
-        else if ((this.phase == Phase.READY || this.phase == Phase.SAVING) && WorldSlot.alive(this.background)) this.phase = Phase.READY;
-        else
-        {
-            this.phase = Phase.CLOSING;
-            stop(this.background);
-        }
+        LOG.warn("World operation stopped during {} for {}", job.state, job.id, cause);
+        this.error = job.error = failureMessage(cause);
+        job.cancel();
     }
 
-    void release()
-    {
-        if (this.phase != Phase.READY && this.phase != Phase.PRELOADING) return;
-        this.error = null;
-        this.phase = Phase.CLOSING;
-        stop(this.background);
-    }
-
-    private static void stop(IntegratedServer server)
+    static void stop(IntegratedServer server)
     {
         if (WorldSlot.alive(server)) server.execute(() -> server.stop(false));
     }
 
-    private void closeAll(MinecraftClient client)
+    private void failedSwitch(Exception failure)
     {
-        if (this.preparing != null) this.preparing.thenAccept(target ->
+        LOG.warn("Stopped before disconnecting the current world", failure);
+        this.error = failureMessage(failure instanceof CompletionException ? failure.getCause() : failure);
+        MinecraftClient client = MinecraftClient.getInstance();
+        if ((client.currentScreen instanceof QuickWorldScreen || client.currentScreen instanceof DirectSwitchScreen) && client.player != null)
+            client.player.sendMessage(this.error, true);
+        boolean direct = client.currentScreen instanceof DirectSwitchScreen;
+        this.endSwitch();
+        if (direct) client.setScreen(null);
+    }
+
+    private void endSwitch()
+    {
+        if (this.owner != null) WorldSlot.of(this.owner).releaseHold();
+        this.selectionScreen = null;
+        if (this.voxy == null || !this.selections.autoVoxy()) LocalWorld.finishTransition();
+        if (this.coldTarget != null)
         {
-            try { target.close(); }
-            catch (IOException error) { LOG.error("Could not close pending session", error); }
-        });
-        // Close dormant worlds before vanilla shuts down the shared I/O executors.
-        this.finish(client, this.background);
-        this.finish(client, this.owner);
-        this.reset();
-    }
-
-    private void finish(MinecraftClient client, IntegratedServer server)
-    {
-        if (server == null || (server == client.getServer() && client.world != null)) return;
-        stop(server);
-        client.runTasks(server::isStopping);
-    }
-
-    private void reset()
-    {
-        this.phase = Phase.EMPTY;
-        this.pending = null;
-        this.targetName = "";
-        this.preparing = null;
+            try { this.coldTarget.close(); }
+            catch (IOException error) { LOG.error("Could not unlock destination", error); }
+            this.coldTarget = null;
+        }
+        this.phase = Phase.IDLE;
         this.checkpoint = null;
         this.login = null;
-        this.owner = null;
         this.background = null;
+    }
+
+    private void closeAll(MinecraftClient client)
+    {
+        if (this.owner != null) WorldSlot.of(this.owner).releaseHold();
+        this.voxy = null;
+        this.firstFrameFrom = 0;
+        this.lastFrame = 0;
+        if (this.pending != null) this.pending.received().cancel(false);
+        for (WorldJob job : this.jobs.values()) job.onDisconnect(client);
+        this.jobs.clear();
+        if (this.owner != null && (this.owner != client.getServer() || client.world == null))
+        {
+            stop(this.owner);
+            client.runTasks(this.owner::isStopping);
+        }
+        this.owner = null;
+        this.running = null;
+        this.endSwitch();
     }
 }

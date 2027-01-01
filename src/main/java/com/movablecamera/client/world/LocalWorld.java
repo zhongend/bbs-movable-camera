@@ -3,7 +3,6 @@ package com.movablecamera.client.world;
 import com.mojang.serialization.Lifecycle;
 import com.movablecamera.client.world.mixin.ClientAccess;
 import com.movablecamera.client.world.mixin.ServerAccess;
-import com.movablecamera.client.world.mixin.ServerLoaderAccess;
 import net.minecraft.block.entity.SkullBlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.QuickPlayLogger;
@@ -15,35 +14,118 @@ import net.minecraft.network.ClientConnection;
 import net.minecraft.network.NetworkState;
 import net.minecraft.network.packet.c2s.handshake.HandshakeC2SPacket;
 import net.minecraft.network.packet.c2s.login.LoginHelloC2SPacket;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.registry.RegistryKeys;
+import net.minecraft.registry.RegistryOps;
 import net.minecraft.resource.DataConfiguration;
 import net.minecraft.resource.ResourcePackManager;
 import net.minecraft.resource.VanillaDataPackProvider;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.SaveLoader;
+import net.minecraft.server.SaveLoading;
 import net.minecraft.server.WorldGenerationProgressLogger;
+import net.minecraft.server.command.CommandManager;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.text.Text;
 import net.minecraft.util.ApiServices;
+import net.minecraft.util.Util;
 import net.minecraft.util.WorldSavePath;
+import net.minecraft.world.SaveProperties;
 import net.minecraft.world.level.storage.LevelStorage;
 
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Boundaries between vanilla world loading, server ownership and the in-memory login channel. */
 public final class LocalWorld
 {
+    private static boolean detaching;
+    private static Runnable pendingRenderCleanup;
+    private static long cacheDeadline;
+
+    public static boolean detaching()
+    {
+        return detaching;
+    }
+
+    /** Voxy keeps reusable GPU allocations in a process-wide free list. Only defer
+     * clearing that free list, never shutdown of a session, its database or its workers. */
+    public static void clearRenderCache(Runnable cleanup)
+    {
+        if (detaching && pendingRenderCleanup == null)
+        {
+            // A stable arrival can take these buffers from Voxy's own free list. A stalled
+            // or cancelled recovery must not reserve GPU memory indefinitely.
+            pendingRenderCleanup = cleanup;
+            cacheDeadline = Util.getMeasuringTimeMs() + 10000;
+        }
+        else cleanup.run();
+    }
+
+    static void expireRenderCache()
+    {
+        if (pendingRenderCleanup != null && Util.getMeasuringTimeMs() >= cacheDeadline) finishTransition();
+    }
+
+    static void finishTransition()
+    {
+        Runnable cleanup = pendingRenderCleanup;
+        pendingRenderCleanup = null;
+        if (cleanup == null) return;
+        // An optional renderer cleanup cannot roll back an already committed player login.
+        try { cleanup.run(); }
+        catch (RuntimeException error) { WorldSwitcher.LOG.warn("Failed to release unused render buffers", error); }
+    }
+
     public interface ReservedLoader
     {
         void movablecamera$reserve(LevelStorage.Session session);
     }
 
-    static IntegratedServer preload(MinecraftClient client, IntegratedServer owner, WorldProtection.Target target) throws Exception
+    /** Vanilla's synchronous loader pumps the client event loop until completion. Spread the
+     * apply tasks over frames instead, retaining ownership even when disconnect clears client tasks. */
+    static final class Loading
     {
-        WorldProtection.compatible(owner);
-        LevelStorage.Session session = target.session;
-        ResourcePackManager packs = VanillaDataPackProvider.createManager(session);
+        final ResourcePackManager packs;
+        final CompletableFuture<SaveLoader> data;
+        private final ConcurrentLinkedQueue<Runnable> apply = new ConcurrentLinkedQueue<>();
+
+        Loading(IntegratedServer owner, LevelStorage.Session session) throws Exception
+        {
+            WorldProtection.compatible(owner);
+            this.packs = VanillaDataPackProvider.createManager(session);
+            DataConfiguration saved = checkPacks(owner, session, this.packs);
+            var config = new SaveLoading.ServerConfig(new SaveLoading.DataPacks(this.packs, saved, false, false),
+                CommandManager.RegistrationEnvironment.INTEGRATED, 2);
+            this.data = SaveLoading.<SaveProperties, SaveLoader>load(config, context ->
+            {
+                var ops = RegistryOps.of(NbtOps.INSTANCE, context.worldGenRegistryManager());
+                var dimensions = context.dimensionsRegistryManager().get(RegistryKeys.DIMENSION);
+                var level = session.readLevelProperties(ops, context.dataConfiguration(), dimensions,
+                    context.worldGenRegistryManager().getRegistryLifecycle());
+                if (level == null) throw new IllegalStateException("Missing world data");
+                return new SaveLoading.LoadContext<>(level.getFirst(), level.getSecond().toDynamicRegistryManager());
+            }, SaveLoader::new, Util.getMainWorkerExecutor(), this.apply::add);
+        }
+
+        boolean pump()
+        {
+            long end = System.nanoTime() + 4000000L;
+            Runnable task;
+            while ((task = this.apply.poll()) != null)
+            {
+                task.run();
+                if (System.nanoTime() >= end) break;
+            }
+            return this.data.isDone();
+        }
+    }
+
+    private static DataConfiguration checkPacks(IntegratedServer owner, LevelStorage.Session session, ResourcePackManager packs) throws Exception
+    {
         DataConfiguration saved = session.getDataPackSettings();
         if (saved == null || Files.exists(session.getDirectory(WorldSavePath.ROOT).resolve("resources.zip")))
         {
@@ -59,8 +141,13 @@ public final class LocalWorld
         {
             throw new WorldProtection.Blocked("packs");
         }
-        ServerLoaderAccess loader = (ServerLoaderAccess) client.createIntegratedServerLoader();
-        SaveLoader data = loader.movablecamera$load(session, false, packs);
+        return saved;
+    }
+
+    static IntegratedServer preload(MinecraftClient client, WorldProtection.Target target, Loading loading, int radius) throws Exception
+    {
+        LevelStorage.Session session = target.session;
+        SaveLoader data = loading.data.join();
         try
         {
             if (data.saveProperties().getLifecycle() != Lifecycle.stable()
@@ -70,7 +157,7 @@ public final class LocalWorld
             {
                 thread.setName("Movable Camera - " + session.getDirectoryName());
                 thread.setPriority(Thread.NORM_PRIORITY - 1);
-                IntegratedServer standby = new IntegratedServer(thread, client, session, packs, data, services, WorldGenerationProgressLogger::new)
+                IntegratedServer standby = new IntegratedServer(thread, client, session, loading.packs, data, services, WorldGenerationProgressLogger::new)
                 {
                     @Override
                     public void shutdown()
@@ -90,6 +177,7 @@ public final class LocalWorld
                 };
                 WorldSlot slot = WorldSlot.of(standby);
                 slot.suspend();
+                slot.radius(radius);
                 slot.backup = target.backup;
                 return standby;
             });
@@ -106,9 +194,20 @@ public final class LocalWorld
     static void disconnect(MinecraftClient client, boolean retain)
     {
         client.world.disconnect();
-        // Vanilla waits for a bound server's thread to terminate. A retained server stays alive.
-        if (retain) ((ClientAccess) client).movablecamera$server(null);
-        client.disconnect(new MessageScreen(Text.translatable("menu.savingLevel")));
+        if (!retain)
+        {
+            client.disconnect(new MessageScreen(Text.translatable("menu.savingLevel")));
+            return;
+        }
+        // Detach the server so vanilla does not join its thread. Use the full disconnect()
+        // entry point so client mods close the old world's storage before picking a new base path.
+        IntegratedServer source = client.getServer();
+        // Let the old server remove and save the host while the client tears down its renderer.
+        source.execute(() -> WorldSlot.of(source).pumpLogout(source));
+        ((ClientAccess) client).movablecamera$server(null);
+        detaching = true;
+        try { client.disconnect(); }
+        finally { detaching = false; }
     }
 
     static void clearLogin(MinecraftClient client)
@@ -119,7 +218,8 @@ public final class LocalWorld
         access.movablecamera$connection(null);
         access.movablecamera$server(null);
         access.movablecamera$running(false);
-        client.disconnect(new MessageScreen(WorldSwitchScreen.text("returning")));
+        client.disconnect();
+        client.setScreen(new MessageScreen(WorldSwitchScreen.text("returning")));
     }
 
     static void load(MinecraftClient client, WorldProtection.Target target) throws Exception
@@ -134,7 +234,7 @@ public final class LocalWorld
         target.transfer();
     }
 
-    static ClientConnection join(MinecraftClient client, IntegratedServer server)
+    static ClientConnection join(MinecraftClient client, IntegratedServer server, boolean returning)
     {
         WorldSlot slot = WorldSlot.of(server);
         ClientAccess access = (ClientAccess) client;
@@ -151,7 +251,7 @@ public final class LocalWorld
             access.movablecamera$running(true);
             access.movablecamera$connection(connection);
             WorldSlot.selectFilms(server);
-            slot.beginLogin();
+            slot.beginLogin(returning);
             connection.send(new HandshakeC2SPacket(slot.address.toString(), 0, NetworkState.LOGIN));
             connection.send(new LoginHelloC2SPacket(client.getSession().getUsername(), Optional.ofNullable(client.getSession().getUuidOrNull())));
             return connection;

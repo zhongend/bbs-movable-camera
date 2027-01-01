@@ -1,8 +1,10 @@
 package com.movablecamera.client.world;
 
 import com.mojang.serialization.Lifecycle;
+import com.movablecamera.client.world.WorldBackup.Stamp;
 import com.movablecamera.client.world.mixin.LevelPropertiesAccess;
 import com.movablecamera.client.world.mixin.ServerAccess;
+import com.movablecamera.client.world.mixin.SessionAccess;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.NbtIo;
@@ -23,11 +25,23 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
+import java.util.function.IntConsumer;
 import java.util.zip.GZIPInputStream;
 
 final class WorldProtection
 {
-    record Entry(String id, String name, long played, String issue) {}
+    record Entry(String id, String name, long played, String issue, byte[] icon) {}
+
+    /** A verified forced save is reusable only within this server's uninterrupted pause. */
+    record PausedSave(int tick, NbtCompound player, Stamp levelFile, Stamp playerFile)
+    {
+        boolean matches(int currentTick, NbtCompound current, Path root, Path file) throws IOException
+        {
+            return this.tick == currentTick && this.player.equals(current)
+                && this.levelFile.equals(Stamp.read(root.resolve("level.dat"))) && this.playerFile.equals(Stamp.read(file));
+        }
+    }
 
     static final class Blocked extends IOException
     {
@@ -58,7 +72,7 @@ final class WorldProtection
     }
 
     /** Vanilla loadSummaries can rename a damaged level.dat. The picker is strictly read-only. */
-    static List<Entry> list(LevelStorage storage, Path current) throws Exception
+    static List<Entry> list(LevelStorage storage, Path current, Set<String> owned) throws Exception
     {
         List<Entry> entries = new ArrayList<>();
         for (LevelStorage.LevelSave save : storage.getLevelList())
@@ -68,17 +82,33 @@ final class WorldProtection
             {
                 Path path = WorldBackup.resolve(storage.getSavesDirectory(), id);
                 if (Files.isSameFile(current, path)) continue;
-                if (SessionLock.isLocked(path)) throw new Blocked("locked");
+                if (!owned.contains(id) && SessionLock.isLocked(path)) throw new Blocked("locked");
                 NbtCompound data = level(path);
-                entries.add(new Entry(id, data.getString("LevelName"), data.getLong("LastPlayed"), null));
+                entries.add(new Entry(id, data.getString("LevelName"), data.getLong("LastPlayed"), null, icon(path)));
             }
             catch (Exception e)
             {
-                entries.add(new Entry(id, id, 0, e instanceof Blocked ? e.getMessage() : "invalid"));
+                entries.add(new Entry(id, id, 0, e instanceof Blocked ? e.getMessage() : "invalid", null));
             }
         }
         entries.sort(Comparator.comparingLong(Entry::played).reversed().thenComparing(Entry::id));
         return entries;
+    }
+
+    static byte[] icon(Path world)
+    {
+        Path path = world.resolve("icon.png");
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
+        {
+            byte[] bytes = input.readNBytes(262145);
+            if (bytes.length < 33 || bytes.length > 262144) return null;
+            var header = java.nio.ByteBuffer.wrap(bytes);
+            if (header.getLong() != 0x89504E470D0A1A0AL || header.getInt(12) != 0x49484452
+                || header.getInt(16) != 64 || header.getInt(20) != 64) return null;
+            return bytes;
+        }
+        catch (IOException ignored) { return null; }
     }
 
     static String id(IntegratedServer server)
@@ -89,6 +119,16 @@ final class WorldProtection
     static Path root(IntegratedServer server)
     {
         return server.getSavePath(WorldSavePath.ROOT).toAbsolutePath().normalize();
+    }
+
+    static NbtCompound landingPlayer(IntegratedServer server) throws IOException
+    {
+        NbtCompound player = server.getSaveProperties().getPlayerData();
+        if (player != null) return player;
+        var host = server.getHostProfile();
+        if (host == null || host.getId() == null) return null;
+        Path file = root(server).resolve("playerdata").resolve(host.getId() + ".dat");
+        return Files.notExists(file, LinkOption.NOFOLLOW_LINKS) ? null : read(file);
     }
 
     private static void validate(LevelStorage.Session session, Path path) throws IOException
@@ -102,6 +142,22 @@ final class WorldProtection
         }
     }
 
+    private static void checkLock(IntegratedServer server)
+    {
+        var session = ((ServerAccess) server).movablecamera$session();
+        ((SessionAccess) session).movablecamera$checkLock();
+    }
+
+    static PausedSave verifyPause(IntegratedServer server, long started) throws IOException
+    {
+        Path path = root(server);
+        WorldBackup.checkSpace(path);
+        // This session was fully validated when it acquired its backup. Check its lock
+        // directly; verifySave already parses the new level.dat and verifies the player.
+        checkLock(server);
+        return verifySave(server, path, started);
+    }
+
     static void checkActive(IntegratedServer server) throws Blocked
     {
         if (!WorldSlot.alive(server) || server.isRemote() || server.getCurrentPlayerCount() != 1
@@ -110,34 +166,83 @@ final class WorldProtection
         WorldSlot.of(server).checkStorage();
     }
 
-    /** saveAll's boolean is not an I/O acknowledgement. LevelStorage logs and swallows write errors. */
-    static void checkpoint(IntegratedServer server, LevelStorage storage, boolean backup) throws IOException
+    private static Path playerFile(IntegratedServer server, Path root)
     {
-        checkActive(server);
-        Path path = WorldBackup.resolve(storage.getSavesDirectory(), id(server));
-        validate(((ServerAccess) server).movablecamera$session(), path);
-        WorldBackup.checkSpace(path);
-        long start = Util.getEpochTimeMs();
-        if (!server.saveAll(true, true, true)) throw new Blocked("save");
+        String uuid = server.getPlayerManager().getPlayerList().get(0).getUuidAsString();
+        return root.resolve("playerdata").resolve(uuid + ".dat");
+    }
+
+    /** saveAll's boolean is not an I/O acknowledgement. LevelStorage logs and swallows write errors. */
+    private static PausedSave verifySave(IntegratedServer server, Path path, long start) throws IOException
+    {
         WorldSlot.of(server).checkStorage();
+        Path file = playerFile(server, path);
+        Stamp levelStamp = Stamp.read(path.resolve("level.dat"));
+        Stamp playerStamp = Stamp.read(file);
         NbtCompound player = server.getPlayerManager().getUserData();
         NbtCompound saved = level(path);
         if (player == null || player.isEmpty() || saved.getLong("LastPlayed") < start || !player.equals(saved.get("Player")))
         {
             throw new Blocked("save");
         }
-        String uuid = server.getPlayerManager().getPlayerList().get(0).getUuidAsString();
-        NbtCompound file = read(path.resolve("playerdata").resolve(uuid + ".dat"));
-        if (!file.getUuid("UUID").equals(player.getUuid("UUID")) || !file.getList("Inventory", 10).equals(player.getList("Inventory", 10)))
+        NbtCompound disk = read(file);
+        if (!disk.getUuid("UUID").equals(player.getUuid("UUID")) || !disk.getList("Inventory", 10).equals(player.getList("Inventory", 10)))
         {
             throw new Blocked("save");
         }
+        return new PausedSave(server.getTicks(), player.copy(), levelStamp, playerStamp);
+    }
+
+    static boolean hotCheckpoint(IntegratedServer server, LevelStorage storage) throws IOException
+    {
+        checkActive(server);
         WorldSlot slot = WorldSlot.of(server);
-        if (backup || slot.backup == null || !Files.isRegularFile(slot.backup, LinkOption.NOFOLLOW_LINKS))
+        PausedSave proof = slot.pausedSave;
+        Path path = root(server);
+        if (!WorldBackup.available(slot.backup)) throw new Blocked("save");
+        if (proof != null)
         {
-            slot.backup = WorldBackup.create(path, storage.getBackupsDirectory());
+            checkLock(server);
+            NbtCompound now = server.getPlayerManager().getPlayerList().get(0).writeNbt(new NbtCompound());
+            if (proof.matches(server.getTicks(), now, path, playerFile(server, path)) && proof == slot.pausedSave)
+                return true;
+        }
+        saveChecked(server, storage, null);
+        return false;
+    }
+
+    static void checkpoint(IntegratedServer server, LevelStorage storage, WorldBackup.Stage seed) throws IOException
+    {
+        checkActive(server);
+        saveChecked(server, storage, seed);
+    }
+
+    private static void saveChecked(IntegratedServer server, LevelStorage storage, WorldBackup.Stage seed) throws IOException
+    {
+        WorldSlot slot = WorldSlot.of(server);
+        Path path = WorldBackup.resolve(storage.getSavesDirectory(), id(server));
+        var session = ((ServerAccess) server).movablecamera$session();
+        // A parked world already passed the full summary check before becoming READY.
+        // Reuse only that metadata check while the exact level file is still present.
+        if (seed == null && slot.standbyFile != null && slot.standbyFile.equals(Stamp.read(path.resolve("level.dat"))))
+        {
+            checkLock(server);
+            if (!Files.isSameFile(path, session.getDirectory(WorldSavePath.ROOT))) throw new Blocked("invalid");
+            level(path);
+        }
+        else validate(session, path);
+        WorldBackup.checkSpace(path);
+        long start = Util.getEpochTimeMs();
+        if (!server.saveAll(true, true, true)) throw new Blocked("save");
+        PausedSave proof = verifySave(server, path, start);
+        if (seed != null)
+        {
+            slot.backup = seed.publish();
             WorldSwitcher.LOG.info("Protected {} in {}", path, slot.backup);
         }
+        slot.checkStorage();
+        if (!WorldBackup.available(slot.backup)) throw new Blocked("save");
+        slot.pausedSave = proof;
     }
 
     static void compatible(IntegratedServer server) throws IOException
@@ -153,9 +258,7 @@ final class WorldProtection
 
     static void checkHeap() throws Blocked
     {
-        Runtime vm = Runtime.getRuntime();
-        long headroom = vm.maxMemory() - (vm.totalMemory() - vm.freeMemory());
-        if (headroom < (256L << 20)) throw new Blocked("memory");
+        if (WorldSelections.headroom() < (512L << 20)) throw new Blocked("memory");
     }
 
     static void checkStandby(IntegratedServer server) throws IOException
@@ -165,11 +268,22 @@ final class WorldProtection
             throw new Blocked("failed");
         }
         compatible(server);
-        WorldSlot.of(server).checkStorage();
-        Path backup = WorldSlot.of(server).backup;
-        if (backup == null || !Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) throw new Blocked("save");
-        WorldBackup.checkSpace(root(server));
-        validate(((ServerAccess) server).movablecamera$session(), root(server));
+        WorldSlot slot = WorldSlot.of(server);
+        slot.checkStorage();
+        if (!WorldBackup.available(slot.backup) || slot.progress() != 100) throw new Blocked("save");
+        Path path = root(server);
+        WorldBackup.checkSpace(path);
+        Stamp level = Stamp.read(path.resolve("level.dat"));
+        if (slot.standbyFile == null)
+        {
+            validate(((ServerAccess) server).movablecamera$session(), path);
+            slot.standbyFile = level;
+        }
+        else
+        {
+            checkLock(server);
+            if (!slot.standbyFile.equals(level)) throw new Blocked("standby_changed");
+        }
     }
 
     /** Owns the target lock until the vanilla server takes ownership. Never unlock another session. */
@@ -179,7 +293,7 @@ final class WorldProtection
         final Path backup;
         private boolean transferred;
 
-        Target(LevelStorage storage, Path current, String id) throws Exception
+        Target(LevelStorage storage, Path current, String id, IntConsumer progress) throws Exception
         {
             Path path = WorldBackup.resolve(storage.getSavesDirectory(), id);
             if (Files.isSameFile(path, current) || SessionLock.isLocked(path)) throw new Blocked("locked");
@@ -188,7 +302,7 @@ final class WorldProtection
             try
             {
                 validate(this.session, path);
-                this.backup = WorldBackup.create(path, storage.getBackupsDirectory());
+                this.backup = WorldBackup.create(path, storage.getBackupsDirectory(), progress);
                 WorldSwitcher.LOG.info("Protected {} in {}", path, this.backup);
             }
             catch (Throwable error)
