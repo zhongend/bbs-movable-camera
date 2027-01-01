@@ -7,9 +7,13 @@
 	"license": "MIT",
 	"environment": "*",
 	"entrypoints": {
+		"client": ["com.movablecamera.client.world.WorldSwitcher"],
 		"bbs-addon": ["com.movablecamera.MovableCameraAddon"],
 		"bbs-client-addon": ["com.movablecamera.client.MovableCameraClientAddon"]
 	},
+	"mixins": [
+		{ "config": "movablecamera.worlds.mixins.json", "environment": "client" }
+	],
 	"depends": {
 		"fabricloader": ">=0.16.0",
 		"minecraft": "~1.20.1",

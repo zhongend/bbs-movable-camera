@@ -1,0 +1,19 @@
+{
+  "required": true,
+  "package": "com.movablecamera.client.world.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "ActionManagerAccess",
+    "BbsLifecycleMixin",
+    "ClientAccess",
+    "FilmSaveMixin",
+    "IntegratedServerMixin",
+    "LevelPropertiesAccess",
+    "RegionReadMixin",
+    "ReservedSessionMixin",
+    "ServerAccess",
+    "ServerLoaderAccess",
+    "StorageWorkerMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

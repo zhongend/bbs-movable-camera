@@ -94,6 +94,14 @@ tasks.register('jarContractTest', JavaExec) {
 	}
 }
 
+tasks.register('worldProtectionTest', JavaExec) {
+	group = 'verification'
+	description = 'Checks save locks, NBT and verified backups using disposable files only.'
+	dependsOn tasks.named('testClasses')
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'com.movablecamera.client.world.WorldProtectionSelfTest'
+}
+
 tasks.named('check') {
-	dependsOn tasks.named('kernelTest'), tasks.named('uiTest'), tasks.named('jarContractTest')
+	dependsOn tasks.named('kernelTest'), tasks.named('uiTest'), tasks.named('jarContractTest'), tasks.named('worldProtectionTest')
 }

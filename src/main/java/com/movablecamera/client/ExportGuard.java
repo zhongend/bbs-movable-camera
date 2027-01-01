@@ -13,7 +13,7 @@ import java.lang.reflect.Field;
  * overlay of this addon is suppressed from the world pass so the output texture only ever sees
  * the film itself. No frames are trimmed, hidden permanently or delayed.
  */
-final class ExportGuard
+public final class ExportGuard
 {
     private static Field pendingField;
     private static boolean pendingFieldResolved;
@@ -21,7 +21,7 @@ final class ExportGuard
     private ExportGuard()
     {}
 
-    static boolean suppressesEditingOverlays()
+    public static boolean suppressesEditingOverlays()
     {
         if (hasPendingExportAction())
         {
