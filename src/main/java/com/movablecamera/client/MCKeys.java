@@ -391,4 +391,18 @@ public final class MCKeys
     public static final IKey PRECHECK_CHARACTER_MOTION = k("precheck.character.motion");
     public static final IKey PLACE_CONFIRM_SHORT = k("place.confirm.short");
     public static final IKey PLACE_CANCEL_SHORT = k("place.cancel.short");
+
+    /* Layer preset section + right-dock placement panel */
+    public static final IKey SECTION_PRESETS = k("clip.section.presets");
+    public static final IKey PRESET_SEARCH = k("preset.search");
+    public static final IKey PRESET_PLACE_BTN = k("preset.place.btn");
+    public static final IKey PRESET_PLACE_TIP = k("preset.place.tip");
+    public static final IKey PRESET_SAVE_BTN = k("preset.save.btn");
+    public static final IKey PRESET_SAVE_TIP = k("preset.save.tip");
+    public static final IKey PRESET_LIBRARY_BTN = k("preset.library.btn");
+    public static final IKey PRESET_LIBRARY_TIP = k("preset.library.tip");
+    public static final IKey PRESET_LIST_EMPTY = k("preset.list.empty");
+    public static final IKey DOCK_PLACEMENT_TITLE = k("dock.placement.title");
+    public static final IKey PLACE_XYZ_LABEL = k("dock.placement.xyz");
+    public static final IKey DOCK_PLACEMENT_HINT = k("dock.placement.hint");
 }

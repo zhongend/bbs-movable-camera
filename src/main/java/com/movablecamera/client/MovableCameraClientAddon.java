@@ -51,6 +51,9 @@ public class MovableCameraClientAddon implements BBSAddonMod
 
         /* Keep placement safety checks running even when the preview HUD is not being drawn. */
         net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(client -> PlacementStage.tickSafety());
+
+        /* Trajectory samples are cached until a completed film edit transaction invalidates them. */
+        mchorse.bbs_mod.api.client.events.FilmEditEvents.CHANGED.register((film, values, cause) -> CameraTrajectory.invalidate());
     }
 
     @Subscribe

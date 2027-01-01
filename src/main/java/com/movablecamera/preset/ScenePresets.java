@@ -2,6 +2,8 @@ package com.movablecamera.preset;
 
 import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.Rig;
+import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
 import mchorse.bbs_mod.BBSMod;
 import mchorse.bbs_mod.camera.clips.CameraClip;
@@ -47,6 +49,16 @@ public final class ScenePresets
     public static final String REFERENCE_CHARACTER = "character";
     public static final String REFERENCE_LEGACY_REPLAY = "replay";
     public static final String REFERENCE_LEGACY_ENTITY = "entity";
+
+    /**
+     * Time-aware character frame source used by the shared placement transform. Character
+     * binding is resolved ONCE at the start of the camera layer (or of a binding switch) and
+     * converted into a fixed world pose; later character motion never drives an imported camera.
+     */
+    public interface TimedFrameLookup
+    {
+        Rig frame(String entityId, boolean followPitch, float filmTime);
+    }
 
     private ScenePresets()
     {}
@@ -145,7 +157,12 @@ public final class ScenePresets
         Replay baseBound = boundReplay(film, clip);
         int referenceSlot = baseBound == null ? -1 : replays.indexOf(baseBound);
         boolean characterRooted = referenceSlot >= 0;
-        Vec3 root = characterRooted ? replayOrigin(baseBound) : anchorPosition(clip);
+        TimedFrameLookup sourceFrames = filmTimedFrames(film);
+
+        /* v1.6: a saved combination is always an independent camera. Character references are
+         * frozen at the shot start (fixed world anchor), never stored for per-frame following. */
+        Rig pinnedBase = resolveClipBaseAt(clip, sourceFrames, clip.tick.get());
+        Vec3 root = characterRooted ? replayOrigin(baseBound) : new Vec3(pinnedBase.x, pinnedBase.y, pinnedBase.z);
         ListType replayList = new ListType();
 
         for (Replay replay : replays)
@@ -161,18 +178,14 @@ public final class ScenePresets
 
         MapType clipData = (MapType) captureMap(clip, factory).copy();
 
-        if (characterRooted)
-        {
-            clipData.putString("anchor_entity", "");
-            clipData.putInt("anchor_slot", referenceSlot);
-        }
-        else
-        {
-            zeroAnchorPosition(clipData);
-            clipData.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
-            clipData.putString("anchor_entity", "");
-            clipData.putInt("anchor_slot", 0);
-        }
+        writeAnchorPose(clipData, new Rig(
+            pinnedBase.x - root.x, pinnedBase.y - root.y, pinnedBase.z - root.z,
+            pinnedBase.yaw, pinnedBase.pitch, pinnedBase.roll
+        ));
+        clipData.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
+        clipData.putString("anchor_entity", "");
+        clipData.putInt("anchor_slot", 0);
+        clipData.putBool("follow_pitch", false);
 
         if (clipData.has("segments", BaseType.TYPE_LIST))
         {
@@ -188,30 +201,17 @@ public final class ScenePresets
 
                 AnchorSegment source = live.get(i);
                 MapType target = segmentData.get(i).asMap();
-                boolean entityBound = source.mode.get() == MovableCameraClip.ANCHOR_ENTITY
-                    && source.entity.get() != null && !source.entity.get().isEmpty();
+                float start = source.start.get();
+                Rig pinnedSegment = resolveSegmentWorld(clip, source, sourceFrames, clip.tick.get() + start);
 
+                writeSegmentPose(target, new Rig(
+                    pinnedSegment.x - root.x, pinnedSegment.y - root.y, pinnedSegment.z - root.z,
+                    pinnedSegment.yaw, pinnedSegment.pitch, pinnedSegment.roll
+                ));
+                target.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
                 target.putString("entity", "");
-
-                if (entityBound)
-                {
-                    Replay replay = film.replays.getById(source.entity.get());
-                    int slot = replay == null ? -1 : replays.indexOf(replay);
-
-                    if (slot < 0)
-                    {
-                        throw new IllegalStateException("A binding switch references a character replay that is not bundled.");
-                    }
-
-                    target.putInt("mode", MovableCameraClip.ANCHOR_ENTITY);
-                    target.putInt("slot", slot);
-                }
-                else
-                {
-                    target.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
-                    target.putInt("slot", 0);
-                    translatePosition(target, "pos", -root.x, -root.y, -root.z);
-                }
+                target.putInt("slot", 0);
+                target.putBool("follow_pitch", false);
             }
         }
 
@@ -221,7 +221,8 @@ public final class ScenePresets
         MapType cameraEntry = new MapType();
 
         cameraEntry.put("clip", clipData);
-        cameraEntry.putInt("bind", referenceSlot);
+        /* bind = -1: the saved camera is world-anchored; no live character binding exists. */
+        cameraEntry.putInt("bind", -1);
 
         ListType cameraList = new ListType();
 
@@ -235,6 +236,125 @@ public final class ScenePresets
         payload.putFloat("time_origin", clip.tick.get());
 
         return payload;
+    }
+
+    /* ------------------------------------------------------------ fixed-anchor resolution */
+
+    public static TimedFrameLookup filmTimedFrames(Film film)
+    {
+        return (entityId, followPitch, filmTime) ->
+        {
+            if (film == null || entityId == null || entityId.isEmpty())
+            {
+                return null;
+            }
+
+            Replay replay = film.replays.getById(entityId);
+
+            return replay == null ? null : MovableCameraClip.replayEntityFrame(replay, filmTime, followPitch);
+        };
+    }
+
+    /** Character-curve lookup over already-built (detached) replays keyed by their planned ids. */
+    public static TimedFrameLookup replayTimedFrames(Map<String, Replay> replaysById)
+    {
+        return (entityId, followPitch, filmTime) ->
+        {
+            Replay replay = replaysById == null || entityId == null ? null : replaysById.get(entityId);
+
+            return replay == null ? null : MovableCameraClip.replayEntityFrame(replay, filmTime, followPitch);
+        };
+    }
+
+    public static Rig resolveBindingWorld(int mode, String entityId, Rig offset, boolean followPitch,
+        TimedFrameLookup frames, float filmTime, Vec3 fallbackPlacement)
+    {
+        if (mode == MovableCameraClip.ANCHOR_ENTITY && entityId != null && !entityId.isEmpty() && frames != null)
+        {
+            Rig frame = frames.frame(entityId, followPitch, filmTime);
+
+            if (frame != null)
+            {
+                return RigMath.compose(frame, offset);
+            }
+        }
+
+        /* World binding, or an unresolvable character reference: keep the offset as the fixed world
+         * anchor. For a missing reference in a placed preset the placement translation is added once
+         * so the layer still lands near the placed group rather than at the world origin. */
+        if (mode == MovableCameraClip.ANCHOR_ENTITY && fallbackPlacement != null)
+        {
+            return new Rig(offset.x + fallbackPlacement.x, offset.y + fallbackPlacement.y, offset.z + fallbackPlacement.z,
+                offset.yaw, offset.pitch, offset.roll);
+        }
+
+        return offset;
+    }
+
+    private static Rig resolveClipBaseAt(MovableCameraClip clip, TimedFrameLookup frames, float filmTime)
+    {
+        return resolveBindingWorld(clip.anchorMode.get(), clip.anchorEntity.get(), clip.anchorOffset(),
+            clip.followPitch.get(), frames, filmTime, null);
+    }
+
+    private static Rig resolveSegmentWorld(MovableCameraClip clip, AnchorSegment segment, TimedFrameLookup frames, float filmTime)
+    {
+        return resolveBindingWorld(segment.mode.get(), segment.entity.get(), segment.offset(),
+            segment.followPitch.get(), frames, filmTime, null);
+    }
+
+    public static Rig rigFromClipMap(MapType map)
+    {
+        MapType pos = map != null && map.has("anchor_pos", BaseType.TYPE_MAP) ? map.getMap("anchor_pos") : null;
+
+        return new Rig(
+            pos == null ? 0D : pos.getDouble("x", 0D),
+            pos == null ? 0D : pos.getDouble("y", 0D),
+            pos == null ? 0D : pos.getDouble("z", 0D),
+            map == null ? 0D : map.getDouble("anchor_yaw", 0D),
+            map == null ? 0D : map.getDouble("anchor_pitch", 0D),
+            map == null ? 0D : map.getDouble("anchor_roll", 0D)
+        );
+    }
+
+    public static Rig rigFromSegmentMap(MapType segment)
+    {
+        MapType pos = segment != null && segment.has("pos", BaseType.TYPE_MAP) ? segment.getMap("pos") : null;
+
+        return new Rig(
+            pos == null ? 0D : pos.getDouble("x", 0D),
+            pos == null ? 0D : pos.getDouble("y", 0D),
+            pos == null ? 0D : pos.getDouble("z", 0D),
+            segment == null ? 0D : segment.getDouble("yaw", 0D),
+            segment == null ? 0D : segment.getDouble("pitch", 0D),
+            segment == null ? 0D : segment.getDouble("roll", 0D)
+        );
+    }
+
+    private static void writeAnchorPose(MapType map, Rig rig)
+    {
+        MapType pos = new MapType();
+
+        pos.putDouble("x", rig.x);
+        pos.putDouble("y", rig.y);
+        pos.putDouble("z", rig.z);
+        map.put("anchor_pos", pos);
+        map.putDouble("anchor_yaw", rig.yaw);
+        map.putDouble("anchor_pitch", rig.pitch);
+        map.putDouble("anchor_roll", rig.roll);
+    }
+
+    private static void writeSegmentPose(MapType segment, Rig rig)
+    {
+        MapType pos = new MapType();
+
+        pos.putDouble("x", rig.x);
+        pos.putDouble("y", rig.y);
+        pos.putDouble("z", rig.z);
+        segment.put("pos", pos);
+        segment.putDouble("yaw", rig.yaw);
+        segment.putDouble("pitch", rig.pitch);
+        segment.putDouble("roll", rig.roll);
     }
 
     private static void translateSegments(MapType clipData, double dx, double dy, double dz)
@@ -521,11 +641,36 @@ public final class ScenePresets
         }
         else
         {
+            Map<String, Replay> builtReplayById = new java.util.LinkedHashMap<>();
+
+            for (int i = 0; i < builtReplays.size() && i < plannedIds.size(); i++)
+            {
+                if (builtReplays.get(i) instanceof Replay replay)
+                {
+                    builtReplayById.put(plannedIds.get(i), replay);
+                }
+            }
+
+            TimedFrameLookup replayFrames = replayTimedFrames(builtReplayById);
+            TimedFrameLookup frames = (id, followPitch, filmTime) ->
+            {
+                Rig rig = replayFrames.frame(id, followPitch, filmTime);
+
+                if (rig == null)
+                {
+                    MovableCameraClip.FrameLookup targetLookup = target.framesAt(filmTime);
+                    rig = targetLookup == null ? null : targetLookup.frame(id, followPitch);
+                }
+
+                return rig;
+            };
+
             for (BaseType type : payload.getList("cameras"))
             {
                 MapType entry = type.asMap();
                 int cameraTick = Math.max(0, tick + entry.getInt("offset_tick", 0));
-                MapType prepared = prepareSceneCameraMap(entry.getMap("clip"), entry.getInt("bind", -1), plannedIds, safePlacement);
+                MapType prepared = prepareSceneCameraMap(entry.getMap("clip"), entry.getInt("bind", -1), plannedIds,
+                    safePlacement, frames, cameraTick);
                 int plannedLayer = planLayerOn(simLayers, prepared, cameraTick);
                 MovableCameraClip clip = target.buildCamera(prepared, cameraTick, plannedLayer);
 
@@ -559,10 +704,42 @@ public final class ScenePresets
                 target.attachReplay(handle, cat);
                 out.replayHandles.add(handle);
 
-                if (cat != null && !cat.isEmpty() && !priorCategories.contains(cat) && ensuredNew.add(cat))
+                if (cat != null && !cat.isEmpty() && !priorCategories.contains(cat))
                 {
-                    tx.onRollback(() -> target.removeCategoryRecord(cat));
-                    target.ensureCategory(cat);
+                    java.util.List<String> createdPrefixes = new java.util.ArrayList<>();
+                    StringBuilder prefix = new StringBuilder();
+
+                    for (String part : cat.split("/"))
+                    {
+                        if (part == null || part.isEmpty())
+                        {
+                            continue;
+                        }
+
+                        if (prefix.length() > 0)
+                        {
+                            prefix.append('/');
+                        }
+
+                        prefix.append(part);
+                        String path = prefix.toString();
+
+                        if (!priorCategories.contains(path) && !createdPrefixes.contains(path))
+                        {
+                            createdPrefixes.add(path);
+                        }
+                    }
+
+                    for (String path : createdPrefixes)
+                    {
+                        if (!ensuredNew.add(path))
+                        {
+                            continue;
+                        }
+
+                        tx.onRollback(() -> target.removeCategoryRecord(path));
+                        target.ensureCategory(path);
+                    }
                 }
             }
 
@@ -848,6 +1025,23 @@ public final class ScenePresets
         return clip;
     }
 
+    public static MovableCameraClip applySceneCameraTo(IFactory<Clip, ClipFactoryData> factory, MapType clipMap, int bind,
+        List<String> createdIds, Clips target, Vec3 placement, int tick, TimedFrameLookup frames, float cameraStartFilmTime)
+    {
+        if (clipMap == null || target == null)
+        {
+            throw new IllegalArgumentException("Missing scene camera map or target clip container.");
+        }
+
+        MapType prepared = prepareSceneCameraMap(clipMap, bind, createdIds,
+            placement == null ? new Vec3(0D, 0D, 0D) : placement, frames, cameraStartFilmTime);
+        MovableCameraClip clip = createClip(factory, prepared);
+
+        addClip(target, clip, tick);
+
+        return clip;
+    }
+
     public static MapType prepareCameraMap(MapType cameraMap, Vec3 placement, String entityId)
     {
         return prepareCameraMap(cameraMap, placement, entityId, null, null);
@@ -876,34 +1070,61 @@ public final class ScenePresets
         }
         else
         {
-            map.putString("anchor_entity", entityId == null ? "" : entityId);
-            map.putInt("anchor_slot", 0);
+            /* Legacy unbundled character preset: borrow the target character pose ONCE at the
+             * import/reference tick and store a fixed world anchor. Never keep a live entity
+             * reference on the applied clip. */
+            boolean followPitch = map.getBool("follow_pitch", false);
+            String targetId = entityId == null ? "" : entityId;
+            Rig refFrame = refFrames != null && !targetId.isEmpty() ? refFrames.frame(targetId, followPitch) : null;
+            Rig oldOffset = rigFromClipMap(map);
+            Rig pinned = refFrame != null ? RigMath.compose(refFrame, oldOffset)
+                : new Rig(oldOffset.x, oldOffset.y, oldOffset.z, oldOffset.yaw, oldOffset.pitch, oldOffset.roll);
 
             if (referencePlacement != null)
             {
-                double dx = placement.x - referencePlacement.x;
-                double dy = placement.y - referencePlacement.y;
-                double dz = placement.z - referencePlacement.z;
-                boolean followPitch = map.getBool("follow_pitch", false);
-                String targetId = entityId == null ? "" : entityId;
-                com.movablecamera.core.Rig refFrame = refFrames != null && !targetId.isEmpty()
-                    ? refFrames.frame(targetId, followPitch)
-                    : null;
+                pinned = new Rig(pinned.x + placement.x - referencePlacement.x, pinned.y + placement.y - referencePlacement.y,
+                    pinned.z + placement.z - referencePlacement.z, pinned.yaw, pinned.pitch, pinned.roll);
+            }
 
-                MapType posMap = map.has("anchor_pos", BaseType.TYPE_MAP) ? map.getMap("anchor_pos") : new MapType();
-                com.movablecamera.core.Rig oldOffset = new com.movablecamera.core.Rig(
-                    posMap.getDouble("x", 0D), posMap.getDouble("y", 0D), posMap.getDouble("z", 0D),
-                    map.getDouble("anchor_yaw", 0D), map.getDouble("anchor_pitch", 0D), map.getDouble("anchor_roll", 0D)
-                );
-                com.movablecamera.core.Rig newOffset = com.movablecamera.core.RigMath.translateLocalOffset(
-                    oldOffset, refFrame, new Vec3(dx, dy, dz));
+            writeAnchorPose(map, pinned);
+            map.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
+            map.putString("anchor_entity", "");
+            map.putInt("anchor_slot", 0);
+            map.putBool("follow_pitch", false);
 
-                posMap.putDouble("x", newOffset.x);
-                posMap.putDouble("y", newOffset.y);
-                posMap.putDouble("z", newOffset.z);
-                map.put("anchor_pos", posMap);
+            if (referencePlacement != null)
+            {
+                translateWorldSegments(map, placement.x - referencePlacement.x, placement.y - referencePlacement.y, placement.z - referencePlacement.z);
+            }
 
-                translateWorldSegments(map, dx, dy, dz);
+            /* Any character switch in a legacy clip is likewise frozen into a world pose. */
+            if (map.has("segments", BaseType.TYPE_LIST))
+            {
+                for (BaseType segType : map.getList("segments"))
+                {
+                    if (segType.isMap())
+                    {
+                        MapType segment = segType.asMap();
+
+                        if (segment.getInt("mode", MovableCameraClip.ANCHOR_ENTITY) == MovableCameraClip.ANCHOR_ENTITY)
+                        {
+                            Rig segOffset = rigFromSegmentMap(segment);
+                            Rig segWorld = refFrame != null ? RigMath.compose(refFrame, segOffset) : segOffset;
+
+                            if (referencePlacement != null)
+                            {
+                                segWorld = new Rig(segWorld.x + placement.x - referencePlacement.x, segWorld.y + placement.y - referencePlacement.y,
+                                    segWorld.z + placement.z - referencePlacement.z, segWorld.yaw, segWorld.pitch, segWorld.roll);
+                            }
+
+                            writeSegmentPose(segment, segWorld);
+                            segment.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
+                            segment.putString("entity", "");
+                            segment.putInt("slot", 0);
+                            segment.putBool("follow_pitch", false);
+                        }
+                    }
+                }
             }
         }
 
@@ -1107,7 +1328,7 @@ public final class ScenePresets
             throw new IllegalArgumentException("Missing scene camera map or target clip container.");
         }
 
-        MapType prepared = prepareSceneCameraMap(clipMap, bind, createdIds, placement == null ? new Vec3(0D, 0D, 0D) : placement);
+        MapType prepared = prepareSceneCameraMap(clipMap, bind, createdIds, placement == null ? new Vec3(0D, 0D, 0D) : placement, null, tick);
         MovableCameraClip clip = createClip(factory, prepared);
 
         addClip(target, clip, tick);
@@ -1117,6 +1338,19 @@ public final class ScenePresets
 
     public static MapType prepareSceneCameraMap(MapType clipMap, int bind, List<String> createdIds, Vec3 placement)
     {
+        return prepareSceneCameraMap(clipMap, bind, createdIds, placement, null, 0F);
+    }
+
+    /**
+     * Shared scene-camera placement transform for preview and formal apply. Character-referenced
+     * base/switch bindings are resolved ONCE at the binding start film time into a fixed world
+     * anchor ({@code FixedAnchor = Character(start) o Offset}); no live character reference is
+     * kept, so later character motion never drives the camera. Local keyframe channels are never
+     * rewritten. World anchors/segments translate once by {@code placement}.
+     */
+    public static MapType prepareSceneCameraMap(MapType clipMap, int bind, List<String> createdIds, Vec3 placement,
+        TimedFrameLookup frames, float cameraStartFilmTime)
+    {
         Vec3 safePlacement = placement == null ? new Vec3(0D, 0D, 0D) : placement;
         MapType map = (MapType) clipMap.copy();
         boolean characterBound = map.getInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD) == MovableCameraClip.ANCHOR_ENTITY;
@@ -1125,10 +1359,16 @@ public final class ScenePresets
 
         if (characterBound)
         {
-            String id = bind >= 0 && createdIds != null && bind < createdIds.size() ? createdIds.get(bind) : null;
+            String id = resolveCharacterId(map, bind, createdIds);
+            Rig offset = rigFromClipMap(map);
+            Rig world = resolveBindingWorld(MovableCameraClip.ANCHOR_ENTITY, id, offset,
+                map.getBool("follow_pitch", false), frames, cameraStartFilmTime, safePlacement);
 
-            map.putString("anchor_entity", id == null ? "" : id);
-            map.putInt("anchor_slot", id == null ? 0 : bind);
+            writeAnchorPose(map, world);
+            map.putInt("anchor_mode", MovableCameraClip.ANCHOR_WORLD);
+            map.putString("anchor_entity", "");
+            map.putInt("anchor_slot", 0);
+            map.putBool("follow_pitch", false);
         }
         else
         {
@@ -1148,22 +1388,47 @@ public final class ScenePresets
                 }
 
                 MapType segment = segType.asMap();
+                boolean entitySegment = segment.getInt("mode", MovableCameraClip.ANCHOR_ENTITY) == MovableCameraClip.ANCHOR_ENTITY;
 
-                if (segment.getInt("mode", MovableCameraClip.ANCHOR_ENTITY) == MovableCameraClip.ANCHOR_ENTITY)
+                if (entitySegment)
                 {
                     int slot = segment.getInt("slot", -1);
-                    String id = slot >= 0 && createdIds != null && slot < createdIds.size() ? createdIds.get(slot) : null;
+                    String id = slot >= 0 && createdIds != null && slot < createdIds.size() ? createdIds.get(slot)
+                        : segment.getString("entity", "");
+                    float start = segment.has("start") && segment.get("start").isNumeric() ? segment.getFloat("start", 0F) : 0F;
+                    Rig offset = rigFromSegmentMap(segment);
+                    Rig world = resolveBindingWorld(MovableCameraClip.ANCHOR_ENTITY, id, offset,
+                        segment.getBool("follow_pitch", false), frames, cameraStartFilmTime + start, safePlacement);
 
-                    segment.putString("entity", id == null ? "" : id);
+                    writeSegmentPose(segment, world);
+                    segment.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
+                    segment.putString("entity", "");
+                    segment.putInt("slot", 0);
+                    segment.putBool("follow_pitch", false);
                 }
                 else
                 {
+                    segment.putInt("mode", MovableCameraClip.ANCHOR_WORLD);
+                    segment.putString("entity", "");
+                    segment.putInt("slot", 0);
                     translatePosition(segment, "pos", safePlacement.x, safePlacement.y, safePlacement.z);
                 }
             }
         }
 
         return map;
+    }
+
+    private static String resolveCharacterId(MapType map, int bind, List<String> createdIds)
+    {
+        if (bind >= 0 && createdIds != null && bind < createdIds.size())
+        {
+            return createdIds.get(bind);
+        }
+
+        String existing = map.getString("anchor_entity", "");
+
+        return existing == null ? "" : existing;
     }
 
     private static void translateWorldSegments(MapType clipMap, double dx, double dy, double dz)
@@ -1408,19 +1673,56 @@ public final class ScenePresets
 
         if (replayMap.has("actions", BaseType.TYPE_LIST))
         {
-            for (BaseType actionType : replayMap.getList("actions"))
+            ListType actions = replayMap.getList("actions");
+            List<MapType> shiftedActions = new ArrayList<>();
+
+            for (BaseType actionType : actions)
             {
                 if (!actionType.isMap())
                 {
                     continue;
                 }
 
-                MapType action = actionType.asMap();
+                MapType action = (MapType) actionType.copy();
                 long shifted = Math.round(num(action, "tick", 0F) + delta);
                 int wrapped = (int) Math.floorMod(shifted, (long) looping);
+                int duration = Math.max(0, action.getInt("duration", 0));
 
                 action.putInt("tick", wrapped);
+
+                /* Continuous actions crossing the loop end are split into [wrapped, L) and
+                 * [0, remainder) so the tail is never truncated at the boundary. */
+                if (duration > 0 && wrapped + duration > looping)
+                {
+                    int tail = looping - wrapped;
+                    MapType head = (MapType) action.copy();
+
+                    action.putInt("duration", Math.max(0, tail));
+
+                    if (head.has("id", BaseType.TYPE_STRING))
+                    {
+                        head.putString("id", head.getString("id", "") + "_wraptail");
+                    }
+
+                    head.putInt("tick", 0);
+                    head.putInt("duration", duration - tail);
+                    shiftedActions.add(action);
+                    shiftedActions.add(head);
+                }
+                else
+                {
+                    shiftedActions.add(action);
+                }
             }
+
+            ListType replaced = new ListType();
+
+            for (MapType action : shiftedActions)
+            {
+                replaced.add(action);
+            }
+
+            replayMap.put("actions", replaced);
         }
     }
 
@@ -1468,6 +1770,7 @@ public final class ScenePresets
         orig.sort((a, b) -> Float.compare(num(a, "tick", 0F), num(b, "tick", 0F)));
 
         float uWrap = wrapModulo(delta, looping);
+        boolean numericValues = numericKeyValue(orig.get(0));
 
         if (uWrap < 1E-5F)
         {
@@ -1477,7 +1780,19 @@ public final class ScenePresets
             for (MapType key : orig)
             {
                 MapType copy = (MapType) key.copy();
-                copy.putFloat("tick", wrapModulo(num(key, "tick", 0F) + delta, looping));
+                float tick = num(key, "tick", 0F);
+
+                /* A key exactly at the loop end is the cycle-closing endpoint, not a duplicate of
+                 * a key at 0: keep it at looping instead of modulo-merging it away. */
+                if (Math.abs(tick - looping) < 1E-5F)
+                {
+                    copy.putFloat("tick", (float) looping);
+                }
+                else
+                {
+                    copy.putFloat("tick", wrapModulo(tick + delta, looping));
+                }
+
                 wrapped.add(copy);
             }
 
@@ -1505,21 +1820,25 @@ public final class ScenePresets
             moved.add(copy);
         }
 
-        /* Ensure destination key at u = uWrap (source phase 0). */
-        float srcAtZero = evalSourceCurve(srcChannel, orig, 0F);
-
-        if (!hasKeyNearTick(moved, uWrap))
+        /* Ensure destination key at u = uWrap (source phase 0). Non-numeric channels carry values
+         * that cannot be synthesized numerically; wrap their ticks as-is without injecting keys. */
+        if (numericValues)
         {
-            MapType k0 = syntheticKeyLike(orig.get(0), uWrap, srcAtZero);
-            moved.add(k0);
-        }
+            float srcAtZero = evalSourceCurve(srcChannel, orig, 0F);
 
-        /* Ensure destination key at u = 0 (source phase pStart). */
-        float srcAtPStart = evalSourceCurve(srcChannel, orig, pStart);
+            if (!hasKeyNearTick(moved, uWrap))
+            {
+                MapType k0 = syntheticKeyLike(orig.get(0), uWrap, srcAtZero);
+                moved.add(k0);
+            }
 
-        if (!hasKeyNearTick(moved, 0F))
-        {
-            moved.add(syntheticKeyLike(orig.get(0), 0F, srcAtPStart));
+            /* Ensure destination key at u = 0 (source phase pStart). */
+            float srcAtPStart = evalSourceCurve(srcChannel, orig, pStart);
+
+            if (!hasKeyNearTick(moved, 0F))
+            {
+                moved.add(syntheticKeyLike(orig.get(0), 0F, srcAtPStart));
+            }
         }
 
         moved.sort((a, b) -> Float.compare(num(a, "tick", 0F), num(b, "tick", 0F)));
@@ -1557,7 +1876,7 @@ public final class ScenePresets
 
         /* Anchor at loop end u = L (equal to key at u = 0; never evaluated directly since phase < L,
          * but prevents interpolate from clamping the final segment [uMax, L)). */
-        if (sorted.size() > 0 && !hasKeyNearTick(moved, (float) looping))
+        if (numericValues && sorted.size() > 0 && !hasKeyNearTick(moved, (float) looping))
         {
             for (int i = 0; i < sorted.size(); i++)
             {
@@ -1646,12 +1965,26 @@ public final class ScenePresets
         return num(key, "value", 0F);
     }
 
+    private static boolean numericKeyValue(MapType key)
+    {
+        BaseType value = key == null ? null : key.get("value");
+
+        return value == null || value.isNumeric();
+    }
+
     private static MapType syntheticKeyLike(MapType template, float tick, float value)
     {
         MapType key = (MapType) template.copy();
 
         key.putFloat("tick", tick);
-        key.putDouble("value", (double) value);
+
+        BaseType existing = key.get("value");
+
+        /* Never coerce a non-numeric key value (pose/string/etc.) into a Double. */
+        if (existing == null || existing.isNumeric())
+        {
+            key.putDouble("value", (double) value);
+        }
 
         return key;
     }
@@ -1972,6 +2305,23 @@ public final class ScenePresets
 
         try
         {
+            int looping = replay.looping.get();
+
+            if (looping > 0)
+            {
+                /* Looping replays evaluate keys modulo the loop length; a raw Replay.shift moves
+                 * keys outside [0, L) so the character freezes. Shift phase-preservingly instead. */
+                String id = replay.getId();
+                MapType data = (MapType) replay.toData().copy();
+
+                shiftLoopingReplayTimeMap(data, delta, looping);
+                data.putString("id", id);
+                replay.fromData(data);
+                replay.setId(id);
+
+                return;
+            }
+
             replay.shift(delta);
 
             /* BBS Replay.shift moves keys (including property tracks) but not KeyframeLoop blocks;

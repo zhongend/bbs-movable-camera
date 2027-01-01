@@ -82,7 +82,7 @@ public final class PresetPrecheck
             if (result.staticCamera && cameraCanMove(camera))
             {
                 result.staticCamera = false;
-                result.characterDrivenMotion = true;
+                result.characterDrivenMotion = false;
             }
             result.durationTicks = entry.duration();
 
@@ -162,7 +162,9 @@ public final class PresetPrecheck
         }
 
         result.staticCamera = result.cameraCount > 0 && allCamerasStatic(cameras);
-        result.characterDrivenMotion = result.cameraCount > 0 && !result.staticCamera && allCamerasLocallyStaticButDriven(cameras);
+        /* Imported presets freeze character references into fixed world anchors, so a character
+         * binding never makes an otherwise static camera move during playback. */
+        result.characterDrivenMotion = false;
         result.emptyPreset = !result.structureError && result.cameraCount == 0 && result.characterCount == 0;
         result.durationTicks = entry.duration();
 
@@ -181,11 +183,9 @@ public final class PresetPrecheck
             return false;
         }
 
-        if (clip.getInt("anchor_mode", 0) == 1)
-        {
-            return true;
-        }
-
+        /* Character bindings are frozen at import, so only binding switches (which change the
+         * fixed world anchor at their start tick) and additive composition can move a locally
+         * static camera. */
         if (clip.has("segments", BaseType.TYPE_LIST) && clip.getList("segments").size() > 0)
         {
             return true;

@@ -239,6 +239,25 @@ public final class LensCalibrator
 
         final float[] appliedLocal = new float[1];
 
+        /* Determine the final character/camera time relation FIRST: aligning character time
+         * after spatial solving would make the solved offset evaluate against stale curves. */
+        if (plan.alignCharacterTime)
+        {
+            String entityId = clip.baseEntityIdOrNull();
+
+            if (entityId != null)
+            {
+                float[] span = session.replayTickSpan.apply(entityId);
+                float targetStart = plan.alignClipStartToCursor ? Math.max(0, Math.round(session.cursorFilmTick)) : clip.tick.get();
+                float delta = targetStart - span[0];
+
+                if (Math.abs(delta) > 1E-4F && session.characterTimeShifter.shift(entityId, delta))
+                {
+                    result.changes.add("character_time");
+                }
+            }
+        }
+
         clip.preNotify(IValueListener.FLAG_UNMERGEABLE);
 
         try
@@ -310,22 +329,6 @@ public final class LensCalibrator
         finally
         {
             clip.postNotify(IValueListener.FLAG_UNMERGEABLE);
-        }
-
-        if (plan.alignCharacterTime)
-        {
-            String entityId = clip.baseEntityIdOrNull();
-
-            if (entityId != null)
-            {
-                float[] span = session.replayTickSpan.apply(entityId);
-                float delta = clip.tick.get() - span[0];
-
-                if (Math.abs(delta) > 1E-4F && session.characterTimeShifter.shift(entityId, delta))
-                {
-                    result.changes.add("character_time");
-                }
-            }
         }
 
         result.afterReport = inspect(session);

@@ -98,6 +98,8 @@ public class AnchorGizmo
     private int savedSlot;
     private Rig savedOffset;
     private boolean savedFollow;
+    /* Uncommitted undo cache before this drag started, restored verbatim on cancel/no-op. */
+    private Object undoSnapshotBeforeDrag;
 
     private final Vector2d project2 = new Vector2d();
     private final Vector2d tmp2 = new Vector2d();
@@ -166,6 +168,12 @@ public class AnchorGizmo
     public static boolean previewOverlaysAllowed(UIFilmController controller, UIFilmPanel panel)
     {
         if (controller == null || panel == null || panel.getData() == null)
+        {
+            return false;
+        }
+
+        /* Hide on the pending export/screenshot frame too, before recording state flips on. */
+        if (ExportGuard.suppressesEditingOverlays())
         {
             return false;
         }
@@ -602,6 +610,7 @@ public class AnchorGizmo
         this.hintDx = this.hintDy = this.hintDz = this.hintAngle = 0D;
 
         this.snapshotBinding(clip, this.dragSegment);
+        this.undoSnapshotBeforeDrag = PresetUi.snapshotPendingUndo(panel);
 
         double ppw = WorldOverlayDraw.worldPerPixelAt(snapCam, p, snapViewport);
 
@@ -683,9 +692,14 @@ public class AnchorGizmo
         }
         else if (panel != null && (this.dragWrote || !targetValid))
         {
-            /* No-op (moved then returned to start) or stale target: drop pending cached undo entries
-             * from this drag without touching user undo stack. */
-            PresetUi.discardPendingUndo(panel);
+            /* No-op (moved then returned to start) or stale target: restore the pre-drag cache so
+             * unrelated pending edits are never discarded. */
+            PresetUi.restorePendingUndo(panel, this.undoSnapshotBeforeDrag);
+
+            if (this.undoSnapshotBeforeDrag == null)
+            {
+                PresetUi.discardPendingUndo(panel);
+            }
         }
 
         this.endDragInternal();
@@ -731,8 +745,14 @@ public class AnchorGizmo
 
         if (cancelPanel != null)
         {
-            /* Erase pre-cancel cached writes so no no-op undo entry is ever pushed later. */
-            PresetUi.discardPendingUndo(cancelPanel);
+            /* Restore exactly the pre-drag cache: removes drag writes while preserving unrelated
+             * pending undo data that existed before this drag started. */
+            PresetUi.restorePendingUndo(cancelPanel, this.undoSnapshotBeforeDrag);
+
+            if (this.undoSnapshotBeforeDrag == null)
+            {
+                PresetUi.discardPendingUndo(cancelPanel);
+            }
         }
 
         this.endDragInternal();
@@ -758,6 +778,7 @@ public class AnchorGizmo
         this.startWorld = null;
         this.startHit = null;
         this.axisWorld = null;
+        this.undoSnapshotBeforeDrag = null;
         this.lastRotateDir = null;
         this.rotateRefDir = null;
         this.lastRotateRayOrigin = null;

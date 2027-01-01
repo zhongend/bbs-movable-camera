@@ -5,7 +5,12 @@ import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
+import com.movablecamera.preset.PresetDependencies;
 import com.movablecamera.preset.PresetEntry;
+import com.movablecamera.preset.PresetKind;
+import com.movablecamera.preset.PresetPrecheck;
+import com.movablecamera.preset.PresetSort;
+import com.movablecamera.preset.PresetStore;
 import mchorse.bbs_mod.camera.Camera;
 import mchorse.bbs_mod.camera.clips.CameraClipContext;
 import mchorse.bbs_mod.camera.data.Point;
@@ -20,13 +25,16 @@ import mchorse.bbs_mod.ui.film.IUIClipsDelegate;
 import mchorse.bbs_mod.ui.film.UIClipsPanel;
 import mchorse.bbs_mod.ui.film.clips.UIKeyframeClip;
 import mchorse.bbs_mod.ui.framework.UIContext;
+import mchorse.bbs_mod.ui.framework.elements.UIElement;
 import mchorse.bbs_mod.ui.framework.elements.UISection;
 import mchorse.bbs_mod.ui.framework.elements.buttons.UIButton;
 import mchorse.bbs_mod.ui.framework.elements.buttons.UICirculate;
 import mchorse.bbs_mod.ui.framework.elements.buttons.UIToggle;
 import mchorse.bbs_mod.ui.framework.elements.input.UITrackpad;
+import mchorse.bbs_mod.ui.framework.elements.input.text.UITextbox;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIListOverlayPanel;
 import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
+import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.utils.UI;
 import mchorse.bbs_mod.utils.clips.ClipContext;
 
@@ -55,6 +63,20 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UICirculate gizmoMode;
     private UIButton importPresetButton;
 
+    /* Layer-integrated preset browser (same store and placement flow as the BBS settings library). */
+    private final PresetStore presetStore = MovableCameraStore.get();
+    private final PresetUi.QueryFilter presetFilter = new PresetUi.QueryFilter();
+    private UIElement presetRowsBox;
+    private UITextbox presetSearch;
+    private UICirculate presetKindFilter;
+    private UIButton presetFavButton;
+    private UIButton presetPlaceButton;
+    private UIButton presetSaveButton;
+    private UIButton presetLibraryButton;
+    private final List<UIButton> presetRowButtons = new ArrayList<>();
+    private final List<String> presetRowIds = new ArrayList<>();
+    private String selectedPresetId = "";
+
     private UISection switchesSection;
     private UIButton addSwitchButton;
     private UIButton clearSwitchesButton;
@@ -75,6 +97,289 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
         this.switchesSection = this.buildSwitchesSection();
         this.panels.add(this.switchesSection);
+
+        UISection presetSection = this.buildPresetSection();
+        this.panels.add(presetSection);
+    }
+
+    private UISection buildPresetSection()
+    {
+        this.presetFilter.sort = PresetSort.RECENTLY_UPDATED;
+
+        this.presetSearch = new UITextbox(64, (text) ->
+        {
+            this.presetFilter.query = text == null ? "" : text;
+            this.refreshPresetRows();
+        });
+        this.presetSearch.placeholder(MCKeys.PRESET_SEARCH);
+
+        this.presetKindFilter = new UICirculate((b) ->
+        {
+            this.presetFilter.kindIndex = b.getValue();
+            this.refreshPresetRows();
+        });
+        this.presetKindFilter.addLabel(MCKeys.FILTER_ALL);
+        this.presetKindFilter.addLabel(MCKeys.LIB_KIND_CAMERA_SHORT);
+        this.presetKindFilter.addLabel(MCKeys.LIB_KIND_BUNDLE);
+        this.presetKindFilter.addLabel(MCKeys.LIB_KIND_CHARACTER_SHORT);
+
+        this.presetFavButton = new UIButton(MCKeys.FILTER_FAVORITES, (b) ->
+        {
+            this.presetFilter.favoritesOnly = !this.presetFilter.favoritesOnly;
+            this.presetFavButton.label = PresetUi.key((this.presetFilter.favoritesOnly ? "★ " : "☆ ") + MCKeys.FILTER_FAVORITES.get());
+            this.refreshPresetRows();
+        });
+
+        this.presetRowsBox = new UIElement();
+        this.presetRowsBox.column(2).stretch().vertical().height(20);
+
+        this.presetPlaceButton = new UIButton(MCKeys.PRESET_PLACE_BTN, (b) -> this.placeSelectedPreset());
+        this.presetPlaceButton.color(0x2f7d4f, 0x3c9963);
+        this.presetPlaceButton.tooltip(MCKeys.PRESET_PLACE_TIP);
+
+        this.presetSaveButton = new UIButton(MCKeys.PRESET_SAVE_BTN, (b) -> this.saveCurrentPreset());
+        this.presetSaveButton.tooltip(MCKeys.PRESET_SAVE_TIP);
+
+        this.presetLibraryButton = new UIButton(MCKeys.PRESET_LIBRARY_BTN, (b) ->
+            PresetLibrarySettingsOpener.openLibrarySection(this.getContext()));
+        this.presetLibraryButton.tooltip(MCKeys.PRESET_LIBRARY_TIP);
+
+        UISection section = this.section(MCKeys.SECTION_PRESETS,
+            this.presetSearch,
+            UI.row(this.presetKindFilter, this.presetFavButton),
+            this.presetRowsBox,
+            this.presetPlaceButton,
+            UI.row(this.presetSaveButton, this.presetLibraryButton)
+        );
+
+        this.refreshPresetRows();
+
+        return section;
+    }
+
+    private void refreshPresetRows()
+    {
+        if (this.presetRowsBox == null)
+        {
+            return;
+        }
+
+        this.presetRowsBox.removeAll();
+        this.presetRowButtons.clear();
+        this.presetRowIds.clear();
+
+        List<PresetEntry> entries = this.presetFilter.apply(this.presetStore);
+        boolean selectedStillThere = false;
+
+        for (PresetEntry entry : entries)
+        {
+            if (entry.id.equals(this.selectedPresetId))
+            {
+                selectedStillThere = true;
+                break;
+            }
+        }
+
+        if (!selectedStillThere)
+        {
+            this.selectedPresetId = entries.isEmpty() ? "" : entries.get(0).id;
+        }
+
+        int shown = 0;
+
+        for (PresetEntry entry : entries)
+        {
+            if (shown >= 10)
+            {
+                break;
+            }
+
+            PresetPrecheck.Result pre = PresetPrecheck.check(entry);
+            UIButton row = new UIButton(PresetUi.key(PresetUi.rowTitle(entry) + "  ·  " + PresetUi.kindLabel(entry)), (b) ->
+            {
+                this.selectedPresetId = entry.id;
+                this.refreshPresetRows();
+            });
+
+            row.tooltip(PresetUi.key(PresetUi.rowSubtitle(entry, pre)));
+
+            if (entry.id.equals(this.selectedPresetId))
+            {
+                row.color(0x2b4b66, 0x38607f);
+            }
+
+            this.presetRowsBox.add(row);
+            this.presetRowButtons.add(row);
+            this.presetRowIds.add(entry.id);
+            shown += 1;
+        }
+
+        if (entries.isEmpty())
+        {
+            UIButton empty = new UIButton(MCKeys.PRESET_LIST_EMPTY, (b) ->
+                PresetLibrarySettingsOpener.openLibrarySection(this.getContext()));
+            this.presetRowsBox.add(empty);
+        }
+        else if (entries.size() > shown)
+        {
+            UIButton more = new UIButton(PresetUi.key("… +" + (entries.size() - shown) + "  ·  " + MCKeys.PRESET_LIBRARY_BTN.get()),
+                (b) -> PresetLibrarySettingsOpener.openLibrarySection(this.getContext()));
+            this.presetRowsBox.add(more);
+        }
+
+        this.presetRowsBox.resize();
+
+        if (this.panels != null && this.panels.hasParent())
+        {
+            this.panels.resize();
+        }
+    }
+
+    private UIFilmPanel filmPanelForPreset()
+    {
+        if (this.editor instanceof UIClipsPanel panel)
+        {
+            return panel.filmPanel;
+        }
+
+        return null;
+    }
+
+    private PresetEntry selectedPresetEntry()
+    {
+        PresetEntry entry = this.selectedPresetId == null || this.selectedPresetId.isEmpty()
+            ? null : this.presetStore.get(this.selectedPresetId);
+
+        if (entry == null)
+        {
+            List<PresetEntry> entries = this.presetFilter.apply(this.presetStore);
+
+            if (!entries.isEmpty())
+            {
+                entry = entries.get(0);
+                this.selectedPresetId = entry.id;
+            }
+        }
+
+        return entry;
+    }
+
+    private void placeSelectedPreset()
+    {
+        UIFilmPanel filmPanel = this.filmPanelForPreset();
+        PresetEntry entry = this.selectedPresetEntry();
+
+        if (entry == null)
+        {
+            this.notify(MCKeys.EMPTY_SELECTION.get(), true);
+
+            return;
+        }
+
+        if (filmPanel == null || filmPanel.getData() == null)
+        {
+            this.notify(MCKeys.BROWSE_NO_FILM.get(), true);
+
+            return;
+        }
+
+        PresetPrecheck.Result pre = PresetPrecheck.check(entry);
+
+        if (pre.blockingWithoutFilmTarget())
+        {
+            this.notify(pre.structureError ? MCKeys.PRECHECK_STRUCTURE_ERROR.get()
+                : pre.emptyPreset ? MCKeys.DEP_KIND_EMPTY.get() : MCKeys.PRECHECK_SLOT_ERROR.get(), true);
+
+            return;
+        }
+
+        if (pre.legacyNeedsEntity)
+        {
+            if (filmPanel.getData().replays.getList().isEmpty())
+            {
+                this.notify(MCKeys.MSG_NO_REPLAYS_IN_FILM.get(), true);
+
+                return;
+            }
+
+            PresetUi.pickReplay(this.getContext(), filmPanel.getData(), MCKeys.BROWSE_BIND_BUTTON.get(), (id) ->
+                this.startPresetPlacement(filmPanel, entry, id, false));
+
+            return;
+        }
+
+        this.startPresetPlacement(filmPanel, entry, "", true);
+    }
+
+    private void startPresetPlacement(UIFilmPanel filmPanel, PresetEntry entry, String targetId, boolean checkDeps)
+    {
+        if (checkDeps)
+        {
+            PresetDependencies.Report report = PresetDependencies.analyze(entry);
+
+            if (!report.ok())
+            {
+                UIContext context = this.getContext();
+
+                if (context != null)
+                {
+                    UIOverlay.addOverlay(context, new UIDependencyOverlay(entry, this.presetStore, () ->
+                    {
+                        PresetEntry latest = this.presetStore.get(entry.id);
+
+                        if (latest != null)
+                        {
+                            this.startPresetPlacement(filmPanel, latest, targetId, false);
+                        }
+                    }, this::refreshPresetRows), 440, 0.74F);
+                }
+
+                return;
+            }
+        }
+
+        try
+        {
+            PlacementStage.start(filmPanel, entry, targetId);
+        }
+        catch (Exception e)
+        {
+            this.notify(e.getMessage() == null ? MCKeys.BROWSE_APPLY_FAILED.get() : e.getMessage(), true);
+        }
+    }
+
+    private void saveCurrentPreset()
+    {
+        UIFilmPanel filmPanel = this.filmPanelForPreset();
+        Film film = filmPanel == null ? null : filmPanel.getData();
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+
+        if (film == null)
+        {
+            this.notify(MCKeys.MSG_NO_FILM.get(), true);
+
+            return;
+        }
+
+        try
+        {
+            PresetEntry created = PresetUi.captureAndStore(this.presetStore, film, clip);
+
+            if (created == null)
+            {
+                this.notify(MCKeys.MSG_STORE_ERROR.get(), true);
+
+                return;
+            }
+
+            this.selectedPresetId = created.id;
+            this.refreshPresetRows();
+            this.notify(MCKeys.BROWSE_CAPTURED.get() + ": " + created.name, false);
+        }
+        catch (Exception e)
+        {
+            this.notify(MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + PresetUi.errorText(e), true);
+        }
     }
 
     private UISection buildSwitchesSection()
@@ -299,6 +604,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.gizmoMode.setValue(clip.gizmoMode.get());
 
         this.refreshSwitchRows();
+        this.refreshPresetRows();
     }
 
     private String entityLabel(String id)
@@ -740,13 +1046,13 @@ public class UIMovableCameraClip extends UIKeyframeClip
                 position.point.z - underneath.point.z
             ));
 
-            this.insertAdditiveKeyframe(tick, clip.x, delta.x / factor);
-            this.insertAdditiveKeyframe(tick, clip.y, delta.y / factor);
-            this.insertAdditiveKeyframe(tick, clip.z, delta.z / factor);
-            this.insertAdditiveKeyframe(tick, clip.yaw, (position.angle.yaw - underneath.angle.yaw) / factor);
-            this.insertAdditiveKeyframe(tick, clip.pitch, (position.angle.pitch - underneath.angle.pitch) / factor);
-            this.insertAdditiveKeyframe(tick, clip.roll, (position.angle.roll - underneath.angle.roll) / factor);
-            this.insertAdditiveKeyframe(tick, clip.fov, (position.angle.fov - underneath.angle.fov) / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.x, delta.x / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.y, delta.y / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.z, delta.z / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.yaw, (position.angle.yaw - underneath.angle.yaw) / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.pitch, (position.angle.pitch - underneath.angle.pitch) / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.roll, (position.angle.roll - underneath.angle.roll) / factor);
+            this.insertAdditiveKeyframe(clip, tick, clip.fov, (position.angle.fov - underneath.angle.fov) / factor);
 
             return;
         }
@@ -795,9 +1101,9 @@ public class UIMovableCameraClip extends UIKeyframeClip
         }
     }
 
-    private void insertAdditiveKeyframe(float tick, mchorse.bbs_mod.utils.keyframes.KeyframeChannel<Double> channel, double offset)
+    private void insertAdditiveKeyframe(MovableCameraClip clip, float tick, mchorse.bbs_mod.utils.keyframes.KeyframeChannel<Double> channel, double offset)
     {
-        double reference = channel.isEmpty() ? 0D : channel.interpolate(0F);
+        double reference = clip.additiveReferenceOf(channel);
         boolean hasZero = false;
 
         for (int i = 0; i < channel.getKeyframes().size(); i++)

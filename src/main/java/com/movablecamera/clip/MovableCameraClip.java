@@ -766,6 +766,30 @@ public class MovableCameraClip extends KeyframeClip
         return ref - channel.interpolate(t);
     }
 
+    /** Additive baseline value for one channel: explicit preserved ref when enabled, else channel(0). */
+    public double additiveReferenceOf(KeyframeChannel<Double> channel)
+    {
+        if (channel == null)
+        {
+            return 0D;
+        }
+
+        if (!this.additiveRef.enabled.get())
+        {
+            return channel.isEmpty() ? 0D : channel.interpolate(0F);
+        }
+
+        if (channel == this.x) return this.additiveRef.x.get();
+        if (channel == this.y) return this.additiveRef.y.get();
+        if (channel == this.z) return this.additiveRef.z.get();
+        if (channel == this.yaw) return this.additiveRef.yaw.get();
+        if (channel == this.pitch) return this.additiveRef.pitch.get();
+        if (channel == this.roll) return this.additiveRef.roll.get();
+        if (channel == this.fov) return this.additiveRef.fov.get();
+
+        return channel.isEmpty() ? 0D : channel.interpolate(0F);
+    }
+
     /** Evaluates the keyframe channels into a local pose (position/angles = 0 fallback, fov inherited). */
     private void applyLocalChannels(float t, Position local)
     {
@@ -957,6 +981,17 @@ public class MovableCameraClip extends KeyframeClip
             principal.put(tick, this.rebasedLocalPoseAt(tick, lookupAt.apply(tick), newAnchorWorld));
         }
 
+        Rig oldBaseAnchor0 = this.anchorWorldAt(0F, false, lookupAt.apply(0F));
+        boolean additiveBaseline = this.additiveRef.enabled.get();
+        Rig transformedAdditiveRef = null;
+
+        if (additiveBaseline)
+        {
+            Rig oldRef = new Rig(this.additiveRef.x.get(), this.additiveRef.y.get(), this.additiveRef.z.get(),
+                this.additiveRef.yaw.get(), this.additiveRef.pitch.get(), this.additiveRef.roll.get());
+            transformedAdditiveRef = RigMath.relative(newAnchorWorld, RigMath.compose(oldBaseAnchor0, oldRef));
+        }
+
         Rig firstPrincipal = principal.get(ticks.first());
         float seedTick = ticks.first();
         double seedYaw = !this.yaw.isEmpty() ? valueAt(this.yaw, seedTick) : firstPrincipal.yaw;
@@ -1034,6 +1069,16 @@ public class MovableCameraClip extends KeyframeClip
             if (hadSchedule)
             {
                 this.segments.clearSegments();
+            }
+
+            if (transformedAdditiveRef != null)
+            {
+                this.additiveRef.x.set(transformedAdditiveRef.x);
+                this.additiveRef.y.set(transformedAdditiveRef.y);
+                this.additiveRef.z.set(transformedAdditiveRef.z);
+                this.additiveRef.yaw.set(transformedAdditiveRef.yaw);
+                this.additiveRef.pitch.set(transformedAdditiveRef.pitch);
+                this.additiveRef.roll.set(transformedAdditiveRef.roll);
             }
 
             this.setAnchor(newAnchorWorld);

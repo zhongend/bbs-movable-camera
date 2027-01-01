@@ -63,6 +63,9 @@ public class UICalibrationOverlay extends UIOverlayPanel
     private double targetY;
     private double targetZ;
 
+    private Object lastCalibrationUndo;
+    private Object lastCalibrationManager;
+
     private UITrackpad tx;
     private UITrackpad ty;
     private UITrackpad tz;
@@ -511,6 +514,8 @@ public class UICalibrationOverlay extends UIOverlayPanel
             || movingCursorOutside;
 
         this.filmPanel.flushUndo();
+        Object undoBefore = this.filmPanel.getUndoHandler() == null ? null
+            : this.filmPanel.getUndoHandler().getUndoManager().getCurrentUndo();
 
         LensCalibrator.ApplyResult result = LensCalibrator.apply(session, plan);
 
@@ -543,6 +548,19 @@ public class UICalibrationOverlay extends UIOverlayPanel
         if (this.filmPanel.getUndoHandler() != null)
         {
             this.filmPanel.getUndoHandler().submitUndo(true);
+
+            Object undoAfter = this.filmPanel.getUndoHandler().getUndoManager().getCurrentUndo();
+
+            if (undoAfter != null && undoAfter != undoBefore)
+            {
+                this.lastCalibrationUndo = undoAfter;
+                this.lastCalibrationManager = this.filmPanel.getUndoHandler().getUndoManager();
+            }
+            else
+            {
+                this.lastCalibrationUndo = null;
+                this.lastCalibrationManager = null;
+            }
         }
 
         this.filmPanel.fillData();
@@ -673,7 +691,21 @@ public class UICalibrationOverlay extends UIOverlayPanel
             return;
         }
 
+        Object manager = this.filmPanel.getUndoHandler().getUndoManager();
+        Object current = this.filmPanel.getUndoHandler().getUndoManager().getCurrentUndo();
+
+        if (this.lastCalibrationUndo == null || manager != this.lastCalibrationManager || current != this.lastCalibrationUndo)
+        {
+            PresetUi.notify(context, true, MCKeys.CAL_UNDO_UNAVAILABLE.get());
+            this.lastCalibrationUndo = null;
+            this.lastCalibrationManager = null;
+
+            return;
+        }
+
         this.filmPanel.undo();
+        this.lastCalibrationUndo = null;
+        this.lastCalibrationManager = null;
         this.filmPanel.restartActions();
         this.filmPanel.fillData();
         this.refreshDiagnostics();

@@ -97,6 +97,12 @@ public class MovableCameraTool extends FilmEditorTool
             return;
         }
 
+        /* Editing helpers never enter the export/screenshot texture (including the pending frame). */
+        if (ExportGuard.suppressesEditingOverlays())
+        {
+            return;
+        }
+
         if (PlacementStage.isActive())
         {
             PlacementStage.get().renderWorld(context);

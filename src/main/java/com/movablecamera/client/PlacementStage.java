@@ -185,6 +185,7 @@ public final class PlacementStage
     private boolean closed;
     private boolean topDownView;
     public UIElement hudCard;
+    private UIPlacementDockPanel dockPanel;
 
     /* Cached baseline trajectory samples (preview film only, placement-independent). */
     private final List<PathCache> pathCaches = new ArrayList<>();
@@ -225,6 +226,18 @@ public final class PlacementStage
         this.orbitYaw = view.angle.yaw;
         this.orbitPitch = MovableCameraSettings.birdEyePitch();
         this.fitViewInternal();
+    }
+
+    private void installDockPanel()
+    {
+        if (this.filmPanel == null || this.filmPanel.editArea == null)
+        {
+            return;
+        }
+
+        this.dockPanel = new UIPlacementDockPanel(this.filmPanel);
+        this.dockPanel.full(this.filmPanel.editArea);
+        this.filmPanel.editArea.add(this.dockPanel);
     }
 
     public void setCalibrateAfterConfirm(boolean value)
@@ -341,6 +354,7 @@ public final class PlacementStage
             stage.cameraControllerAdded = BBSModClient.getCameraController().has(stage.cameraController);
 
             current = stage;
+            stage.installDockPanel();
         }
         catch (RuntimeException e)
         {
@@ -424,6 +438,8 @@ public final class PlacementStage
         }
         else if (shape == com.movablecamera.preset.PresetStructure.Shape.SCENE)
         {
+            ScenePresets.TimedFrameLookup frames = ScenePresets.filmTimedFrames(this.previewFilm);
+
             for (mchorse.bbs_mod.data.types.BaseType type : this.entry.payload.getList("cameras"))
             {
                 if (!type.isMap() || !type.asMap().has("clip", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
@@ -434,7 +450,8 @@ public final class PlacementStage
                 mchorse.bbs_mod.data.types.MapType camEntry = type.asMap();
                 int cameraTick = Math.max(0, this.baseTick + camEntry.getInt("offset_tick", 0));
 
-                ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), previewIds, this.previewFilm.camera, p, cameraTick);
+                ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), previewIds,
+                    this.previewFilm.camera, p, cameraTick, frames, cameraTick);
             }
         }
     }
@@ -459,6 +476,8 @@ public final class PlacementStage
         }
         else if (this.entry.payload.has("cameras", mchorse.bbs_mod.data.types.BaseType.TYPE_LIST))
         {
+            ScenePresets.TimedFrameLookup frames = ScenePresets.filmTimedFrames(this.previewFilm);
+
             for (mchorse.bbs_mod.data.types.BaseType type : this.entry.payload.getList("cameras"))
             {
                 if (!type.isMap() || !type.asMap().has("clip", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
@@ -468,7 +487,8 @@ public final class PlacementStage
 
                 mchorse.bbs_mod.data.types.MapType camEntry = type.asMap();
                 int cameraTick = Math.max(0, this.baseTick + camEntry.getInt("offset_tick", 0));
-                MovableCameraClip c = ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), this.previewSlotIds, combined, this.initialPlacement, cameraTick);
+                MovableCameraClip c = ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1),
+                    this.previewSlotIds, combined, this.initialPlacement, cameraTick, frames, cameraTick);
 
                 this.presetEvalClips.add(c);
                 this.previewSnapshot.trackIds(c);
@@ -522,8 +542,17 @@ public final class PlacementStage
                 if (item.isMap() && item.asMap().has("clip", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
                 {
                     mchorse.bbs_mod.data.types.MapType camEntry = item.asMap();
+                    Vec3 delta = this.groupDelta();
+                    ScenePresets.TimedFrameLookup frames = (id, followPitch, filmTime) ->
+                    {
+                        Rig rig = ScenePresets.filmTimedFrames(this.previewFilm).frame(id, followPitch, filmTime);
 
-                    prepared = ScenePresets.prepareSceneCameraMap(camEntry.getMap("clip"), camEntry.getInt("bind", -1), this.previewSlotIds, safeAt);
+                        return rig == null || delta.isZero() ? rig
+                            : new Rig(rig.x + delta.x, rig.y + delta.y, rig.z + delta.z, rig.yaw, rig.pitch, rig.roll);
+                    };
+
+                    prepared = ScenePresets.prepareSceneCameraMap(camEntry.getMap("clip"), camEntry.getInt("bind", -1),
+                        this.previewSlotIds, safeAt, frames, target.tick.get());
                 }
             }
 
@@ -722,7 +751,7 @@ public final class PlacementStage
                 }
             }
 
-            fillPathCache(cache, true);
+            fillPathCache(cache, false);
             this.pathCaches.add(cache);
         }
 
@@ -734,19 +763,10 @@ public final class PlacementStage
         this.lastPathPlacement = this.placement;
     }
 
-    /** Re-samples displayed path curves at the current placement (delta semantics respected per layer). */
+    /** Displayed path samples are cached at the initial placement; moving the group only offsets
+     * them by the placement delta when drawing (rigid translation), never re-evaluates the pipeline. */
     private void ensureDisplayPathsFresh()
     {
-        if (this.lastPathPlacement != null && this.lastPathPlacement.equals(this.placement))
-        {
-            return;
-        }
-
-        for (PathCache cache : this.pathCaches)
-        {
-            fillPathCache(cache, false);
-        }
-
         this.lastPathPlacement = this.placement;
     }
 
@@ -1165,6 +1185,14 @@ public final class PlacementStage
         this.cachedHudLayoutHash = Integer.MIN_VALUE;
         this.hudCard = null;
         this.hudLayout = null;
+
+        if (this.dockPanel != null)
+        {
+            this.dockPanel.setVisible(false);
+            this.dockPanel.setEnabled(false);
+            this.dockPanel.removeFromParent();
+            this.dockPanel = null;
+        }
 
         if (current == this)
         {
@@ -1736,16 +1764,8 @@ public final class PlacementStage
 
     private boolean insideHud(UIContext context)
     {
-        Area viewport = this.filmPanel.preview.getViewport();
-
-        if (viewport == null)
-        {
-            return false;
-        }
-
-        PlacementMath.HudLayout layout = this.currentHudLayout(viewport);
-
-        return layout.inside(context.mouseX, context.mouseY);
+        /* Placement controls live in the right properties dock, never over the viewport. */
+        return false;
     }
 
     /** Unified click routing called first from MovableCameraTool (before BBS actor pickers). */
@@ -1763,21 +1783,16 @@ public final class PlacementStage
             return false;
         }
 
-        /* While a drag is active, secondary button presses never reach HUD buttons or start new drags. */
-        if (this.dragMode != 0 || this.viewDragMode != 0 || this.inputGuard.isDragging())
+        /* A pointer outside the preview and not part of an active drag belongs to the right dock
+         * (placement panel) or the rest of the editor: never consume it here. */
+        if (!viewport.isInside(context) && !this.inputGuard.isDragging())
         {
-            return true;
+            return false;
         }
 
-        if (this.insideHud(context))
+        /* While a drag is active, secondary button presses never start new drags. */
+        if (this.dragMode != 0 || this.viewDragMode != 0 || this.inputGuard.isDragging())
         {
-            if (context.mouseButton == 0 && this.hudCard != null && this.hudCard.isEnabled())
-            {
-                this.hudPressActive = true;
-                this.hudPressButton = context.mouseButton;
-                this.hudCard.mouseClicked(context);
-            }
-
             return true;
         }
 
@@ -1795,6 +1810,15 @@ public final class PlacementStage
     public boolean handleToolRelease(UIContext context)
     {
         if (this.closed || this.filmPanel.getData() != this.targetFilm)
+        {
+            return false;
+        }
+
+        Area viewport = this.filmPanel.preview.getViewport();
+
+        /* Never swallow releases that started on the right dock or elsewhere outside the preview. */
+        if (!this.inputGuard.isDragging() && this.dragMode == 0 && this.viewDragMode == 0
+            && (viewport == null || !viewport.isInside(context)))
         {
             return false;
         }
@@ -1897,7 +1921,7 @@ public final class PlacementStage
 
     public boolean scrollZoom(UIContext context, Area viewport)
     {
-        if (this.closed || !viewport.isInside(context) || this.insideHud(context))
+        if (this.closed || viewport == null || !viewport.isInside(context))
         {
             return false;
         }
@@ -1967,7 +1991,9 @@ public final class PlacementStage
             if (this.viewDragMode == 1)
             {
                 this.orbitYaw += dx * 0.45D;
-                this.orbitPitch = Math.max(20D, Math.min(88D, this.orbitPitch + dy * 0.4D));
+                /* Free observation pitch: full side/top/low-angle range, never locked to the
+                 * former 20..88 degree bird's-eye band. */
+                this.orbitPitch = Math.max(-89D, Math.min(89D, this.orbitPitch + dy * 0.4D));
             }
             else
             {
@@ -2004,7 +2030,7 @@ public final class PlacementStage
 
     public void renderWorld(WorldRenderContext context)
     {
-        if (this.closed || mchorse.bbs_mod.client.BBSRendering.isIrisShadowPass())
+        if (this.closed || mchorse.bbs_mod.client.BBSRendering.isIrisShadowPass() || ExportGuard.suppressesEditingOverlays())
         {
             return;
         }
@@ -2036,13 +2062,15 @@ public final class PlacementStage
                 double[] color = COLORS[index % COLORS.length];
                 index += 1;
 
+                Vec3 baseDelta = this.groupDelta();
                 Vec3 prev = null;
 
                 for (Vec3 cur : cache.samples)
                 {
                     if (prev != null)
                     {
-                        batch.line(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z, 2.4F, (float) color[0], (float) color[1], (float) color[2], 0.9F);
+                        batch.line(prev.x + baseDelta.x, prev.y + baseDelta.y, prev.z + baseDelta.z,
+                            cur.x + baseDelta.x, cur.y + baseDelta.y, cur.z + baseDelta.z, 2.4F, (float) color[0], (float) color[1], (float) color[2], 0.9F);
                     }
 
                     prev = cur;
@@ -2051,12 +2079,12 @@ public final class PlacementStage
                 Rig start = cache.start;
                 Rig end = cache.end;
 
-                batch.box(start.x, start.y, start.z, 8F, 0.3F, 1F, 0.45F, 1F);
-                batch.box(end.x, end.y, end.z, 8F, 1F, 0.35F, 0.3F, 1F);
+                batch.box(start.x + baseDelta.x, start.y + baseDelta.y, start.z + baseDelta.z, 8F, 0.3F, 1F, 0.45F, 1F);
+                batch.box(end.x + baseDelta.x, end.y + baseDelta.y, end.z + baseDelta.z, 8F, 1F, 0.35F, 0.3F, 1F);
 
                 for (Vec3 k : cache.keyPoses)
                 {
-                    batch.box(k.x, k.y, k.z, 5F, 0.95F, 0.88F, 0.35F, 0.95F);
+                    batch.box(k.x + baseDelta.x, k.y + baseDelta.y, k.z + baseDelta.z, 5F, 0.95F, 0.88F, 0.35F, 0.95F);
                 }
 
                 float localNow = this.previewLocalTime(mc);

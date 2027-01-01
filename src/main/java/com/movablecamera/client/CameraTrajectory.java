@@ -29,8 +29,83 @@ public final class CameraTrajectory
     private static final float[] KEY = {1.00F, 0.90F, 0.35F};
     private static final float[] CURRENT = {1.00F, 0.42F, 0.95F};
 
+    /* Static trajectory cache: the sampled path only changes when the clip/film data changes.
+     * Cursor-only changes evaluate a single fresh pose instead of rebuilding the whole path. */
+    private static Film cachedFilm;
+    private static MovableCameraClip cachedClip;
+    private static long cachedSignature;
+    private static com.movablecamera.clip.CameraPipelineSnapshot cachedSnapshot;
+    private static mchorse.bbs_mod.utils.clips.Clip cachedSelfCopy;
+    private static java.util.List<Float> cachedPathTimes;
+    private static TreeSet<Float> cachedKeyTicks;
+    private static java.util.Map<Float, Rig> cachedPoses;
+    private static float cachedDuration;
+
     private CameraTrajectory()
     {}
+
+    /** Drops the cached snapshot/samples (called on film edit transactions and preset commits). */
+    public static void invalidate()
+    {
+        cachedFilm = null;
+        cachedClip = null;
+        cachedSnapshot = null;
+        cachedSelfCopy = null;
+        cachedPathTimes = null;
+        cachedKeyTicks = null;
+        cachedPoses = null;
+    }
+
+    private static long signature(UIFilmPanel panel, Film film, MovableCameraClip clip, int duration)
+    {
+        long h = 1469598103934665603L;
+        h = mix(h, System.identityHashCode(film));
+        h = mix(h, System.identityHashCode(clip));
+        h = mix(h, clip.tick.get());
+        h = mix(h, clip.layer.get());
+        h = mix(h, duration);
+        h = mix(h, Double.doubleToLongBits(clip.anchorYaw.get()));
+        h = mix(h, Double.doubleToLongBits(clip.anchorPitch.get()));
+        h = mix(h, Double.doubleToLongBits(clip.anchorRoll.get()));
+        h = mix(h, Double.doubleToLongBits(clip.anchorPos.get().x));
+        h = mix(h, Double.doubleToLongBits(clip.anchorPos.get().y));
+        h = mix(h, Double.doubleToLongBits(clip.anchorPos.get().z));
+        h = mix(h, clip.anchorMode.get());
+        h = mix(h, clip.followPitch.get() ? 1 : 0);
+        h = mix(h, clip.additive.get() ? 1 : 0);
+        h = mix(h, clip.enabled.get() ? 1 : 0);
+        h = mix(h, clip.segments.all().size());
+        h = mix(h, film.camera.get().size());
+        for (mchorse.bbs_mod.utils.clips.Clip c : film.camera.get())
+        {
+            h = mix(h, System.identityHashCode(c));
+            h = mix(h, c.tick.get());
+            h = mix(h, c.layer.get());
+            h = mix(h, c.duration.get());
+            h = mix(h, c.enabled.get() ? 1 : 0);
+            if (c instanceof mchorse.bbs_mod.camera.clips.overwrite.KeyframeClip cc)
+            {
+                h = mix(h, cc.additive.get() ? 1 : 0);
+            }
+        }
+        for (KeyframeChannel<Double> ch : new KeyframeChannel[] {clip.x, clip.y, clip.z, clip.yaw, clip.pitch, clip.roll, clip.fov, clip.distance})
+        {
+            int n = ch.getKeyframes().size();
+            h = mix(h, n);
+            for (int i = 0; i < n; i++)
+            {
+                h = mix(h, Float.floatToIntBits(ch.getKeyframes().get(i).getTick()));
+                Object v = ch.getKeyframes().get(i).getValue();
+                h = mix(h, v instanceof Number ? Double.doubleToLongBits(((Number) v).doubleValue()) : 0L);
+            }
+        }
+        return h;
+    }
+
+    private static long mix(long h, long v)
+    {
+        return (h ^ v) * 1099511628211L;
+    }
 
     public static void render(WorldRenderContext context, UIFilmPanel panel, MovableCameraClip clip, float cursorTick)
     {
@@ -54,70 +129,103 @@ public final class CameraTrajectory
         }
 
         float current = clamp(cursorTick - clip.tick.get(), 0F, duration);
-        /* One sample per tick (like BBS's motion path); very long shots are capped at 240 samples. */        float step = Math.max(1F, duration / 240F);
         Area viewport = panel.preview.getViewport();
         WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, panel.getCamera());
 
         try
         {
-            /* Sample all needed times in ascending order on ONE isolated deep-copied pipeline snapshot:
-             * formal clips' runtime caches are never touched, and history-dependent layers (DragClip)
-             * evolve in chronological order. */
-            java.util.List<Float> pathTimes = new java.util.ArrayList<>();
+            long sig = signature(panel, film, clip, duration);
+            boolean cacheHit = cachedFilm == film && cachedClip == clip && cachedSignature == sig
+                && cachedSnapshot != null && cachedSelfCopy != null && cachedCheck(cachedSelfCopy, clip);
 
-            pathTimes.add(0F);
-
-            for (float t = step; ; t += step)
+            if (!cacheHit)
             {
-                float sampleT = Math.min(t, duration);
+                invalidate();
 
-                pathTimes.add(sampleT);
+                /* One sample per tick; very long shots capped at 240 samples. All path samples are
+                 * evaluated once here on an isolated deep-copied pipeline snapshot. */
+                float step = Math.max(1F, duration / 240F);
+                java.util.List<Float> pathTimes = new java.util.ArrayList<>();
 
-                if (sampleT >= duration)
+                pathTimes.add(0F);
+
+                for (float t = step; ; t += step)
                 {
-                    break;
+                    float sampleT = Math.min(t, duration);
+
+                    pathTimes.add(sampleT);
+
+                    if (sampleT >= duration)
+                    {
+                        break;
+                    }
                 }
+
+                TreeSet<Float> keyTicks = new TreeSet<>();
+
+                collect(keyTicks, clip.x);
+                collect(keyTicks, clip.y);
+                collect(keyTicks, clip.z);
+                collect(keyTicks, clip.yaw);
+                collect(keyTicks, clip.pitch);
+                collect(keyTicks, clip.roll);
+                collect(keyTicks, clip.fov);
+                collect(keyTicks, clip.distance);
+
+                TreeSet<Float> allTimes = new TreeSet<>(pathTimes);
+
+                for (float tick : keyTicks)
+                {
+                    if (tick >= 0F && tick <= duration)
+                    {
+                        allTimes.add(tick);
+                    }
+                }
+
+                allTimes.add(0F);
+                allTimes.add((float) duration);
+
+                com.movablecamera.clip.CameraPipelineSnapshot snapshot =
+                    new com.movablecamera.clip.CameraPipelineSnapshot(film.camera, film.camera.getFactory());
+                mchorse.bbs_mod.utils.clips.Clip selfCopy = snapshot.copyOf(clip);
+                java.util.Map<Float, Rig> poses = new java.util.HashMap<>();
+
+                for (Float tObj : allTimes)
+                {
+                    float localT = tObj;
+                    float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(clip.tick.get(), duration, localT);
+                    float filmTime = clip.tick.get() + localT;
+                    mchorse.bbs_mod.camera.data.Position pos = snapshot.evaluate(
+                        (int) tf[0], tf[1], null, MovableCameraClip.curveFrames(film, filmTime), clip.layer.get(), selfCopy);
+
+                    poses.put(localT, MovableCameraClip.poseOf(pos));
+                }
+
+                cachedFilm = film;
+                cachedClip = clip;
+                cachedSignature = sig;
+                cachedSnapshot = snapshot;
+                cachedSelfCopy = selfCopy;
+                cachedPathTimes = pathTimes;
+                cachedKeyTicks = keyTicks;
+                cachedPoses = poses;
+                cachedDuration = duration;
             }
 
-            TreeSet<Float> keyTicks = new TreeSet<>();
+            java.util.List<Float> pathTimes = cachedPathTimes;
+            TreeSet<Float> keyTicks = cachedKeyTicks;
+            java.util.Map<Float, Rig> poses = cachedPoses;
 
-            collect(keyTicks, clip.x);
-            collect(keyTicks, clip.y);
-            collect(keyTicks, clip.z);
-            collect(keyTicks, clip.yaw);
-            collect(keyTicks, clip.pitch);
-            collect(keyTicks, clip.roll);
-            collect(keyTicks, clip.fov);
-            collect(keyTicks, clip.distance);
-
-            TreeSet<Float> allTimes = new TreeSet<>(pathTimes);
-
-            for (float tick : keyTicks)
+            /* Cursor-only change: one fresh evaluation instead of rebuilding the path cache. */
+            if (!poses.containsKey(current))
             {
-                if (tick >= 0F && tick <= duration)
-                {
-                    allTimes.add(tick);
-                }
-            }
-
-            allTimes.add(current);
-            allTimes.add(0F);
-            allTimes.add((float) duration);
-
-            com.movablecamera.clip.CameraPipelineSnapshot snapshot =
-                new com.movablecamera.clip.CameraPipelineSnapshot(film.camera, film.camera.getFactory());
-            mchorse.bbs_mod.utils.clips.Clip selfCopy = snapshot.copyOf(clip);
-            java.util.Map<Float, Rig> poses = new java.util.HashMap<>();
-
-            for (Float tObj : allTimes)
-            {
-                float localT = tObj;
-                float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(clip.tick.get(), duration, localT);
-                float filmTime = clip.tick.get() + localT;
-                mchorse.bbs_mod.camera.data.Position pos = snapshot.evaluate(
-                    (int) tf[0], tf[1], null, MovableCameraClip.curveFrames(film, filmTime), clip.layer.get(), selfCopy);
-
-                poses.put(localT, MovableCameraClip.poseOf(pos));
+                float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(clip.tick.get(), duration, current);
+                float filmTime = clip.tick.get() + current;
+                mchorse.bbs_mod.camera.data.Position pos = cachedSnapshot.evaluate(
+                    (int) tf[0], tf[1], null, MovableCameraClip.curveFrames(film, filmTime), clip.layer.get(), cachedSelfCopy);
+                Rig nowPose = MovableCameraClip.poseOf(pos);
+                Rig currentPose = nowPose;
+                poses.put(current, currentPose);
             }
 
             /* Sampled curve evaluated through the film camera pipeline (lower layers, additive,
@@ -205,6 +313,11 @@ public final class CameraTrajectory
         {
             batch.finish();
         }
+    }
+
+    private static boolean cachedCheck(mchorse.bbs_mod.utils.clips.Clip selfCopy, MovableCameraClip clip)
+    {
+        return selfCopy instanceof MovableCameraClip copy && copy != clip;
     }
 
     private static void collect(TreeSet<Float> ticks, KeyframeChannel<Double> channel)
