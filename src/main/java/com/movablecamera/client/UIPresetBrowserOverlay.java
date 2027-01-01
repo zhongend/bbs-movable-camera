@@ -2,6 +2,7 @@ package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Vec3;
+import com.movablecamera.preset.MovableCameraSettings;
 import com.movablecamera.preset.PresetDependencies;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetKind;
@@ -69,8 +70,9 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
     private final List<PresetListRow> rows = new ArrayList<>();
     private String selectedId = "";
     private String targetEntityId = "";
-    private boolean autoPlay = true;
+    private boolean autoPlay;
     private boolean updatingWidgets;
+    private UIButton favoriteSelected;
 
     private double placeX;
     private double placeY;
@@ -88,6 +90,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
         this.filmPanel = filmPanel;
         this.store = store;
+        this.autoPlay = MovableCameraSettings.autoPlay();
 
         Vec3 initial = PresetUi.defaultPlacement(filmPanel, null);
 
@@ -238,6 +241,9 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         UIButton importBbs = new UIButton(MCKeys.BTN_IMPORT_BBS, (b) -> this.importBbsPresets());
         importBbs.tooltip(MCKeys.BTN_IMPORT_BBS_TOOLTIP);
 
+        this.favoriteSelected = new UIButton(MCKeys.BTN_FAVORITE, (b) -> this.toggleFavorite());
+        this.favoriteSelected.tooltip(MCKeys.BTN_UNFAVORITE);
+
         UIButton refresh = new UIButton(MCKeys.BTN_REFRESH, (b) ->
         {
             this.store.reload();
@@ -248,7 +254,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         });
         refresh.tooltip(MCKeys.BTN_REFRESH_TIP);
 
-        UIElement importRow = UI.row(4, 0, 20, importBbs, refresh);
+        UIElement importRow = UI.row(4, 0, 20, importBbs, this.favoriteSelected, refresh);
 
         importRow.relative(this.left).x(0).y(1F, -74).w(1F).h(20);
 
@@ -463,6 +469,11 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.applyButton.setEnabled(true);
         this.applyCalibrateButton.setEnabled(true);
 
+        if (this.favoriteSelected != null)
+        {
+            this.favoriteSelected.label = entry.favorite ? MCKeys.BTN_UNFAVORITE : MCKeys.BTN_FAVORITE;
+        }
+
         PresetPrecheck.Result pre = PresetPrecheck.check(entry);
 
         this.nameLabel.label = PresetUi.key(PresetUi.rowTitle(entry));
@@ -634,7 +645,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         }
         else if (mode == 2)
         {
-            Vec3 ahead = PresetUi.placementAhead(camera, 4D);
+            Vec3 ahead = PresetUi.placementAhead(camera, MovableCameraSettings.placeDistance());
 
             this.placeX = ahead.x;
             this.placeY = ahead.y;
@@ -657,6 +668,11 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             this.precheckLabel.label = MCKeys.PRECHECK_STRUCTURE_ERROR;
             this.precheckLabel.color(0xff8787, false);
         }
+        else if (pre.emptyPreset)
+        {
+            this.precheckLabel.label = MCKeys.DEP_KIND_EMPTY;
+            this.precheckLabel.color(0xff8787, false);
+        }
         else if (pre.invalidSlotBinding)
         {
             this.precheckLabel.label = MCKeys.PRECHECK_SLOT_ERROR;
@@ -671,6 +687,11 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         {
             this.precheckLabel.label = MCKeys.PRECHECK_STATIC_CAMERA;
             this.precheckLabel.color(0xf0c46c, false);
+        }
+        else if (pre.characterDrivenMotion && pre.cameraCount > 0)
+        {
+            this.precheckLabel.label = MCKeys.PRECHECK_CHARACTER_MOTION;
+            this.precheckLabel.color(0x8fd3ff, false);
         }
         else if (pre.cameraCount == 0 && pre.characterCount > 0)
         {
@@ -722,7 +743,9 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
         if (pre.blockingWithoutFilmTarget())
         {
-            String reason = pre.invalidSlotBinding ? MCKeys.PRECHECK_SLOT_ERROR.get() : MCKeys.PRECHECK_STRUCTURE_ERROR.get();
+            String reason = pre.structureError ? MCKeys.PRECHECK_STRUCTURE_ERROR.get()
+                : pre.emptyPreset ? MCKeys.DEP_KIND_EMPTY.get()
+                : MCKeys.PRECHECK_SLOT_ERROR.get();
 
             this.setStatus(reason, MCKeys.PRECHECK_FIX_HINT.get(), 0xff7b7b);
             PresetUi.notify(context, true, reason);
@@ -765,6 +788,30 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         this.rebuildDetails();
     }
 
+    private void toggleFavorite()
+    {
+        PresetEntry saved = this.store.get(this.selectedId);
+
+        if (saved == null)
+        {
+            return;
+        }
+
+        boolean target = !saved.favorite;
+
+        if (PresetUi.toggleFavorite(this.store, saved.id))
+        {
+            this.refreshList();
+            this.rebuildDetails();
+            this.setStatus((target ? MCKeys.BTN_FAVORITE : MCKeys.BTN_UNFAVORITE).get(), "", 0x9fd0a8);
+        }
+        else
+        {
+            this.setStatus(MCKeys.MSG_FAVORITE_FAILED.get(), MCKeys.MSG_STORE_ERROR.get(), 0xff7b7b);
+            PresetUi.notify(this.getContext(), true, MCKeys.MSG_FAVORITE_FAILED.get());
+        }
+    }
+
     private void applySelectedForce(boolean andCalibrate)
     {
         UIContext context = this.getContext();
@@ -783,8 +830,8 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             Vec3 placement = new Vec3(this.placeX, this.placeY, this.placeZ);
             boolean autoPlay = !andCalibrate && this.autoPlay;
 
-            /* Close browser first, ensure film editor is active, then open non-committal placement stage. */
-            this.close();
+            /* Close every overlay of our preset flow (browser + settings/dependency layers). */
+            PresetUi.closePresetOverlays(context);
 
             if (panel.dashboard != null && panel.dashboard.getPanels().panel != panel)
             {
@@ -800,7 +847,9 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
         {
             MovableCameraClientAddon.LOGGER.error("Failed to apply preset {} ({}): {}", entry.id, entry.name, e.toString(), e);
 
-            String reason = MCKeys.BROWSE_APPLY_FAILED.get() + ": " + PresetUi.errorText(e);
+            String reason = e instanceof PlacementStage.EntryException
+                ? PresetUi.errorText(e)
+                : MCKeys.BROWSE_APPLY_FAILED.get() + ": " + PresetUi.errorText(e);
 
             this.setStatus(reason, MCKeys.APPLY_ERROR_RECOVERY_HINT.get(), 0xff7b7b);
             PresetUi.notify(context, true, reason);
@@ -966,6 +1015,10 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
 
             entry.name = name;
             entry.category = category == null ? "" : category.trim();
+            if (entry.category.isEmpty())
+            {
+                entry.category = MovableCameraSettings.defaultCategory();
+            }
             entry.description = description == null ? "" : description.trim();
             entry.tags.addAll(PresetEntry.parseTags(tags));
             entry.kind = PresetKind.SCENE;
@@ -980,7 +1033,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
                 this.setStatus(MCKeys.BROWSE_APPLY_FAILED.get() + ": " + PresetUi.errorText(e), "", 0xff7b7b);
                 PresetUi.notify(this.getContext(), true, MCKeys.MSG_BUNDLE_CHARACTER_MISSING.get() + ": " + PresetUi.errorText(e));
 
-                return;
+                return false;
             }
 
             PresetEntry created = this.store.create(entry);
@@ -990,7 +1043,7 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
                 PresetUi.notify(this.getContext(), true, MCKeys.MSG_STORE_ERROR.get());
                 this.setStatus(MCKeys.MSG_STORE_ERROR.get(), "", 0xff7b7b);
 
-                return;
+                return false;
             }
 
             this.revealSelectionInList();
@@ -1002,6 +1055,8 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             this.rebuildDetails();
             this.setStatus(MCKeys.BROWSE_CAPTURED.get(), "", 0x9fd0a8);
             PresetUi.notify(this.getContext(), false, MCKeys.BROWSE_CAPTURED.get());
+
+            return true;
         });
 
         UIOverlay.addOverlay(context, dialog, 360, 0.72F);

@@ -100,14 +100,24 @@ public final class PresetStore
         return this.trashDir;
     }
 
+    /** Idempotent registration: adding the same listener instance twice never double-registers it. */
     public void addListener(Runnable listener)
     {
-        this.listeners.add(listener);
+        if (listener != null && !this.listeners.contains(listener))
+        {
+            this.listeners.add(listener);
+        }
     }
 
     public void removeListener(Runnable listener)
     {
         this.listeners.remove(listener);
+    }
+
+    /** Number of currently registered listeners (diagnostics and lifecycle verification). */
+    public int listenerCount()
+    {
+        return this.listeners.size();
     }
 
     private void notifyListeners()
@@ -1045,22 +1055,98 @@ public final class PresetStore
                 continue;
             }
 
+            String relKey = relative.isEmpty() ? file.getName() : relative + "/" + file.getName();
+            String fileHash;
+
+            try
+            {
+                fileHash = ImportSourceMarker.sha256Hex(file);
+            }
+            catch (Exception hashFailed)
+            {
+                LOGGER.warn("Could not read source file {} for import identity: {}", file.getName(), hashFailed.toString());
+
+                if (errorsOut != null)
+                {
+                    errorsOut.add(file.getName() + ": could not read source file for import identity (" + hashFailed.getMessage() + ")");
+                }
+
+                continue;
+            }
+
+            PresetEntry existingMatch = this.findImportMarkerEntry(relKey, fileHash, true);
+
+            if (existingMatch != null)
+            {
+                ImportSourceMarker marker = ImportSourceMarker.parse(existingMatch.source);
+
+                if (marker != null && marker.archived && !marker.legacy)
+                {
+                    /* Already archived & imported with identical path and content. */
+                    continue;
+                }
+
+                /* Same file still awaiting archive: retry archiving only, never create a duplicate preset. */
+                this.retryArchiveOnly(existingMatch, file, relKey, relative, doneRoot, fileHash, errorsOut);
+
+                continue;
+            }
+
             try
             {
                 PresetEntry entry = this.importFile(file, relative);
 
-                imported.add(entry);
+                File done = this.moveToArchive(file, doneRoot, relative);
 
-                File done = new File(doneRoot, relative.isEmpty() ? file.getName() : relative + "/" + file.getName());
-
-                done.getParentFile().mkdirs();
-
-                try
+                if (done != null)
                 {
-                    Files.move(file.toPath(), done.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    PresetEntry marked = entry.copy();
+
+                    marked.source = ImportSourceMarker.of(relKey, fileHash, true).encode();
+
+                    if (this.save(marked))
+                    {
+                        imported.add(marked);
+                    }
+                    else
+                    {
+                        imported.add(entry);
+
+                        if (errorsOut != null)
+                        {
+                            errorsOut.add(file.getName() + ": imported and archived, but saving the source marker failed (save returned false)");
+                        }
+                    }
                 }
-                catch (IOException ignored)
-                {}
+                else
+                {
+                    /* Preset created, archive failed: persist a content-hash pending marker on a copy so
+                     * disk and memory stay consistent only if the marker save actually succeeded. */
+                    PresetEntry marked = entry.copy();
+
+                    marked.source = ImportSourceMarker.of(relKey, fileHash, false).encode();
+
+                    String reason = "imported, but archiving the source failed (archiving failed; source kept for retry)";
+
+                    if (!this.save(marked))
+                    {
+                        if (errorsOut != null)
+                        {
+                            errorsOut.add(file.getName() + ": " + reason + "; additionally saving the source marker failed (save returned false)");
+                        }
+
+                        imported.add(entry);
+                    }
+                    else
+                    {
+                        if (errorsOut != null)
+                        {
+                            errorsOut.add(file.getName() + ": " + reason);
+                        }
+
+                        imported.add(marked);
+                    }
+                }
             }
             catch (Exception e)
             {
@@ -1070,6 +1156,131 @@ public final class PresetStore
                 {
                     errorsOut.add(file.getName() + ": " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
                 }
+            }
+        }
+    }
+
+    /**
+     * Finds an existing entry tracking {@code relKey}: exact non-legacy content-hash match first,
+     * then (when {@code allowLegacy} is true) a legacy path-only marker for upgrade.
+     */
+    private PresetEntry findImportMarkerEntry(String relKey, String fileHash, boolean allowLegacy)
+    {
+        PresetEntry legacyFallback = null;
+
+        for (PresetEntry entry : this.entries.values())
+        {
+            ImportSourceMarker marker = ImportSourceMarker.parse(entry.source);
+
+            if (marker == null || !relKey.equals(marker.relativePath))
+            {
+                continue;
+            }
+
+            if (marker.legacy)
+            {
+                if (allowLegacy && legacyFallback == null)
+                {
+                    legacyFallback = entry;
+                }
+
+                continue;
+            }
+
+            if (marker.matches(relKey, fileHash))
+            {
+                return entry;
+            }
+        }
+
+        return legacyFallback;
+    }
+
+    /** Retries archiving a previously unarchived source file without creating another preset. */
+    private void retryArchiveOnly(PresetEntry existing, File file, String relKey, String relative, File doneRoot, String fileHash, List<String> errorsOut)
+    {
+        File done = this.moveToArchive(file, doneRoot, relative);
+
+        PresetEntry marked = existing.copy();
+
+        marked.source = ImportSourceMarker.of(relKey, fileHash, done != null).encode();
+
+        if (done != null)
+        {
+            if (!this.save(marked) && errorsOut != null)
+            {
+                errorsOut.add(file.getName() + ": archived on retry, but saving the updated source marker failed (save returned false)");
+            }
+
+            return;
+        }
+
+        if (!this.save(marked) && errorsOut != null)
+        {
+            errorsOut.add(file.getName() + ": archiving retry failed, and saving the source marker also failed (save returned false)");
+        }
+
+        if (errorsOut != null)
+        {
+            errorsOut.add(file.getName() + ": still pending archive (archiving retry failed; will retry on next import)");
+        }
+    }
+
+    /**
+     * Moves a consumed source file into a unique (never overwriting) location under {@code doneRoot}.
+     * Returns the target file on success, or null on any failure (mkdir/move), leaving source untouched.
+     */
+    private File moveToArchive(File source, File doneRoot, String relative)
+    {
+        try
+        {
+            File done = uniqueArchiveTarget(doneRoot, relative, source.getName());
+            File parent = done.getParentFile();
+
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs())
+            {
+                return null;
+            }
+
+            Files.move(source.toPath(), done.toPath());
+
+            return done.isFile() ? done : null;
+        }
+        catch (Exception archiveFailed)
+        {
+            LOGGER.warn("Could not archive source file {}: {}", source.getName(), archiveFailed.toString());
+
+            return null;
+        }
+    }
+
+    /** First free archive path under {@code doneRoot}, adding -1, -2, ... before the extension. */
+    static File uniqueArchiveTarget(File doneRoot, String relative, String fileName)
+    {
+        File dir = relative.isEmpty() ? doneRoot : new File(doneRoot, relative);
+        File candidate = new File(dir, fileName);
+
+        if (!candidate.exists())
+        {
+            return candidate;
+        }
+
+        String stem = fileName;
+        String ext = "";
+
+        if (fileName.toLowerCase(Locale.ROOT).endsWith(".json"))
+        {
+            stem = fileName.substring(0, fileName.length() - 5);
+            ext = ".json";
+        }
+
+        for (int i = 1; ; i++)
+        {
+            File next = new File(dir, stem + "-" + i + ext);
+
+            if (!next.exists())
+            {
+                return next;
             }
         }
     }

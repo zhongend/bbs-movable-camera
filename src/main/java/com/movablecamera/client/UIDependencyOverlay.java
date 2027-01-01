@@ -1,5 +1,6 @@
 package com.movablecamera.client;
 
+import com.movablecamera.preset.DependencyOverlayState;
 import com.movablecamera.preset.PresetDependencies;
 import com.movablecamera.preset.PresetEntry;
 import com.movablecamera.preset.PresetStore;
@@ -33,15 +34,22 @@ import java.util.List;
  */
 public class UIDependencyOverlay extends UIOverlayPanel
 {
-    private final PresetEntry entry;
+    private PresetEntry entry;
     private final PresetStore store;
     private final Runnable onProceed;
     private final Runnable onChanged;
+    private final Runnable onCloseAction;
+    private final DependencyOverlayState.ProceedGate proceedGate = new DependencyOverlayState.ProceedGate();
 
     private final UIScrollView body;
     private final UIElement bottom;
 
     public UIDependencyOverlay(PresetEntry entry, PresetStore store, Runnable onProceed, Runnable onChanged)
+    {
+        this(entry, store, onProceed, onChanged, null);
+    }
+
+    public UIDependencyOverlay(PresetEntry entry, PresetStore store, Runnable onProceed, Runnable onChanged, Runnable onCloseAction)
     {
         super(MCKeys.DEP_TITLE);
 
@@ -49,6 +57,7 @@ public class UIDependencyOverlay extends UIOverlayPanel
         this.store = store;
         this.onProceed = onProceed;
         this.onChanged = onChanged;
+        this.onCloseAction = onCloseAction;
 
         this.body = new UIScrollView(ScrollDirection.VERTICAL);
         this.body.relative(this.content).xy(8, 6).w(1F, -16).h(1F, -36);
@@ -84,25 +93,70 @@ public class UIDependencyOverlay extends UIOverlayPanel
             }
         }
 
-        UIButton close = new UIButton(UIKeys.GENERAL_CLOSE, (b) -> this.close());
-
-        if (this.onProceed != null)
+        if (DependencyOverlayState.showBlockedHint(report, this.onProceed != null))
         {
-            UIButton proceed = new UIButton(MCKeys.DEP_PROCEED, (b) ->
-            {
-                this.close();
-                this.onProceed.run();
-            });
+            this.body.add(UI.label(MCKeys.DEP_CANNOT_PROCEED, 16, 0xff9a9a));
+        }
 
-            this.bottom.add(UI.row(close, proceed));
+        UIButton close = new UIButton(UIKeys.GENERAL_CLOSE, (b) -> this.closeAndNotify());
+
+        if (DependencyOverlayState.showProceedButton(report, this.onProceed != null))
+        {
+            DependencyOverlayState.Mode mode = DependencyOverlayState.modeFor(report, true);
+            UIButton proceed = new UIButton(mode == DependencyOverlayState.Mode.CONTINUE_OK ? MCKeys.DEP_CONTINUE_OK : MCKeys.DEP_PROCEED, (b) -> this.runProceed());
+
+            UIElement row = UI.row(close, proceed);
+
+            row.relative(this.bottom).xy(0, 0).w(1F).h(20);
+            this.bottom.add(row);
         }
         else
         {
-            this.bottom.add(close.relative(this.bottom).w(1F).h(20));
+            close.relative(this.bottom).xy(0, 0).w(1F).h(20);
+            this.bottom.add(close);
         }
 
         this.body.resize();
         this.bottom.resize();
+    }
+
+    /** Close button: closes this overlay first, then advances any caller-supplied close continuation. */
+    public void closeAndNotify()
+    {
+        this.close();
+
+        if (this.onCloseAction != null)
+        {
+            this.onCloseAction.run();
+        }
+    }
+
+    /**
+     * Proceed callback guarded by a single-shot gate and a fresh re-analysis of the current entry so
+     * state C can never be forced and double clicks never run the continuation twice.
+     */
+    public boolean runProceed()
+    {
+        PresetDependencies.Report fresh = PresetDependencies.analyze(this.entry);
+
+        if (!this.proceedGate.tryInvoke(fresh))
+        {
+            if (fresh.hasBlockingIssues())
+            {
+                this.rebuild();
+            }
+
+            return false;
+        }
+
+        this.close();
+
+        if (this.onProceed != null)
+        {
+            this.onProceed.run();
+        }
+
+        return true;
     }
 
     private void addIssue(PresetDependencies.Issue issue, PresetDependencies.Report report)
@@ -218,7 +272,8 @@ public class UIDependencyOverlay extends UIOverlayPanel
                 return;
             }
 
-            int replaced = PresetDependencies.replaceLink(this.entry, target, newLink);
+            PresetEntry candidate = this.entry.copy();
+            int replaced = PresetDependencies.replaceLink(candidate, target, newLink);
 
             if (replaced <= 0)
             {
@@ -227,11 +282,15 @@ public class UIDependencyOverlay extends UIOverlayPanel
                 return;
             }
 
-            if (this.store != null)
+            if (this.store != null && !this.store.save(candidate))
             {
-                this.store.save(this.entry);
+                /* Nothing in memory was mutated: the original entry stays authoritative. */
+                PresetUi.notify(this.getContext(), true, MCKeys.DEP_SAVE_FAILED.get());
+
+                return;
             }
 
+            this.entry = candidate;
             PresetUi.notify(this.getContext(), false, MCKeys.DEP_REBOUND.get());
 
             if (this.onChanged != null)
@@ -250,21 +309,28 @@ public class UIDependencyOverlay extends UIOverlayPanel
 
     private void rebind(int cameraIndex, int segmentIndex, int slot)
     {
-        if (PresetDependencies.reassignBinding(this.entry, cameraIndex, segmentIndex, slot))
+        PresetEntry candidate = this.entry.copy();
+
+        if (!PresetDependencies.reassignBinding(candidate, cameraIndex, segmentIndex, slot))
         {
-            if (this.store != null)
-            {
-                this.store.save(this.entry);
-            }
-
-            PresetUi.notify(this.getContext(), false, MCKeys.DEP_REBOUND.get());
-
-            if (this.onChanged != null)
-            {
-                this.onChanged.run();
-            }
-
-            this.rebuild();
+            return;
         }
+
+        if (this.store != null && !this.store.save(candidate))
+        {
+            PresetUi.notify(this.getContext(), true, MCKeys.DEP_SAVE_FAILED.get());
+
+            return;
+        }
+
+        this.entry = candidate;
+        PresetUi.notify(this.getContext(), false, MCKeys.DEP_REBOUND.get());
+
+        if (this.onChanged != null)
+        {
+            this.onChanged.run();
+        }
+
+        this.rebuild();
     }
 }

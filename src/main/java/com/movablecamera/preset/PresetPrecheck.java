@@ -21,10 +21,14 @@ public final class PresetPrecheck
     public static final class Result
     {
         public boolean structureError;
+        /** Valid shape but contains no cameras and no characters. */
+        public boolean emptyPreset;
         public boolean legacyNeedsEntity;
         public boolean invalidSlotBinding;
         public boolean additiveCamera;
         public boolean staticCamera;
+        /** Locally keyed camera is constant but may move because of a character binding or switches. */
+        public boolean characterDrivenMotion;
         public int cameraCount;
         public int characterCount;
         public int cameraKeyframes;
@@ -52,15 +56,21 @@ public final class PresetPrecheck
         }
 
         MapType payload = entry.payload;
+        PresetStructure.Shape shape;
 
-        if (entry.kind == PresetKind.CAMERA)
+        try
         {
-            if (!payload.has("camera", BaseType.TYPE_MAP))
-            {
-                result.structureError = true;
+            shape = PresetStructure.validate(entry.kind, payload);
+        }
+        catch (IllegalArgumentException e)
+        {
+            result.structureError = true;
 
-                return result;
-            }
+            return result;
+        }
+
+        if (shape == PresetStructure.Shape.SINGLE_CAMERA)
+        {
 
             MapType camera = payload.getMap("camera");
 
@@ -68,19 +78,18 @@ public final class PresetPrecheck
             result.legacyNeedsEntity = camera.getInt("anchor_mode", 0) == 1;
             result.additiveCamera = camera.getBool("additive", false);
             result.staticCamera = isStaticCamera(camera);
+
+            if (result.staticCamera && cameraCanMove(camera))
+            {
+                result.staticCamera = false;
+                result.characterDrivenMotion = true;
+            }
             result.durationTicks = entry.duration();
 
             for (String channel : CAMERA_CHANNELS)
             {
                 result.cameraKeyframes += channelKeyframes(camera, channel);
             }
-
-            return result;
-        }
-
-        if (!payload.has("replays", BaseType.TYPE_LIST) || !payload.has("cameras", BaseType.TYPE_LIST))
-        {
-            result.structureError = true;
 
             return result;
         }
@@ -153,9 +162,57 @@ public final class PresetPrecheck
         }
 
         result.staticCamera = result.cameraCount > 0 && allCamerasStatic(cameras);
+        result.characterDrivenMotion = result.cameraCount > 0 && !result.staticCamera && allCamerasLocallyStaticButDriven(cameras);
+        result.emptyPreset = !result.structureError && result.cameraCount == 0 && result.characterCount == 0;
         result.durationTicks = entry.duration();
 
         return result;
+    }
+
+    /**
+     * Whether a locally static camera can still move in the world: an entity reference follows a
+     * moving character, a binding switch changes the reference pose, and additive mode composes
+     * with lower layers. Such presets must not claim "the camera will not move".
+     */
+    private static boolean cameraCanMove(MapType clip)
+    {
+        if (clip == null)
+        {
+            return false;
+        }
+
+        if (clip.getInt("anchor_mode", 0) == 1)
+        {
+            return true;
+        }
+
+        if (clip.has("segments", BaseType.TYPE_LIST) && clip.getList("segments").size() > 0)
+        {
+            return true;
+        }
+
+        return clip.getBool("additive", false);
+    }
+
+    private static boolean allCamerasLocallyStaticButDriven(ListType cameras)
+    {
+        boolean any = false;
+
+        for (BaseType type : cameras)
+        {
+            if (type.isMap() && type.asMap().has("clip", BaseType.TYPE_MAP))
+            {
+                MapType clip = type.asMap().getMap("clip");
+                any = true;
+
+                if (!isStaticCamera(clip) || !cameraCanMove(clip))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return any;
     }
 
     private static boolean allCamerasStatic(ListType cameras)
@@ -167,8 +224,9 @@ public final class PresetPrecheck
             if (type.isMap() && type.asMap().has("clip", BaseType.TYPE_MAP))
             {
                 any = true;
+                MapType clip = type.asMap().getMap("clip");
 
-                if (!isStaticCamera(type.asMap().getMap("clip")))
+                if (!isStaticCamera(clip) || cameraCanMove(clip))
                 {
                     return false;
                 }

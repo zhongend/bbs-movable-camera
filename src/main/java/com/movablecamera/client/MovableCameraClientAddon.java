@@ -48,6 +48,9 @@ public class MovableCameraClientAddon implements BBSAddonMod
 
             return panel.getRunner().getContext();
         });
+
+        /* Keep placement safety checks running even when the preview HUD is not being drawn. */
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(client -> PlacementStage.tickSafety());
     }
 
     @Subscribe

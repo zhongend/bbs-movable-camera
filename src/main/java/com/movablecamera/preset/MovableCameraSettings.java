@@ -23,6 +23,9 @@ public final class MovableCameraSettings
     private static ValueFloat birdEyeDistanceScale;
     private static ValueFloat moveSnap;
     private static ValueString defaultCategory;
+    private static ValueFloat gizmoScale;
+    private static ValueBoolean showGizmoLabels;
+    private static ValueBoolean showGizmoDragValues;
 
     private MovableCameraSettings()
     {}
@@ -43,6 +46,9 @@ public final class MovableCameraSettings
             birdEyeDistanceScale = builder.getFloat("bird_eye_distance_scale", 1F, 0.5F, 3F);
             moveSnap = builder.getFloat("move_snap", 0.25F, 0F, 4F);
             defaultCategory = builder.getString("default_category", "");
+            gizmoScale = builder.getFloat("gizmo_scale", 1F, 0.5F, 1.5F);
+            showGizmoLabels = builder.getBoolean("show_gizmo_labels", true);
+            showGizmoDragValues = builder.getBoolean("show_gizmo_drag_values", true);
         });
     }
 
@@ -74,5 +80,20 @@ public final class MovableCameraSettings
     public static String defaultCategory()
     {
         return defaultCategory == null || defaultCategory.get() == null ? "" : defaultCategory.get();
+    }
+
+    public static float gizmoScale()
+    {
+        return gizmoScale == null ? 1F : gizmoScale.get();
+    }
+
+    public static boolean showGizmoLabels()
+    {
+        return showGizmoLabels == null || showGizmoLabels.get();
+    }
+
+    public static boolean showGizmoDragValues()
+    {
+        return showGizmoDragValues == null || showGizmoDragValues.get();
     }
 }

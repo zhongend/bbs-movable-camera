@@ -32,7 +32,7 @@ public final class CameraTrajectory
     private CameraTrajectory()
     {}
 
-    public static void render(WorldRenderContext context, UIFilmPanel panel, MovableCameraClip clip, int cursorTick)
+    public static void render(WorldRenderContext context, UIFilmPanel panel, MovableCameraClip clip, float cursorTick)
     {
         if (panel == null || !AnchorGizmo.previewOverlaysAllowed(panel.getController(), panel))
         {
@@ -54,89 +54,157 @@ public final class CameraTrajectory
         }
 
         float current = clamp(cursorTick - clip.tick.get(), 0F, duration);
-        /* One sample per tick (like BBS's motion path); very long shots are capped at 240 samples. */
-        float step = Math.max(1F, duration / 240F);
+        /* One sample per tick (like BBS's motion path); very long shots are capped at 240 samples. */        float step = Math.max(1F, duration / 240F);
         Area viewport = panel.preview.getViewport();
-        WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, panel.lastProjection.m11());
+        WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, panel.getCamera());
 
-        /* Sampled curve: past (cursor) blue-grey, future cyan. */
-        Rig previous = clip.cameraWorldAt(0F, film);
-        float previousT = 0F;
-
-        for (float t = step; ; t += step)
+        try
         {
-            float sampleT = Math.min(t, duration);
-            Rig sample = clip.cameraWorldAt(sampleT, film);
-            float[] color = previousT < current ? PAST : FUTURE;
+            /* Sample all needed times in ascending order on ONE isolated deep-copied pipeline snapshot:
+             * formal clips' runtime caches are never touched, and history-dependent layers (DragClip)
+             * evolve in chronological order. */
+            java.util.List<Float> pathTimes = new java.util.ArrayList<>();
 
-            batch.line(previous.x, previous.y, previous.z, sample.x, sample.y, sample.z, 2.6F, color[0], color[1], color[2], 0.95F);
+            pathTimes.add(0F);
 
-            previous = sample;
-            previousT = sampleT;
-
-            if (sampleT >= duration)
+            for (float t = step; ; t += step)
             {
-                break;
-            }
-        }
+                float sampleT = Math.min(t, duration);
 
-        /* Keyframe markers: a dot at every distinct keyed tick of the camera's channels. */
-        TreeSet<Float> keyTicks = new TreeSet<>();
+                pathTimes.add(sampleT);
 
-        collect(keyTicks, clip.x);
-        collect(keyTicks, clip.y);
-        collect(keyTicks, clip.z);
-        collect(keyTicks, clip.yaw);
-        collect(keyTicks, clip.pitch);
-        collect(keyTicks, clip.roll);
-        collect(keyTicks, clip.fov);
-        collect(keyTicks, clip.distance);
-
-        for (float tick : keyTicks)
-        {
-            if (tick < 0F || tick > duration)
-            {
-                continue;
+                if (sampleT >= duration)
+                {
+                    break;
+                }
             }
 
-            Rig pose = clip.cameraWorldAt(tick, film);
+            TreeSet<Float> keyTicks = new TreeSet<>();
 
-            batch.box(pose.x, pose.y, pose.z, 5F, KEY[0], KEY[1], KEY[2], 1F);
+            collect(keyTicks, clip.x);
+            collect(keyTicks, clip.y);
+            collect(keyTicks, clip.z);
+            collect(keyTicks, clip.yaw);
+            collect(keyTicks, clip.pitch);
+            collect(keyTicks, clip.roll);
+            collect(keyTicks, clip.fov);
+            collect(keyTicks, clip.distance);
+
+            TreeSet<Float> allTimes = new TreeSet<>(pathTimes);
+
+            for (float tick : keyTicks)
+            {
+                if (tick >= 0F && tick <= duration)
+                {
+                    allTimes.add(tick);
+                }
+            }
+
+            allTimes.add(current);
+            allTimes.add(0F);
+            allTimes.add((float) duration);
+
+            com.movablecamera.clip.CameraPipelineSnapshot snapshot =
+                new com.movablecamera.clip.CameraPipelineSnapshot(film.camera, film.camera.getFactory());
+            mchorse.bbs_mod.utils.clips.Clip selfCopy = snapshot.copyOf(clip);
+            java.util.Map<Float, Rig> poses = new java.util.HashMap<>();
+
+            for (Float tObj : allTimes)
+            {
+                float localT = tObj;
+                float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(clip.tick.get(), duration, localT);
+                float filmTime = clip.tick.get() + localT;
+                mchorse.bbs_mod.camera.data.Position pos = snapshot.evaluate(
+                    (int) tf[0], tf[1], null, MovableCameraClip.curveFrames(film, filmTime), clip.layer.get(), selfCopy);
+
+                poses.put(localT, MovableCameraClip.poseOf(pos));
+            }
+
+            /* Sampled curve evaluated through the film camera pipeline (lower layers, additive,
+             * envelope) so the drawn path matches actual playback. Past/future split at cursor. */
+            Rig previous = poses.get(0F);
+            float previousT = 0F;
+
+            for (int i = 1; i < pathTimes.size(); i++)
+            {
+                float sampleT = pathTimes.get(i);
+                Rig sample = poses.get(sampleT);
+                float[] color = previousT < current ? PAST : FUTURE;
+
+                batch.line(previous.x, previous.y, previous.z, sample.x, sample.y, sample.z, 2.6F, color[0], color[1], color[2], 0.95F);
+
+                previous = sample;
+                previousT = sampleT;
+            }
+
+            /* Keyframe markers: start/end take priority; dense ordinary keys are thinned, never
+             * deleted from the actual data. */
+            int totalKeys = keyTicks.size();
+            int stride = totalKeys > 32 ? (int) Math.ceil(totalKeys / 24D) : 1;
+            int keyIndex = 0;
+
+            for (float tick : keyTicks)
+            {
+                boolean isEndpoint = tick <= 0F || tick >= duration;
+
+                if (!isEndpoint && keyIndex % stride != 0)
+                {
+                    keyIndex += 1;
+                    continue;
+                }
+
+                keyIndex += 1;
+
+                if (tick < 0F || tick > duration)
+                {
+                    continue;
+                }
+
+                Rig pose = poses.get(tick);
+
+                batch.box(pose.x, pose.y, pose.z, isEndpoint ? 6F : 5F, KEY[0], KEY[1], KEY[2], 1F);
+            }
+
+            /* Start and end of the shot. */
+            Rig start = poses.get(0F);
+
+            batch.box(start.x, start.y, start.z, 9F, START[0], START[1], START[2], 1F);
+
+            Rig end = poses.get((float) duration);
+
+            batch.box(end.x, end.y, end.z, 9F, END[0], END[1], END[2], 1F);
+
+            /* Camera position at the cursor tick. */
+            Rig now = poses.get(current);
+
+            batch.box(now.x, now.y, now.z, 11F, CURRENT[0], CURRENT[1], CURRENT[2], 1F);
+
+            /* In orbit/free inspection views the viewport is not looking through the film camera, so
+             * draw its look direction and up/right ticks so the shot's heading is visible at a glance. */
+            if (panel.getController().getPovMode() != mchorse.bbs_mod.ui.film.controller.UIFilmController.CAMERA_MODE_CAMERA)
+            {
+                com.movablecamera.core.Vec3 forward = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 0D, -1D));
+                com.movablecamera.core.Vec3 right = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(1D, 0D, 0D));
+                com.movablecamera.core.Vec3 up = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 1D, 0D));
+                double fx = now.x + forward.x * 2.2D;
+                double fy = now.y + forward.y * 2.2D;
+                double fz = now.z + forward.z * 2.2D;
+
+                batch.line(now.x, now.y, now.z, fx, fy, fz, 2.8F, 1.0F, 0.72F, 0.2F, 0.95F);
+                batch.line(now.x - right.x * 0.6D, now.y - right.y * 0.6D, now.z - right.z * 0.6D,
+                    now.x + right.x * 0.6D, now.y + right.y * 0.6D, now.z + right.z * 0.6D, 2F, 0.5F, 0.85F, 1F, 0.85F);
+                batch.line(now.x - up.x * 0.6D, now.y - up.y * 0.6D, now.z - up.z * 0.6D,
+                    now.x + up.x * 0.6D, now.y + up.y * 0.6D, now.z + up.z * 0.6D, 2F, 0.5F, 1F, 0.55F, 0.85F);
+            }
         }
-
-        /* Start and end of the shot. */
-        Rig start = clip.cameraWorldAt(0F, film);
-
-        batch.box(start.x, start.y, start.z, 9F, START[0], START[1], START[2], 1F);
-
-        Rig end = clip.cameraWorldAt((float) duration, film);
-
-        batch.box(end.x, end.y, end.z, 9F, END[0], END[1], END[2], 1F);
-
-        /* Camera position at the cursor tick. */
-        Rig now = clip.cameraWorldAt(current, film);
-
-        batch.box(now.x, now.y, now.z, 11F, CURRENT[0], CURRENT[1], CURRENT[2], 1F);
-
-        /* In orbit/free inspection views the viewport is not looking through the film camera, so
-         * draw its look direction and up/right ticks so the shot's heading is visible at a glance. */
-        if (panel.getController().getPovMode() != mchorse.bbs_mod.ui.film.controller.UIFilmController.CAMERA_MODE_CAMERA)
+        catch (RuntimeException e)
         {
-            com.movablecamera.core.Vec3 forward = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 0D, -1D));
-            com.movablecamera.core.Vec3 right = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(1D, 0D, 0D));
-            com.movablecamera.core.Vec3 up = com.movablecamera.core.RigMath.vector(now, new com.movablecamera.core.Vec3(0D, 1D, 0D));
-            double fx = now.x + forward.x * 2.2D;
-            double fy = now.y + forward.y * 2.2D;
-            double fz = now.z + forward.z * 2.2D;
-
-            batch.line(now.x, now.y, now.z, fx, fy, fz, 2.8F, 1.0F, 0.72F, 0.2F, 0.95F);
-            batch.line(now.x - right.x * 0.6D, now.y - right.y * 0.6D, now.z - right.z * 0.6D,
-                now.x + right.x * 0.6D, now.y + right.y * 0.6D, now.z + right.z * 0.6D, 2F, 0.5F, 0.85F, 1F, 0.85F);
-            batch.line(now.x - up.x * 0.6D, now.y - up.y * 0.6D, now.z - up.z * 0.6D,
-                now.x + up.x * 0.6D, now.y + up.y * 0.6D, now.z + up.z * 0.6D, 2F, 0.5F, 1F, 0.55F, 0.85F);
+            MovableCameraClientAddon.LOGGER.error("Trajectory render failed", e);
         }
-
-        batch.finish();
+        finally
+        {
+            batch.finish();
+        }
     }
 
     private static void collect(TreeSet<Float> ticks, KeyframeChannel<Double> channel)

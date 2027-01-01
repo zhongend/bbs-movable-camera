@@ -52,6 +52,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIButton resetButton;
     private UIToggle showPathToggle;
     private UIToggle showGizmoToggle;
+    private UICirculate gizmoMode;
+    private UIButton importPresetButton;
 
     private UISection switchesSection;
     private UIButton addSwitchButton;
@@ -134,6 +136,19 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.showGizmoToggle = this.toggle(MCKeys.SHOW_GIZMO, clip.showGizmo);
         this.showGizmoToggle.tooltip(MCKeys.SHOW_GIZMO_TOOLTIP);
 
+        /* Compact Gizmo mode selector (move only by default; rotate or both on demand). */
+        this.gizmoMode = new UICirculate((b) -> BaseValue.edit(clip, (c) -> clip.gizmoMode.set(b.getValue())));
+        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_MOVE);
+        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_ROTATE);
+        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_BOTH);
+        this.gizmoMode.tooltip(MCKeys.GIZMO_MODE_LABEL);
+
+        /* Layer-level preset import entry: opens the addon's library section; the chosen preset
+         * still goes through the non-committal placement preview before touching the film. */
+        this.importPresetButton = new UIButton(MCKeys.BTN_IMPORT_PRESET, (b) ->
+            PresetLibrarySettingsOpener.openLibrarySection(this.getContext()));
+        this.importPresetButton.tooltip(MCKeys.BTN_IMPORT_PRESET_TOOLTIP);
+
         /* Initial visibility before the first fillData() call. */
         boolean entityMode = clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY;
 
@@ -149,8 +164,10 @@ public class UIMovableCameraClip extends UIKeyframeClip
             UI.row(x, y, z),
             UI.row(yaw, pitch, roll),
             UI.row(this.rebaseButton, this.resetButton),
+            this.gizmoMode,
             this.showPathToggle,
-            this.showGizmoToggle
+            this.showGizmoToggle,
+            this.importPresetButton
         );
     }
 
@@ -279,6 +296,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.entityButton.setVisible(entityMode);
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
+        this.gizmoMode.setValue(clip.gizmoMode.get());
 
         this.refreshSwitchRows();
     }
@@ -419,16 +437,20 @@ public class UIMovableCameraClip extends UIKeyframeClip
         }
 
         float duration = Math.max(1, clip.duration.get());
-        float switchTick = Math.max(0F, Math.min((float) (this.editor.getCursor() - clip.tick.get()), duration));
-        float filmTime = clip.tick.get() + switchTick;
+        UIContext context = this.getContext();
+        float cursorFilm = this.preciseKeyframeCursor(context);
+        float switchTick = Math.max(0F, Math.min(cursorFilm - clip.tick.get(), duration));
+        /* Never delete an existing switch on collision: resolve to nearest free start instead. */
+        float freeTick = clip.segments.findFreeStart(switchTick, duration, null);
+        float filmTime = clip.tick.get() + freeTick;
 
         /* Binding in effect just before the switch tick. */
-        Rig worldBefore = clip.anchorWorldAt(switchTick, true, MovableCameraClip.curveFrames(film, filmTime));
+        Rig worldBefore = clip.anchorWorldAt(freeTick, true, MovableCameraClip.curveFrames(film, filmTime));
 
         AnchorSegment segment = new AnchorSegment("");
         boolean entityBound = entityId != null && !entityId.isEmpty();
 
-        segment.start.set(switchTick);
+        segment.start.set(freeTick);
         segment.followPitch.set(clip.followPitch.get());
 
         if (entityBound)
@@ -459,22 +481,18 @@ public class UIMovableCameraClip extends UIKeyframeClip
             segment.setOffset(worldBefore);
         }
 
-        BaseValue.edit(clip, (c) ->
-        {
-            /* A switch already starting at this tick is replaced. */
-            for (AnchorSegment existing : new ArrayList<>(clip.segments.all()))
-            {
-                if (existing.start.get() == switchTick)
-                {
-                    clip.segments.removeSegment(existing);
-                }
-            }
-
-            clip.segments.addSegment(segment);
-        });
+        BaseValue.edit(clip, (c) -> clip.segments.addSegment(segment));
 
         this.fillData();
         this.notify((entityBound ? MCKeys.MSG_SWITCH_ADDED : MCKeys.MSG_SWITCH_WORLD_ADDED).get(), false);
+    }
+
+    /** Exact keyframe authoring cursor: fractional when integer snapping is off, whole tick when on. */
+    private float preciseKeyframeCursor(UIContext context)
+    {
+        float transition = context != null ? context.getTransition() : 0F;
+
+        return this.editor.getKeyframeCursor(transition);
     }
 
     private void openSegmentEditor(AnchorSegment segment)
@@ -486,7 +504,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
             return;
         }
 
-        UIOverlay.addOverlay(context, new UISegmentEditOverlay(this.editor.getFilm(), (MovableCameraClip) this.clip, segment, this::fillData, () -> (double) this.editor.getCursor()), 300, 0.78F);
+        UIOverlay.addOverlay(context, new UISegmentEditOverlay(this.editor.getFilm(), (MovableCameraClip) this.clip, segment, this::fillData, () -> (double) this.preciseKeyframeCursor(this.getContext())), 300, 0.78F);
     }
 
     private void clearSwitches()
@@ -597,7 +615,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
     /** Cursor position in clip-local time, clamped to the layer duration. */
     private float cursorLocalTime(MovableCameraClip clip)
     {
-        float t = (float) (this.editor.getCursor() - clip.tick.get());
+        float t = this.editor.getKeyframeCursor(0F) - clip.tick.get();
 
         return Math.max(0F, Math.min(t, Math.max(0, clip.duration.get())));
     }

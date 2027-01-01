@@ -54,6 +54,11 @@ public class MovableCameraTool extends FilmEditorTool
             return PlacementStage.get().handleToolKey(context);
         }
 
+        if (this.gizmo.isDragging() && context.isPressed(org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE))
+        {
+            return this.gizmo.cancelDragRestore();
+        }
+
         return false;
     }
 
@@ -80,12 +85,18 @@ public class MovableCameraTool extends FilmEditorTool
     public void stopTool()
     {
         PlacementStage.cancelCurrent(false);
+        this.gizmo.cancelDragRestore();
         this.gizmo.cancel();
     }
 
     @Override
     public void renderTool(WorldRenderContext context)
     {
+        if (mchorse.bbs_mod.client.BBSRendering.isIrisShadowPass())
+        {
+            return;
+        }
+
         if (PlacementStage.isActive())
         {
             PlacementStage.get().renderWorld(context);
@@ -100,7 +111,7 @@ public class MovableCameraTool extends FilmEditorTool
             return;
         }
 
-        int cursor = this.controller.panel.getCursor();
+        float cursor = this.controller.panel.getKeyframeCursor(0F);
         boolean allowed = this.gizmo.overlaysAllowed();
 
         if (OverlayMath.showPath(allowed, clip.showPath.get()))

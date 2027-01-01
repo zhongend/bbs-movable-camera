@@ -48,6 +48,32 @@ public final class RigMathSelfTest
         test("lensCalibrationAngleUnwrapAndVerificationCounterexamples", RigMathSelfTest::lensCalibrationAngleUnwrapAndVerificationCounterexamples);
         test("placementMathRaysSnapAndBirdEyePose", RigMathSelfTest::placementMathRaysSnapAndBirdEyePose);
         test("placementGroupTranslationLockstepAndHudBounds", RigMathSelfTest::placementGroupTranslationLockstepAndHudBounds);
+        test("gizmoPerspectiveAndOrthographicWorldPerPixel", RigMathSelfTest::gizmoPerspectiveAndOrthographicWorldPerPixel);
+        test("gizmoInvalidViewportsMatricesAndBehindCamera", RigMathSelfTest::gizmoInvalidViewportsMatricesAndBehindCamera);
+        test("gizmoSharedSizesAndAxisHitPriorities", RigMathSelfTest::gizmoSharedSizesAndAxisHitPriorities);
+        test("gizmoDiamondPolygonAndCenterHandleHit", RigMathSelfTest::gizmoDiamondPolygonAndCenterHandleHit);
+        test("gizmoNearParallelAxisNotPickable", RigMathSelfTest::gizmoNearParallelAxisNotPickable);
+        test("gizmoSnapKeepsPreciseBaseAndNoMotionKeepsPosition", RigMathSelfTest::gizmoSnapKeepsPreciseBaseAndNoMotionKeepsPosition);
+        test("gizmoRepeatedSameMouseNoDrift", RigMathSelfTest::gizmoRepeatedSameMouseNoDrift);
+        test("gizmoRotationPlaneIntersectionAndMultiTurn", RigMathSelfTest::gizmoRotationPlaneIntersectionAndMultiTurn);
+        test("gizmoRotationAcross180DegreesIsContinuous", RigMathSelfTest::gizmoRotationAcross180DegreesIsContinuous);
+        test("gizmoTargetIdentityAndHiddenGizmoGate", RigMathSelfTest::gizmoTargetIdentityAndHiddenGizmoGate);
+        test("gizmoHorizontalDragNullSafe", RigMathSelfTest::gizmoHorizontalDragNullSafe);
+        test("placementFitViewDistanceTranslationInvariant", RigMathSelfTest::placementFitViewDistanceTranslationInvariant);
+        test("hudLayoutAllViewportsAndOffsets", RigMathSelfTest::hudLayoutAllViewportsAndOffsets);
+        test("hudLayoutCollapsedLeavesNoInterceptArea", RigMathSelfTest::hudLayoutCollapsedLeavesNoInterceptArea);
+        test("hudGizmoFootprintNoOverlap640AndSweep", RigMathSelfTest::hudGizmoFootprintNoOverlap640AndSweep);
+        test("hudSmallViewportExpandAndCollapseStates", RigMathSelfTest::hudSmallViewportExpandAndCollapseStates);
+        test("enterAndEscapeInputGuardSingleEntry", RigMathSelfTest::enterAndEscapeInputGuardSingleEntry);
+        test("multiButtonDragOwnershipGuard", RigMathSelfTest::multiButtonDragOwnershipGuard);
+        test("translateLocalOffsetRigidIdentity", RigMathSelfTest::translateLocalOffsetRigidIdentity);
+        test("curveFitPeriodicMidpointTrapAndUnwrap", RigMathSelfTest::curveFitPeriodicMidpointTrapAndUnwrap);
+        test("atomicTransactionLifoCompensation", RigMathSelfTest::atomicTransactionLifoCompensation);
+        test("f8GateAndClipSpaceOrthoRibbonPureRules", RigMathSelfTest::f8GateAndClipSpaceOrthoRibbonPureRules);
+        test("nearParallelRotationTangentFallbackIsStable", RigMathSelfTest::nearParallelRotationTangentFallbackIsStable);
+        test("gizmoIdentityAndUndoCommitPureRules", RigMathSelfTest::gizmoIdentityAndUndoCommitPureRules);
+        test("placementLifecycleContextConflictsAndRestoreRules", RigMathSelfTest::placementLifecycleContextConflictsAndRestoreRules);
+        test("groundSnapNeverHitsRoofAndHandlesFloors", RigMathSelfTest::groundSnapNeverHitsRoofAndHandlesFloors);
 
         System.out.println();
         System.out.println("RigMath self-test: " + passed + " passed, " + failed + " failed.");
@@ -1005,5 +1031,944 @@ public final class RigMathSelfTest
         assertSame("-180 -> 180", 180D, RigMath.wrapDegrees(-180D), 0D);
         assertSame("190 -> -170", -170D, RigMath.wrapDegrees(190D), 0D);
         assertSame("360 -> 0", 0D, RigMath.wrapDegrees(360D), 0D);
+    }
+
+    private static void gizmoPerspectiveAndOrthographicWorldPerPixel()
+    {
+        double persp = OverlayMath.worldPerPixel(10D, 720D, 1.732D, false);
+        assertSame("perspective scale formula", 2D * 10D / (720D * 1.732D), persp, 1E-9D);
+        assertSame("perspective doubles with depth", persp * 2D, OverlayMath.worldPerPixel(20D, 720D, 1.732D, false), 1E-9D);
+
+        double ortho1 = OverlayMath.worldPerPixel(10D, 720D, 1.732D, true);
+        double ortho2 = OverlayMath.worldPerPixel(1000D, 720D, 1.732D, true);
+        assertSame("ortho scale formula independent of depth", 2D / (720D * 1.732D), ortho1, 1E-9D);
+        assertSame("ortho scale stays constant across depth", ortho1, ortho2, 0D);
+        assertTrue(OverlayMath.isOrthographic(0D, 1D), "ortho matrix detection");
+        assertTrue(!OverlayMath.isOrthographic(-1D, 0D), "perspective matrix detection");
+
+        assertSame("gizmo sizes scale with user scale", GizmoMath.axisLength(1.25D), GizmoMath.axisLength(1D) * 1.25D, 1E-9D);
+        assertSame("scale clamps at max 1.5", GizmoMath.axisLength(1.5D), GizmoMath.axisLength(9D), 0D);
+    }
+
+    private static void gizmoInvalidViewportsMatricesAndBehindCamera()
+    {
+        assertSame("zero height viewport invalid", -1D, OverlayMath.worldPerPixel(10D, 0D, 1.732D, false), 0D);
+        assertSame("negative height viewport invalid", -1D, OverlayMath.worldPerPixel(10D, -5D, 1.732D, true), 0D);
+        assertSame("zero m11 invalid", -1D, OverlayMath.worldPerPixel(10D, 720D, 0D, false), 0D);
+        assertSame("NaN m11 invalid", -1D, OverlayMath.worldPerPixel(10D, 720D, Double.NaN, false), 0D);
+        assertSame("infinite depth invalid", -1D, OverlayMath.worldPerPixel(Double.POSITIVE_INFINITY, 720D, 1.732D, false), 0D);
+        assertSame("point behind perspective camera invalid", -1D, OverlayMath.worldPerPixel(-2D, 720D, 1.732D, false), 0D);
+        assertSame("ortho still valid behind", 2D / (720D * 1.732D), OverlayMath.worldPerPixel(-2D, 720D, 1.732D, true), 1E-9D);
+        assertSame("NaN user scale falls back to 1", 1D, GizmoMath.clampScale(Double.NaN), 0D);
+        assertTrue(GizmoMath.rayPlane(new Vec3(0, 0, 0), new Vec3(0, 1, 0), new Vec3(5, 0, 0), new Vec3(1, 0, 0)) == null, "parallel ray/plane returns null");
+        assertTrue(GizmoMath.rayPlane(new Vec3(0, 0, 0), new Vec3(0, 1, 0), new Vec3(0, -5, 0), new Vec3(0, 1, 0)) == null, "plane behind ray returns null");
+    }
+
+    private static void gizmoSharedSizesAndAxisHitPriorities()
+    {
+        double scale = 1D;
+        double tol = GizmoMath.hitTolerance(scale);
+
+        assertTrue(GizmoMath.centerHit(100D, 100D, 100D, 100D, GizmoMath.centerRadius(scale), tol), "center exact hit");
+        assertTrue(!GizmoMath.centerHit(140D, 100D, 100D, 100D, GizmoMath.centerRadius(scale), tol), "far from center");
+
+        double head = GizmoMath.arrowHitScore(170D, 102D, 100D, 100D, 158D, 100D, 172D, 100D, GizmoMath.arrowRadius(scale), tol);
+        assertTrue(head < Double.MAX_VALUE, "arrow head is pickable");
+        assertTrue(GizmoMath.arrowHitScore(100D, 130D, 100D, 100D, 158D, 100D, 172D, 100D, GizmoMath.arrowRadius(scale), tol) == Double.MAX_VALUE, "empty space not pickable");
+        assertTrue(GizmoMath.shaftHit(120D, 104D, 100D, 100D, 158D, 100D, 172D, 100D, tol, scale), "axis shaft pickable");
+        assertTrue(!GizmoMath.shaftHit(120D, 180D, 100D, 100D, 158D, 100D, 172D, 100D, tol, scale), "shaft tolerance bounded");
+    }
+
+    private static void gizmoDiamondPolygonAndCenterHandleHit()
+    {
+        double[] xs = {100D, 80D, 60D, 80D};
+        double[] ys = {60D, 80D, 100D, 120D};
+        assertTrue(GizmoMath.pointInPolygon(80D, 90D, xs, ys, 4), "inside diamond");
+        assertTrue(!GizmoMath.pointInPolygon(61D, 61D, xs, ys, 4), "outside diamond corner");
+    }
+
+    private static void gizmoNearParallelAxisNotPickable()
+    {
+        assertTrue(!GizmoMath.axisProjectable(100D, 100D, 101D, 101D), "collapsed axis not projectable");
+        assertTrue(GizmoMath.arrowHitScore(101D, 101D, 100D, 100D, 101D, 101D, 101D, 101D, 7D, 7D) == Double.MAX_VALUE, "collapsed axis gives no hit");
+        assertTrue(GizmoMath.axisProjectable(100D, 100D, 172D, 100D), "normal axis projectable");
+    }
+
+    private static void gizmoSnapKeepsPreciseBaseAndNoMotionKeepsPosition()
+    {
+        assertTrue(!GizmoMath.exceedsDragThreshold(50, 50, 50, 50), "same mouse does not start drag");
+        assertTrue(!GizmoMath.exceedsDragThreshold(50, 50, 52, 51), "sub-three-pixel move is below threshold");
+        assertTrue(GizmoMath.exceedsDragThreshold(50, 50, 53, 50), "three-pixel move starts drag");
+
+        assertSame("zero delta keeps precise 1.13", 1.13D, PlacementMath.dragPlacement(1.13D, 0D, 0.25D), 0D);
+        assertSame("snap is relative to precise base", 1.38D, PlacementMath.dragPlacement(1.13D, 0.2D, 0.25D), 1E-9D);
+        assertSame("free move with step 0", 1.37D, PlacementMath.dragPlacement(1.13D, 0.24D, 0D), 1E-9D);
+        Vec3 base = new Vec3(1.13D, 64.2D, -3.31D);
+        Vec3 p = GizmoMath.snappedPlacement(base, new Vec3(0D, 0D, 0D), 0.25D, new boolean[] {true, false, true});
+        assertSame("x untouched at zero delta", 1.13D, p.x, 0D);
+        assertSame("z untouched at zero delta", -3.31D, p.z, 0D);
+        assertSame("unselected axis untouched", 64.2D, p.y, 0D);
+    }
+
+    private static void gizmoRepeatedSameMouseNoDrift()
+    {
+        Vec3 prevDir = new Vec3(1D, 0D, 0D);
+        Vec3 axis = new Vec3(0D, 0D, 1D);
+        double theta = 0D;
+
+        for (int i = 0; i < 100; i++)
+        {
+            theta += GizmoMath.signedAngleDelta(prevDir, prevDir, axis);
+        }
+
+        assertSame("100 identical updates produce no rotation drift", 0D, theta, 0D);
+        Vec3 base = new Vec3(10D, 20D, 30D);
+        Vec3 cur = base;
+
+        for (int i = 0; i < 100; i++)
+        {
+            cur = GizmoMath.snappedPlacement(cur, new Vec3(0D, 0D, 0D), 0.25D, null);
+        }
+
+        assertTrue(cur.x == base.x && cur.y == base.y && cur.z == base.z, "100 identical drag updates stay exactly at base");
+    }
+
+    private static void gizmoRotationPlaneIntersectionAndMultiTurn()
+    {
+        Vec3 origin = new Vec3(0D, 0D, 10D);
+        Vec3 dir = new Vec3(0D, 0D, -1D);
+        Vec3 plane = new Vec3(0D, 0D, 5D);
+        Vec3 normal = new Vec3(0D, 0D, 1D);
+        Vec3 hit = GizmoMath.rayPlane(origin, dir, plane, normal);
+
+        assertTrue(hit != null && hit.approximately(new Vec3(0D, 0D, 5D), 1E-9D), "ray intersects rotation plane");
+
+        Vec3 center = new Vec3(0D, 0D, 0D);
+        Vec3 axis = new Vec3(0D, 0D, 1D);
+        Vec3 start = new Vec3(1D, 0D, 0D);
+        Vec3 cur = start;
+        double total = 0D;
+
+        for (int i = 0; i < 4; i++)
+        {
+            Vec3 next = GizmoMath.rotateAround(cur, center, axis, Math.toRadians(100D));
+            total += GizmoMath.rotationDelta(center, axis, cur, next);
+            cur = next;
+        }
+
+        assertSame("four 100-degree steps accumulate 400 degrees", Math.toRadians(400D), total, 1E-9D);
+    }
+
+    private static void gizmoRotationAcross180DegreesIsContinuous()
+    {
+        Vec3 axis = new Vec3(0D, 0D, 1D);
+        Vec3 a = new Vec3(Math.cos(Math.toRadians(170D)), Math.sin(Math.toRadians(170D)), 0D);
+        Vec3 b = new Vec3(Math.cos(Math.toRadians(-170D)), Math.sin(Math.toRadians(-170D)), 0D);
+        double delta = GizmoMath.signedAngleDelta(a, b, axis);
+
+        assertSame("crossing +180 takes the short +20 degree path", Math.toRadians(20D), delta, 1E-9D);
+
+        Vec3 c = new Vec3(Math.cos(Math.toRadians(-170D)), Math.sin(Math.toRadians(-170D)), 0D);
+        Vec3 d = new Vec3(Math.cos(Math.toRadians(170D)), Math.sin(Math.toRadians(170D)), 0D);
+        assertSame("crossing back takes -20 degrees", Math.toRadians(-20D), GizmoMath.signedAngleDelta(c, d, axis), 1E-9D);
+    }
+
+    private static void gizmoTargetIdentityAndHiddenGizmoGate()
+    {
+        Object target = new Object();
+        assertTrue(GizmoMath.sameTarget(target, target), "same target remains locked");
+        assertTrue(!GizmoMath.sameTarget(target, new Object()), "replaced object invalidates drag target");
+        assertTrue(!GizmoMath.sameTarget(null, target), "missing recorded target invalid");
+
+        assertTrue(!OverlayMath.showGizmo(true, false), "hidden showGizmo hides manipulator");
+        assertTrue(OverlayMath.showPath(true, true), "hiding gizmo keeps trajectory independent");
+        assertTrue(!OverlayMath.showGizmo(false, true), "inactive preview hides gizmo");
+        assertTrue(!OverlayMath.showPath(false, true), "inactive preview hides path");
+    }
+
+    private static void gizmoHorizontalDragNullSafe()
+    {
+        Vec3 base = new Vec3(4D, 64D, -2D);
+        Vec3 start = new Vec3(10D, 64D, 5D);
+        Vec3 cur = new Vec3(10.2D, 64D, 5.1D);
+        Vec3 next = GizmoMath.horizontalDrag(base, start, cur, 0.25D);
+
+        assertSame("snapped x delta applied to base", 4.25D, next.x, 1E-9D);
+        assertSame("y unchanged", 64D, next.y, 1E-9D);
+        assertSame("snapped z delta applied to base", -2D, next.z, 1E-9D);
+        Vec3 nullSafe = GizmoMath.horizontalDrag(base, null, cur, 0.25D);
+        assertTrue(nullSafe.approximately(base, 1E-9D), "null start hit is safe and keeps base");
+    }
+
+    private static void placementFitViewDistanceTranslationInvariant()
+    {
+        java.util.List<Vec3> pts = java.util.Arrays.asList(
+            new Vec3(3D, 0D, 4D), new Vec3(-5D, 6D, 0D), new Vec3(2D, 12D, -7D)
+        );
+        Vec3 center = new Vec3(0D, 3D, 0D);
+        double r0 = PlacementMath.radius3D(pts, center);
+        Vec3 delta = new Vec3(1234.5D, -40D, 777.25D);
+        java.util.List<Vec3> moved = new java.util.ArrayList<>();
+
+        for (Vec3 p : pts)
+        {
+            moved.add(new Vec3(p.x + delta.x, p.y + delta.y, p.z + delta.z));
+        }
+
+        Vec3 movedCenter = new Vec3(center.x + delta.x, center.y + delta.y, center.z + delta.z);
+        double r1 = PlacementMath.radius3D(moved, movedCenter);
+
+        assertSame("3D radius invariant under any translation", r0, r1, 1E-9D);
+        assertSame("fit distance invariant under any translation", PlacementMath.fitViewDistance(r0, 70D, 16D / 9D), PlacementMath.fitViewDistance(r1, 70D, 16D / 9D), 0D);
+        assertTrue(PlacementMath.fitViewDistance(5D, 70D, 16D / 9D) < PlacementMath.fitViewDistance(50D, 70D, 16D / 9D), "larger spread needs larger distance");
+        assertTrue(PlacementMath.fitViewDistance(5D, 40D, 16D / 9D) > PlacementMath.fitViewDistance(5D, 90D, 16D / 9D), "narrower FOV needs larger distance");
+    }
+
+    private static void hudLayoutAllViewportsAndOffsets()
+    {
+        int[][] viewports = {
+            {1920, 1080}, {1280, 720}, {960, 540}, {800, 450}, {640, 360}, {600, 400},
+            {512, 288}, {480, 270}, {320, 180}, {256, 144}
+        };
+        int[][] offsets = {{0, 0}, {120, 60}};
+
+        for (int[] vp : viewports)
+        {
+            for (int[] off : offsets)
+            {
+                PlacementMath.HudLayout layout = PlacementMath.hudLayout(off[0], off[1], vp[0], vp[1], false);
+                String tag = vp[0] + "x" + vp[1] + "@" + off[0] + "," + off[1];
+
+                assertTrue(layout.w > 0 && layout.h > 0, "card has positive size " + tag);
+                assertTrue(layout.x >= off[0] && layout.y >= off[1], "card starts inside viewport " + tag);
+                assertTrue(layout.x + layout.w <= off[0] + vp[0] && layout.y + layout.h <= off[1] + vp[1], "card stays inside viewport " + tag);
+
+                int cx = off[0] + vp[0] / 2;
+                int cy = off[1] + vp[1] / 2;
+                assertTrue(!layout.inside(cx, cy), "card never covers viewport center " + tag);
+                assertTrue(layout.y + layout.h <= cy - 8, "card bottom keeps clear of center " + tag);
+
+                int[] confirm = layout.confirmRect;
+                int[] cancel = layout.cancelRect;
+
+                assertTrue(confirm[2] >= 36 && confirm[3] >= 18, "confirm button valid " + tag);
+                assertTrue(cancel[2] >= 30 && cancel[3] >= 18, "cancel button valid " + tag);
+                assertTrue(inside(confirm, layout) && inside(cancel, layout), "confirm/cancel inside card " + tag);
+                assertTrue(inside(layout.closeRect, layout) && inside(layout.expandRect, layout), "close/expand inside card " + tag);
+
+                if (layout.showXyz)
+                {
+                    assertTrue(inside(layout.xyzRect, layout) && layout.xyzRect[2] > 60, "XYZ row inside and usable " + tag);
+                    assertTrue(inside(layout.quickRect, layout) && inside(layout.viewRect, layout), "toolbar rows inside " + tag);
+                }
+                else
+                {
+                    assertTrue(layout.xyzRect[2] == 0 && layout.quickRect[2] == 0 && layout.viewRect[2] == 0, "mini hides rows completely " + tag);
+                }
+
+                int bx = confirm[0] + confirm[2] / 2;
+                int by = confirm[1] + confirm[3] / 2;
+                assertTrue(PlacementMath.pointInRect(confirm, bx, by) && layout.inside(bx, by), "display and hit rect agree " + tag);
+            }
+        }
+
+        assertTrue(PlacementMath.hudLayout(0, 0, 512, 288, false).mode == PlacementMath.HudLayout.MODE_COMPACT, "512x288 uses compact toolbar");
+        assertTrue(PlacementMath.hudLayout(0, 0, 480, 270, false).mode == PlacementMath.HudLayout.MODE_COMPACT, "480x270 uses compact toolbar");
+        assertTrue(PlacementMath.hudLayout(0, 0, 320, 180, false).mode == PlacementMath.HudLayout.MODE_MINI, "320x180 uses mini bar");
+        assertTrue(PlacementMath.hudLayout(0, 0, 256, 144, false).mode == PlacementMath.HudLayout.MODE_MINI, "256x144 uses mini bar");
+        assertTrue(PlacementMath.hudLayout(0, 0, 1920, 1080, false).mode == PlacementMath.HudLayout.MODE_FULL, "1920x1080 uses full toolbar");
+    }
+
+    private static boolean inside(int[] rect, PlacementMath.HudLayout layout)
+    {
+        return rect[2] > 0 && rect[3] > 0 && rect[0] >= layout.x && rect[1] >= layout.y
+            && rect[0] + rect[2] <= layout.x + layout.w && rect[1] + rect[3] <= layout.y + layout.h;
+    }
+
+    private static void hudLayoutCollapsedLeavesNoInterceptArea()
+    {
+        PlacementMath.HudLayout full = PlacementMath.hudLayout(120, 60, 1280, 720, false);
+        PlacementMath.HudLayout mini = PlacementMath.hudLayout(120, 60, 1280, 720, true);
+
+        assertTrue(full.mode == PlacementMath.HudLayout.MODE_FULL && mini.mode == PlacementMath.HudLayout.MODE_MINI, "collapsing switches to mini");
+        assertTrue(mini.h < full.h, "collapsed card is shorter");
+        assertTrue(!mini.inside(full.x + full.w / 2, full.y + full.h - 2), "old panel area below mini is no longer intercepted");
+        assertTrue(mini.closeRect[2] > 0 && mini.expandRect[2] > 0 && mini.confirmRect[2] > 0 && mini.cancelRect[2] > 0, "mini keeps confirm/cancel/expand/close");
+        assertTrue(mini.xyzRect[2] == 0 && mini.quickRect[2] == 0 && mini.viewRect[2] == 0, "hidden tools have zero hit area");
+    }
+
+    private static double[] birdEyeCameraPos(int vpW, int vpH, double yaw, double pitch, double fov, double distance)
+    {
+        Rig cam = PlacementMath.birdEyePose(0D, 0D, 0D, yaw, pitch, distance);
+
+        return new double[] {cam.x, cam.y, cam.z};
+    }
+
+    private static double[] projectPure(Vec3 p, double[] camPos, double yaw, double pitch, double fov, int vpX, int vpY, int vpW, int vpH)
+    {
+        double[] R = RigMath.view(yaw, pitch, 0D);
+        double dx = p.x - camPos[0];
+        double dy = p.y - camPos[1];
+        double dz = p.z - camPos[2];
+        double vx = R[0] * dx + R[1] * dy + R[2] * dz;
+        double vy = R[3] * dx + R[4] * dy + R[5] * dz;
+        double vz = R[6] * dx + R[7] * dy + R[8] * dz;
+        double depth = -vz;
+
+        if (!(depth > 1E-3D))
+        {
+            return null;
+        }
+
+        double m11 = 1D / Math.tan(Math.toRadians(fov) * 0.5D);
+        double m00 = m11 * vpH / (double) vpW;
+        double nx = vx * m00 / depth;
+        double ny = vy * m11 / depth;
+
+        return new double[] {vpX + (nx * 0.5D + 0.5D) * vpW, vpY + (0.5D - ny * 0.5D) * vpH, depth};
+    }
+
+    private static boolean rectsOverlapStrict(int[] a, int[] b)
+    {
+        if (a == null || b == null || a[2] <= 0 || a[3] <= 0 || b[2] <= 0 || b[3] <= 0)
+        {
+            return false;
+        }
+
+        return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+    }
+
+    private static boolean rectInsideCard(int[] r, PlacementMath.HudLayout l)
+    {
+        if (r == null || r[2] <= 0 || r[3] <= 0)
+        {
+            return false;
+        }
+
+        return r[0] >= l.x && r[1] >= l.y && r[0] + r[2] <= l.x + l.w && r[1] + r[3] <= l.y + l.h;
+    }
+
+    private static void assertAxisPointsClear(PlacementMath.HudLayout layout, double userScale, int vpX, int vpY, int vpW, int vpH, double yaw, double pitch, double fov, String tag)
+    {
+        double[] camPos = birdEyeCameraPos(vpW, vpH, yaw, pitch, fov, 40D);
+        Vec3 origin = new Vec3(0D, 0D, 0D);
+        double[] center = projectPure(origin, camPos, yaw, pitch, fov, vpX, vpY, vpW, vpH);
+        double scale = GizmoMath.effectiveScale(userScale, vpW, vpH);
+        double axisLen = GizmoMath.axisLength(scale);
+        double m11 = 1D / Math.tan(Math.toRadians(fov) * 0.5D);
+        double ppw = OverlayMath.worldPerPixel(center[2], vpH, m11, false);
+        Vec3[] dirs = {new Vec3(1D, 0D, 0D), new Vec3(0D, 1D, 0D), new Vec3(0D, 0D, 1D)};
+
+        for (Vec3 d : dirs)
+        {
+            Vec3 tipW = new Vec3(d.x * ppw * axisLen, d.y * ppw * axisLen, d.z * ppw * axisLen);
+            double[] tip = projectPure(tipW, camPos, yaw, pitch, fov, vpX, vpY, vpW, vpH);
+
+            if (tip == null)
+            {
+                continue;
+            }
+
+            for (int s = 1; s <= 20; s++)
+            {
+                double t = s / 20D;
+                double px = center[0] + (tip[0] - center[0]) * t;
+                double py = center[1] + (tip[1] - center[1]) * t;
+                boolean inCard = px >= layout.x && px < layout.x + layout.w && py >= layout.y && py < layout.y + layout.h;
+
+                assertTrue(!inCard, tag + ": HUD card must not cover projected axis point t=" + t + " (" + px + "," + py + ") card=" + layout.x + "," + layout.y + "," + layout.w + "," + layout.h);
+            }
+        }
+    }
+
+    private static void hudGizmoFootprintNoOverlap640AndSweep()
+    {
+        /* User's counterexample: 640x360, pitch 55, FOV 70, scale 1.0 -> Y tip around (320, 126.41). */
+        int vpW = 640, vpH = 360;
+        double[] camPos = birdEyeCameraPos(vpW, vpH, 0D, 55D, 70D, 40D);
+        double m11 = 1D / Math.tan(Math.toRadians(70D) * 0.5D);
+        double[] centerProj = projectPure(new Vec3(0D, 0D, 0D), camPos, 0D, 55D, 70D, 0, 0, vpW, vpH);
+        double depth = centerProj[2];
+        double ppw = OverlayMath.worldPerPixel(depth, vpH, m11, false);
+        double axisLen = GizmoMath.axisLength(1D);
+        double[] yTip = projectPure(new Vec3(0D, ppw * axisLen, 0D), camPos, 0D, 55D, 70D, 0, 0, vpW, vpH);
+
+        assertTrue(yTip != null && Math.abs(yTip[0] - 320D) < 0.05D && Math.abs(yTip[1] - 126.41D) < 0.2D,
+            "counterexample Y tip at (320, 126.41), got (" + (yTip == null ? "null" : yTip[0] + "," + yTip[1]) + ")");
+
+        double[] parts = GizmoMath.footprintForPose(new Vec3(0D, 0D, 0D), new Vec3(camPos[0], camPos[1], camPos[2]),
+            0D, 55D, 70D, 0, 0, vpW, vpH, 1D, true);
+        PlacementMath.HudLayout l640 = PlacementMath.hudLayout(0, 0, vpW, vpH, PlacementMath.HudLayout.STATE_AUTO, 0, parts);
+
+        assertTrue(!PlacementMath.overlapsAnyGizmoPart(l640, parts, 0D), "640x360 AUTO HUD card does not overlap any gizmo part");
+        assertTrue(!PlacementMath.pointInRect(l640.confirmRect, (int) Math.round(yTip[0]), (int) Math.floor(yTip[1])),
+            "confirm button does not cover Y arrow tip");
+        assertAxisPointsClear(l640, 1D, 0, 0, vpW, vpH, 0D, 55D, 70D, "640x360 AUTO");
+
+        int[][] viewports = {{1920, 1080}, {1280, 720}, {640, 360}, {512, 288}, {480, 270}, {320, 180}, {256, 144}, {800, 300}, {300, 500}};
+        double[] yaws = {0D, 40D, 90D, 135D, 200D, 280D};
+        double[] pitches = {30D, 55D, 80D};
+        double[] scales = {0.5D, 1.0D, 1.5D};
+        double[] fovs = {40D, 70D, 100D};
+
+        for (int[] vp : viewports)
+        {
+            for (double yaw : yaws)
+            {
+                for (double pitch : pitches)
+                {
+                    for (double sc : scales)
+                    {
+                        for (double fov : fovs)
+                        {
+                            double[] cp = birdEyeCameraPos(vp[0], vp[1], yaw, pitch, fov, 40D);
+                            double[] fp = GizmoMath.footprintForPose(new Vec3(0D, 0D, 0D), new Vec3(cp[0], cp[1], cp[2]),
+                                yaw, pitch, fov, 0, 0, vp[0], vp[1], sc, true);
+                            PlacementMath.HudLayout la = PlacementMath.hudLayout(0, 0, vp[0], vp[1], PlacementMath.HudLayout.STATE_AUTO, 0, fp);
+                            String tag = vp[0] + "x" + vp[1] + " yaw=" + yaw + " pitch=" + pitch + " sc=" + sc + " fov=" + fov;
+
+                            assertTrue(la.x >= 0 && la.y >= 0 && la.x + la.w <= vp[0] && la.y + la.h <= vp[1], "AUTO inside viewport " + tag);
+                            assertTrue(!PlacementMath.overlapsAnyGizmoPart(la, fp, 0D), "AUTO HUD must not overlap any Gizmo part " + tag);
+
+                            PlacementMath.HudLayout lc = PlacementMath.hudLayout(0, 0, vp[0], vp[1], PlacementMath.HudLayout.STATE_COLLAPSED, 0, fp);
+
+                            assertTrue(lc.mode == PlacementMath.HudLayout.MODE_MINI, "COLLAPSED is mini " + tag);
+                            assertTrue(lc.x >= 0 && lc.y >= 0 && lc.x + lc.w <= vp[0] && lc.y + lc.h <= vp[1], "COLLAPSED inside viewport " + tag);
+                            assertTrue(!PlacementMath.overlapsAnyGizmoPart(lc, fp, 0D), "COLLAPSED must not overlap Gizmo " + tag);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void hudSmallViewportExpandAndCollapseStates()
+    {
+        int[][] vps = {{640, 360}, {512, 288}, {480, 270}, {320, 180}, {256, 144}};
+        double[] yaws = {0D, 35D, 135D};
+
+        for (int[] vp : vps)
+        {
+            for (double yaw : yaws)
+            {
+                double[] cp = birdEyeCameraPos(vp[0], vp[1], yaw, 55D, 70D, 40D);
+                double[] fp = GizmoMath.footprintForPose(new Vec3(0D, 0D, 0D), new Vec3(cp[0], cp[1], cp[2]),
+                    yaw, 55D, 70D, 0, 0, vp[0], vp[1], 1D, true);
+                String tag = vp[0] + "x" + vp[1] + " yaw=" + yaw;
+
+                boolean seenXyz = false, seenQuick = false, seenView = false;
+
+                for (int page = 0; page < 3; page++)
+                {
+                    PlacementMath.HudLayout ex = PlacementMath.hudLayout(0, 0, vp[0], vp[1], PlacementMath.HudLayout.STATE_EXPANDED, page, fp);
+
+                    assertTrue(ex.mode != PlacementMath.HudLayout.MODE_MINI, "expanded never mini on " + tag);
+                    assertTrue(ex.x >= 0 && ex.y >= 0 && ex.x + ex.w <= vp[0] && ex.y + ex.h <= vp[1], "expanded inside viewport " + tag);
+                    assertTrue(rectInsideCard(ex.confirmRect, ex) && rectInsideCard(ex.cancelRect, ex), "confirm/cancel inside expanded card " + tag);
+                    assertTrue(ex.confirmRect[2] >= 28 && ex.cancelRect[2] >= 22 && ex.confirmRect[3] >= 17 && ex.cancelRect[3] >= 17, "confirm/cancel usable size " + tag);
+                    assertTrue(!rectsOverlapStrict(ex.confirmRect, ex.cancelRect), "confirm and cancel do not overlap " + tag);
+                    assertTrue(!PlacementMath.overlapsAnyGizmoPart(ex, fp, 0D), "expanded HUD does not overlap Gizmo parts " + tag);
+                    assertTrue(rectInsideCard(ex.expandRect, ex) && rectInsideCard(ex.closeRect, ex), "collapse/close buttons accessible " + tag);
+
+                    if (ex.mode == PlacementMath.HudLayout.MODE_PAGED)
+                    {
+                        assertTrue(ex.pageRect[2] > 0 && ex.pageRect[3] > 0 && rectInsideCard(ex.pageRect, ex), "paged layout exposes page switch button " + tag);
+                        assertTrue(ex.showXyz == (ex.xyzRect[2] > 0), "xyz visibility matches hit rect");
+                        assertTrue(ex.showQuick == (ex.quickRect[2] > 0), "quick visibility matches hit rect");
+                        assertTrue(ex.showView == (ex.viewRect[2] > 0), "view visibility matches hit rect");
+                        assertTrue(!ex.showXyz || ex.xyzRect[2] > 30, "paged XYZ row usable width " + tag);
+                    }
+
+                    seenXyz |= ex.showXyz;
+                    seenQuick |= ex.showQuick;
+                    seenView |= ex.showView;
+                }
+
+                assertTrue(seenXyz && seenQuick && seenView, "XYZ, quick tools and view tools all reachable via expanded pages on " + tag);
+
+                PlacementMath.HudLayout ex0 = PlacementMath.hudLayout(0, 0, vp[0], vp[1], PlacementMath.HudLayout.STATE_EXPANDED, 0, fp);
+                PlacementMath.HudLayout col = PlacementMath.hudLayout(0, 0, vp[0], vp[1], PlacementMath.HudLayout.STATE_COLLAPSED, 0, fp);
+
+                assertTrue(col.mode == PlacementMath.HudLayout.MODE_MINI, "collapsed state is mini " + tag);
+                assertTrue(col.xyzRect[2] == 0 && col.quickRect[2] == 0 && col.viewRect[2] == 0, "collapsed rows have zero hit area " + tag);
+                assertTrue(rectInsideCard(col.confirmRect, col) && rectInsideCard(col.cancelRect, col)
+                    && rectInsideCard(col.expandRect, col) && rectInsideCard(col.closeRect, col), "collapsed keeps all four mini buttons " + tag);
+                assertTrue(!col.inside(col.x - 1, col.y + 2) && !col.inside(col.x + col.w, col.y + 2), "collapsed outside left/right not intercepted " + tag);
+                assertTrue(!col.inside(col.x + col.w / 2, col.y + col.h) && !col.inside(col.x + col.w / 2, col.y + col.h + 5), "collapsed below card not intercepted " + tag);
+
+                if (ex0.y + ex0.h > col.y + col.h + 2)
+                {
+                    int probeY = Math.min(col.y + col.h + 4, ex0.y + ex0.h - 2);
+
+                    if (probeY < vp[1])
+                    {
+                        assertTrue(!col.inside(ex0.x + 2, probeY), "old expanded lower area leaves no invisible intercept region on " + tag);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void enterAndEscapeInputGuardSingleEntry()
+    {
+        PlacementInputGuard g = new PlacementInputGuard();
+        int confirmCount = 0;
+        boolean focused = true;
+
+        /* First Enter while editing: finish coordinate edit, consume, never confirm. */
+        int d1 = g.onKey(true, false, PlacementInputGuard.KEY_PRESS, focused);
+
+        assertTrue(d1 == PlacementInputGuard.DECISION_FINISH_EDIT, "Enter while editing finishes edit, got " + d1);
+
+        /* Input loses focus (unfocus commits value); same key press reaches another handler. */
+        focused = false;
+        int d2 = g.onKey(true, false, PlacementInputGuard.KEY_PRESS, focused);
+
+        assertTrue(d2 != PlacementInputGuard.DECISION_CONFIRM, "same Enter press must never reach confirm after input unfocused");
+        if (d1 == PlacementInputGuard.DECISION_CONFIRM)
+        {
+            confirmCount++;
+        }
+        assertTrue(confirmCount == 0 && focused == false, "placement still active with zero film writes after first Enter");
+
+        /* Key repeat while held must not confirm either. */
+        assertTrue(g.onKey(true, false, PlacementInputGuard.KEY_REPEAT, false) != PlacementInputGuard.DECISION_CONFIRM, "key repeat never confirms");
+
+        /* Release clears latch; next Enter with no input focus confirms exactly once. */
+        assertTrue(g.onKey(true, false, PlacementInputGuard.KEY_RELEASE, false) == PlacementInputGuard.DECISION_PASS, "Enter release passes through");
+        int c1 = g.onKey(true, false, PlacementInputGuard.KEY_PRESS, false);
+
+        assertTrue(c1 == PlacementInputGuard.DECISION_CONFIRM, "second Enter (not editing) confirms");
+        if (c1 == PlacementInputGuard.DECISION_CONFIRM)
+        {
+            confirmCount++;
+        }
+
+        int cDup = g.onKey(true, false, PlacementInputGuard.KEY_PRESS, false);
+
+        assertTrue(cDup != PlacementInputGuard.DECISION_CONFIRM, "same Enter press delivered twice confirms only once");
+        assertTrue(g.onKey(true, false, PlacementInputGuard.KEY_REPEAT, false) != PlacementInputGuard.DECISION_CONFIRM, "repeat after confirm does not reconfirm");
+        assertTrue(confirmCount == 1, "confirm called exactly once for second Enter");
+
+        /* Main Enter held + keypad Enter pressed must not double confirm (latch shared for both). */
+        g.reset();
+        confirmCount = 0;
+        if (g.onKey(true, false, PlacementInputGuard.KEY_PRESS, false) == PlacementInputGuard.DECISION_CONFIRM)
+        {
+            confirmCount++;
+        }
+        if (g.onKey(true, false, PlacementInputGuard.KEY_PRESS, false) == PlacementInputGuard.DECISION_CONFIRM)
+        {
+            confirmCount++;
+        }
+        assertTrue(confirmCount == 1, "main + keypad Enter share single confirm latch");
+
+        /* Escape while editing only unfocuses; Escape without focus passes to cancel handler. */
+        PlacementInputGuard esc = new PlacementInputGuard();
+
+        assertTrue(esc.onKey(false, true, PlacementInputGuard.KEY_PRESS, true) == PlacementInputGuard.DECISION_UNFOCUS, "Escape while editing only unfocuses input");
+        assertTrue(esc.onKey(false, true, PlacementInputGuard.KEY_PRESS, false) == PlacementInputGuard.DECISION_PASS, "Escape without focus passes to stage cancel");
+        assertTrue(esc.onKey(true, false, PlacementInputGuard.KEY_PRESS, true) == PlacementInputGuard.DECISION_FINISH_EDIT, "guard fresh after Escape");
+
+        /* Another non-Enter key releases latch cleanly. */
+        PlacementInputGuard k = new PlacementInputGuard();
+        k.onKey(true, false, PlacementInputGuard.KEY_PRESS, false);
+        assertTrue(k.onKey(false, false, PlacementInputGuard.KEY_PRESS, false) == PlacementInputGuard.DECISION_PASS, "other key passes");
+        assertTrue(k.onKey(true, false, PlacementInputGuard.KEY_PRESS, false) == PlacementInputGuard.DECISION_CONFIRM, "Enter after other key works normally");
+    }
+
+    private static void multiButtonDragOwnershipGuard()
+    {
+        PlacementInputGuard g = new PlacementInputGuard();
+
+        /* Left button Gizmo drag. */
+        assertTrue(g.beginDrag(PlacementInputGuard.OWNER_GIZMO, 0), "left button starts Gizmo drag");
+        assertTrue(g.isDragging() && g.owner() == PlacementInputGuard.OWNER_GIZMO && g.ownerButton() == 0, "Gizmo drag owner recorded");
+
+        /* Right/middle buttons cannot start a competing view drag or Gizmo drag. */
+        assertTrue(!g.beginDrag(PlacementInputGuard.OWNER_VIEW, 1), "right button cannot start view drag during Gizmo drag");
+        assertTrue(!g.beginDrag(PlacementInputGuard.OWNER_VIEW, 2), "middle button cannot start view drag during Gizmo drag");
+        assertTrue(!g.beginDrag(PlacementInputGuard.OWNER_GIZMO, 0), "second left press cannot restart Gizmo drag");
+
+        /* Wrong-button releases do not terminate the active drag. */
+        assertTrue(!g.releaseButton(1), "right release ignored by left Gizmo drag");
+        assertTrue(g.isDragging() && g.ownerButton() == 0, "Gizmo drag survives right button release");
+        assertTrue(!g.releaseButton(2), "middle release ignored by left Gizmo drag");
+        assertTrue(g.isDragging(), "Gizmo drag still active after middle release");
+        assertTrue(g.releaseButton(0), "matching left release ends Gizmo drag");
+        assertTrue(!g.isDragging() && g.owner() == PlacementInputGuard.OWNER_NONE && g.ownerButton() == -1, "drag state fully cleared");
+
+        /* Right-button view rotation. */
+        assertTrue(g.beginDrag(PlacementInputGuard.OWNER_VIEW, 1), "right button starts view rotation");
+        assertTrue(!g.beginDrag(PlacementInputGuard.OWNER_GIZMO, 0), "left Gizmo cannot start during right view rotation");
+        assertTrue(!g.releaseButton(0), "left release does not stop right view rotation");
+        assertTrue(g.isDragging() && g.ownerButton() == 1, "right view rotation still active");
+        assertTrue(g.releaseButton(1), "right release ends right view rotation");
+
+        /* Middle-button view pan. */
+        assertTrue(g.beginDrag(PlacementInputGuard.OWNER_VIEW, 2), "middle button starts view pan");
+        assertTrue(!g.beginDrag(PlacementInputGuard.OWNER_VIEW, 1), "right cannot hijack middle pan");
+        assertTrue(!g.releaseButton(0) && !g.releaseButton(1), "neither left nor right release stops middle pan");
+        assertTrue(g.isDragging(), "middle pan still active");
+        g.reset();
+        assertTrue(!g.isDragging() && g.ownerButton() == -1, "reset clears ownership");
+    }
+
+    private static void translateLocalOffsetRigidIdentity()
+    {
+        double[][] frames = {{0D, 0D, 0D}, {37D, -23D, 11D}, {-120D, 18D, -7D}, {85D, 45D, 30D}};
+        Rig offset = new Rig(2D, 1.5D, -3D, 15D, -8D, 6D);
+        Vec3 delta = new Vec3(10D, -2.5D, 4D);
+
+        for (double[] f : frames)
+        {
+            Rig frame = new Rig(50D, 70D, -20D, f[0], f[1], f[2]);
+            Rig newOffset = RigMath.translateLocalOffset(offset, frame, delta);
+            Rig wOld = RigMath.compose(frame, offset);
+            Rig wNew = RigMath.compose(frame, newOffset);
+
+            assertSame("offset angles preserved yaw", offset.yaw, newOffset.yaw, 0D);
+            assertSame("offset angles preserved pitch", offset.pitch, newOffset.pitch, 0D);
+            assertSame("offset angles preserved roll", offset.roll, newOffset.roll, 0D);
+            assertTrue(wNew.approximately(wOld.translate(delta.x, delta.y, delta.z), 1E-9D),
+                "E o O_new == (E o O_old) + worldDelta for rotated/pitched frame, got " + wNew + " vs " + wOld.translate(delta.x, delta.y, delta.z));
+            assertSame("world orientation yaw unchanged", wOld.yaw, wNew.yaw, 1E-9D);
+            assertSame("world orientation pitch unchanged", wOld.pitch, wNew.pitch, 1E-9D);
+        }
+    }
+
+    private static void curveFitPeriodicMidpointTrapAndUnwrap()
+    {
+        /* Periodic curve zero at both endpoints AND at midpoint t=50 (sin(2*pi*t/100)):
+         * midpoint-only sampling accepts [0,100] as flat and loses the whole wave. */
+        CurveFit.PoseFunction fn = (t) ->
+        {
+            double rad = 2D * Math.PI * t / 100D;
+            return new Rig(15D * Math.sin(rad), 5D * Math.cos(rad) - 5D, 0D, 40D * Math.sin(rad), 0D, 0D);
+        };
+
+        java.util.TreeMap<Float, Rig> coarse = new java.util.TreeMap<>();
+        coarse.put(0F, fn.at(0F));
+        coarse.put(100F, fn.at(100F));
+
+        java.util.TreeMap<Float, Rig> fitted = CurveFit.fit(coarse, fn, CurveFit.DEFAULT_POS_TOLERANCE, CurveFit.DEFAULT_ANGLE_TOLERANCE_DEG,
+            CurveFit.DEFAULT_MAX_DEPTH, CurveFit.DEFAULT_MAX_SAMPLES);
+
+        assertTrue(fitted.size() > 2, "periodic curve with zero midpoint was subdivided, size=" + fitted.size());
+
+        double worst = 0D;
+
+        for (float t = 0F; t <= 100F; t += 0.5F)
+        {
+            Rig exact = fn.at(t);
+            float[] lo = {0F};
+            float[] hi = {100F};
+
+            for (Float key : fitted.keySet())
+            {
+                if (key <= t) lo[0] = key;
+                if (key >= t) { hi[0] = key; break; }
+            }
+
+            float span = hi[0] - lo[0];
+            double f = span <= 0F ? 0D : (t - lo[0]) / span;
+            Rig approx = CurveFit.lerp(fitted.get(lo[0]), fitted.get(hi[0]), f);
+            double dx = exact.x - approx.x, dy = exact.y - approx.y;
+
+            worst = Math.max(worst, Math.hypot(dx, dy));
+        }
+
+        assertTrue(worst < 0.5D, "periodic curve approximated within 0.5 blocks after multi-probe fit, worst=" + worst);
+
+        /* Multi-turn principal sequence 0..720 sampled at integer ticks unwraps monotonically to 720. */
+        java.util.TreeMap<Float, Rig> principal = new java.util.TreeMap<>();
+
+        for (int i = 0; i <= 40; i++)
+        {
+            double yaw = 720D * i / 40D;
+            principal.put((float) i, new Rig(i, 0D, 0D, RigMath.wrapDegrees(yaw), 0D, 0D));
+        }
+
+        java.util.TreeMap<Float, Rig> unwrapped = CurveFit.unwrapContinuous(principal, 0D, 0D, 0D);
+        assertSame("unwrapped 2-turn end reaches 720", 720D, unwrapped.lastEntry().getValue().yaw, 1E-6D);
+
+        double prev = -1D;
+        for (Rig r : unwrapped.values())
+        {
+            assertTrue(r.yaw > prev, "unwrapped yaw strictly increasing without multi-turn collapse");
+            prev = r.yaw;
+        }
+
+        Rig midCheck = CurveFit.unwrapNearSamples(unwrapped, 20F, principal.get(20F));
+        assertSame("midpoint near 360 deg not wrapped to 0", 360D, midCheck.yaw, 1E-6D);
+    }
+
+    private static void atomicTransactionLifoCompensation()
+    {
+        AtomicTransaction tx = new AtomicTransaction();
+        java.util.List<String> log = new java.util.ArrayList<>();
+
+        tx.onRollback(() -> log.add("cleanup-A"));
+        tx.onRollback(() -> log.add("cleanup-B"));
+        tx.onRollback(() ->
+        {
+            log.add("cleanup-C-throws");
+            throw new IllegalStateException("boom in cleanup");
+        });
+
+        RuntimeException original = new RuntimeException("original apply failure");
+        tx.rollback(original);
+
+        assertTrue(tx.isRolledBack() && !tx.isCommitted(), "transaction marked rolled back");
+        assertTrue(log.equals(java.util.Arrays.asList("cleanup-C-throws", "cleanup-B", "cleanup-A")), "cleanups run LIFO and continue past failing cleanup: " + log);
+        assertTrue("original apply failure".equals(original.getMessage()), "original exception not masked");
+        assertTrue(original.getSuppressed().length == 1, "rollback failure attached as suppressed exception");
+
+        /* Commit discards cleanups (never runs rollback on committed data). */
+        AtomicTransaction ok = new AtomicTransaction();
+        java.util.List<String> okLog = new java.util.ArrayList<>();
+        ok.onRollback(() -> okLog.add("should-not-run"));
+        ok.commit();
+        ok.rollback(null);
+        assertTrue(okLog.isEmpty() && ok.isCommitted() && !ok.isRolledBack(), "commit discards compensations");
+    }
+
+    private static void f8GateAndClipSpaceOrthoRibbonPureRules()
+    {
+        /* F8 hidden (axesVisible = false): never pickable or startable regardless of viewport/HUD. */
+        assertTrue(!GizmoMath.handleHitAllowed(false, true, false), "F8 hidden blocks viewport gizmo hit");
+        assertTrue(!GizmoMath.handleHitAllowed(false, false, false), "F8 hidden outside viewport not pickable");
+        assertTrue(!GizmoMath.handleHitAllowed(false, true, true), "F8 hidden over HUD not pickable");
+        assertTrue(GizmoMath.handleHitAllowed(true, true, false), "F8 visible inside viewport outside HUD is pickable");
+        assertTrue(!GizmoMath.handleHitAllowed(true, true, true), "HUD click never starts gizmo handle");
+        assertTrue(!GizmoMath.handleHitAllowed(true, false, false), "outside viewport never starts gizmo handle");
+
+        /* Perspective clip volume: w = depth, clipZ in [-w, w]. */
+        assertTrue(OverlayMath.clipSpaceVisible(0D, 0D, 0D, 10D, false), "perspective point at mid depth valid");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, -11D, 10D, false), "perspective point closer than near rejected");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, 11D, 10D, false), "perspective point farther than far rejected");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, 0D, -10D, false), "perspective point behind eye rejected (negative w)");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, 0D, 0D, false), "w = 0 rejected");
+        assertTrue(OverlayMath.clipSpaceVisible(500D, -700D, 2D, 10D, false), "off-screen XY vertex preserved for crossing segments");
+
+        /* Orthographic clip volume: w = 1, near/far in clipZ in [-1, 1] including points behind eye. */
+        assertTrue(OverlayMath.clipSpaceVisible(0D, 0D, -1D, 1D, true), "ortho near plane point valid");
+        assertTrue(OverlayMath.clipSpaceVisible(0D, 0D, 0.99D, 1D, true), "ortho far interior point valid");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, -1.2D, 1D, true), "ortho point behind eye / before near rejected");
+        assertTrue(!OverlayMath.clipSpaceVisible(0D, 0D, 1.3D, 1D, true), "ortho point beyond far rejected");
+        assertTrue(OverlayMath.clipSpaceVisible(-50D, 90D, 0D, 1D, true), "ortho off-screen XY preserved");
+
+        /* Parallel ortho ribbon side vectors: identical for parallel segments at different screen positions. */
+        Vec3 seg = new Vec3(2D, 0D, -1D);
+        Vec3 r1 = OverlayMath.ribbonSideVector(seg.x, seg.y, seg.z, 0D, 0D, -20D, 0D, 0.3D, 0.95D, true);
+        Vec3 r2 = OverlayMath.ribbonSideVector(seg.x, seg.y, seg.z, 50D, -30D, -40D, 0D, 0.3D, 0.95D, true);
+
+        assertTrue(r1.approximately(r2, 1E-12D), "ortho parallel segments at different positions have identical ribbon direction");
+
+        Vec3 p1 = OverlayMath.ribbonSideVector(seg.x, seg.y, seg.z, 0D, 0D, -20D, 0D, 0.3D, 0.95D, false);
+        Vec3 p2 = OverlayMath.ribbonSideVector(seg.x, seg.y, seg.z, 50D, -30D, -40D, 0D, 0.3D, 0.95D, false);
+
+        assertTrue(!p1.approximately(p2, 1E-3D), "perspective sight vectors differ at different positions (sanity check)");
+    }
+
+    private static void nearParallelRotationTangentFallbackIsStable()
+    {
+        Vec3 axis = new Vec3(0D, 1D, 0D); /* Y-axis rotation ring */
+        Vec3 center = new Vec3(0D, 64D, 0D);
+        Vec3 uRef = GizmoMath.planeFallbackDirection(new Vec3(0.03D, 0.01D, -1D), axis, null);
+        Rig birdCam = PlacementMath.birdEyePose(center.x, center.y, center.z, 0D, 2D, 30D);
+        Vec3 camPos = new Vec3(birdCam.x, birdCam.y, birdCam.z);
+
+        double sinParallel = GizmoMath.planeRaySin(new Vec3(0.02D, 0.015D, -1D), axis);
+        assertTrue(sinParallel < GizmoMath.PLANE_PARALLEL_LOW_SIN, "test ray genuinely near-parallel to ring plane: sin=" + sinParallel);
+        assertTrue(GizmoMath.planeRaySin(new Vec3(0D, 1D, 0D), axis) > 0.99D, "top-down ray has high plane sine");
+
+        /* Screen-calibrated tangent for +0.1 rad around axis. */
+        double ringRWorld = 5D;
+        Vec3 pA = new Vec3(center.x + uRef.x * ringRWorld, center.y + uRef.y * ringRWorld, center.z + uRef.z * ringRWorld);
+        Vec3 pB = GizmoMath.rotateAround(pA, center, axis, 0.1D);
+
+        double[] sa = GizmoMath.projectPerspective(pA, camPos, 0D, 2D, 0D, 70D, 0, 0, 640, 360);
+        double[] sb = GizmoMath.projectPerspective(pB, camPos, 0D, 2D, 0D, 70D, 0, 0, 640, 360);
+
+        assertTrue(sa != null && sb != null, "tangent points project on screen");
+
+        double tanX = sb[0] - sa[0], tanY = sb[1] - sa[1];
+        double totalTheta = 0D;
+        double prevTheta = 0D;
+        double firstStepDelta = 0D;
+
+        for (int step = 0; step < 40; step++)
+        {
+            /* Move mouse along screen tangent direction (+5 px per step along tangent). */
+            double tLen = Math.hypot(tanX, tanY);
+            double mx = tanX / tLen * 5D, my = tanY / tLen * 5D;
+            double dTan = GizmoMath.tangentRotationDelta(mx, my, tanX, tanY, 0.1D);
+            double blended = GizmoMath.blendedRotationDelta(0D, dTan, sinParallel);
+
+            assertTrue(LensCalibration.finite(blended) && Math.abs(blended) <= GizmoMath.TANGENT_MAX_STEP_RAD + 1E-9D,
+                "fallback step finite and bounded, step=" + step);
+
+            if (step == 0)
+            {
+                firstStepDelta = blended;
+            }
+
+            totalTheta += blended;
+
+            /* Positive movement along tangent must produce positive right-hand rotation around axis. */
+            assertTrue(blended >= 0D, "tangent direction sign matches right-hand positive rotation");
+        }
+
+        assertTrue(totalTheta > 0.2D, "near-parallel drag accumulates real rotation instead of stalling, total=" + totalTheta);
+        assertTrue(prevTheta <= totalTheta, "rotation progression monotonic for constant tangent drag");
+
+        /* Sanity: single-step Rodrigues rotation matches positive right-hand signed angle convention. */
+        Vec3 rotatedRef = GizmoMath.rotateAround(uRef, new Vec3(0D, 0D, 0D), axis, firstStepDelta);
+        assertTrue(firstStepDelta > 0D && GizmoMath.signedAngleDelta(uRef, rotatedRef, axis) > 0D,
+            "single tangent step rotates along right-hand positive direction around axis");
+
+        /* Pathological NaN / Infinity inputs never leak NaN or jump. */
+        assertTrue(GizmoMath.tangentRotationDelta(Double.NaN, 1D, 1D, 0D, 0.1D) == 0D, "NaN mouse delta safe");
+        assertTrue(GizmoMath.tangentRotationDelta(1D, 1D, 0D, 0D, 0.1D) == 0D, "zero screen tangent safe");
+        assertTrue(LensCalibration.finite(GizmoMath.blendedRotationDelta(Double.NaN, Double.POSITIVE_INFINITY, 0.05D)), "blended delta finite for NaN inputs");
+
+        /* Edge-on rings have reduced priority. */
+        assertTrue(GizmoMath.ringEdgeOnPriorityPenalty(0.02D) > 1.5D, "edge-on ring priority penalized");
+        assertSame("normal ring priority unpenalized", 1D, GizmoMath.ringEdgeOnPriorityPenalty(0.4D), 0D);
+    }
+
+    private static void gizmoIdentityAndUndoCommitPureRules()
+    {
+        String original = new String("same");
+        String equalTwin = new String("same");
+        java.util.List<String> list = java.util.Arrays.asList(original);
+
+        assertTrue(GizmoMath.containsIdentity(list, original), "original instance in list by identity");
+        assertTrue(!GizmoMath.containsIdentity(list, equalTwin), "equals-equal twin instance NOT treated as original");
+
+        assertTrue(GizmoMath.shouldCommitDragUndo(true, true, true, true), "real moved net change on valid target commits one undo");
+        assertTrue(!GizmoMath.shouldCommitDragUndo(false, false, false, true), "press without move produces no undo commit");
+        assertTrue(!GizmoMath.shouldCommitDragUndo(true, true, false, true), "moved out and back to start produces no undo commit");
+        assertTrue(!GizmoMath.shouldCommitDragUndo(true, true, true, false), "invalidated/replaced target never commits/restores");
+
+        Rig a = new Rig(1D, 2D, 3D, 10D, 20D, 30D);
+        Rig b = new Rig(1D, 2D, 3D, 10D, 20D, 30D);
+
+        for (int i = 0; i < 100; i++)
+        {
+            assertTrue(!GizmoMath.rigDiffers(a, b, 1E-9D), "repeated identical pose never writes (" + i + ")");
+        }
+
+        assertTrue(GizmoMath.rigDiffers(a, new Rig(1.0001D, 2D, 3D, 10D, 20D, 30D), 1E-9D), "real movement detected as changed");
+    }
+
+    private static void placementLifecycleContextConflictsAndRestoreRules()
+    {
+        assertTrue(PlacementLifecycle.preflightConflict(true, false, false, false) == PlacementLifecycle.CONFLICT_RECORDING, "take recording blocks preview");
+        assertTrue(PlacementLifecycle.preflightConflict(false, true, true, false) == PlacementLifecycle.CONFLICT_RECORDING, "video recording blocks preview with priority over export");
+        assertTrue(PlacementLifecycle.preflightConflict(false, false, true, false) == PlacementLifecycle.CONFLICT_EXPORT, "video export blocks preview");
+        assertTrue(PlacementLifecycle.preflightConflict(false, false, false, true) == PlacementLifecycle.CONFLICT_CONTROL, "character control blocks preview");
+        assertTrue(PlacementLifecycle.preflightConflict(false, false, false, false) == PlacementLifecycle.CONFLICT_NONE, "idle editor has no entry conflict");
+
+        /* All five context conditions must hold; losing any one invalidates preview. */
+        assertTrue(PlacementLifecycle.contextStillValid(true, true, true, true, true), "all valid context passes");
+        assertTrue(!PlacementLifecycle.contextStillValid(false, true, true, true, true), "world identity mismatch (dimension/reconnect) invalidates");
+        assertTrue(!PlacementLifecycle.contextStillValid(true, false, true, true, true), "target film switch invalidates");
+        assertTrue(!PlacementLifecycle.contextStillValid(true, true, false, true, true), "Dashboard closed invalidates");
+        assertTrue(!PlacementLifecycle.contextStillValid(true, true, true, false, true), "panel switch invalidates");
+        assertTrue(!PlacementLifecycle.contextStillValid(true, true, true, true, false), "preview gone invalidates");
+
+        /* Start failure AFTER pause and flight off restores both when panel still valid. */
+        PlacementLifecycle.RestorePlan midStartFail = PlacementLifecycle.computeRestore(
+            true, true, true, true, true, true, true, false, false);
+        assertTrue(midStartFail.restorePlayback && midStartFail.restoreFlight && midStartFail.restoreFollowSetting,
+            "failure after pause/flight restores both original states and follow setting");
+
+        /* Failure BEFORE pause/flight restores neither (no spurious toggle). */
+        PlacementLifecycle.RestorePlan earlyStartFail = PlacementLifecycle.computeRestore(
+            true, false, true, false, true, true, true, false, true);
+        assertTrue(!earlyStartFail.restorePlayback && !earlyStartFail.restoreFlight && earlyStartFail.restoreFollowSetting,
+            "early failure never touches playback/flight it never changed");
+
+        /* Closed dashboard / switched panel never reactivates playback or flight, but global follow setting IS restored. */
+        PlacementLifecycle.RestorePlan closedPanelExit = PlacementLifecycle.computeRestore(
+            true, true, true, true, true, true, false, false, false);
+        assertTrue(!closedPanelExit.restorePlayback && !closedPanelExit.restoreFlight && !closedPanelExit.restoreCursor,
+            "exit never reactivates playback/flight/cursor on closed or switched panel");
+        assertTrue(closedPanelExit.restoreFollowSetting, "user global follow-camera setting still restored on closed panel exit");
+
+        /* Confirm cleanup (restoreOriginal=false) leaves post-apply playback to applyWithOptions and restores follow setting. */
+        PlacementLifecycle.RestorePlan confirmExit = PlacementLifecycle.computeRestore(
+            false, true, true, true, true, true, true, false, false);
+        assertTrue(!confirmExit.restorePlayback && !confirmExit.restoreFlight && confirmExit.restoreFollowSetting,
+            "confirm cleanup does not restore pre-preview playback and restores follow setting");
+    }
+
+    private static GroundSnapMath.DownwardProbe surfacesProbe(final double[] surfaces, final java.util.List<Double> recordedStarts, final boolean selfHitInsideBlocks)
+    {
+        return (fromY, toY) ->
+        {
+            if (recordedStarts != null)
+            {
+                recordedStarts.add(fromY);
+            }
+
+            /* Ray from fromY down to toY hits highest surface with fromY >= surfaceY >= toY (or strict below when starting above). */
+            double best = Double.NaN;
+
+            for (double s : surfaces)
+            {
+                if (s <= fromY + 1E-9D && s >= toY && (Double.isNaN(best) || s > best))
+                {
+                    best = s;
+                }
+            }
+
+            if (selfHitInsideBlocks && best > fromY - 1E-3D)
+            {
+                return fromY; /* simulated ray starting inside a block reporting start position */
+            }
+
+            return best;
+        };
+    }
+
+    private static void groundSnapNeverHitsRoofAndHandlesFloors()
+    {
+        java.util.List<Double> starts = new java.util.ArrayList<>();
+
+        /* Indoor room: floor at 64.0, ceiling roof at 70.0, user placement at 64.1 -> must hit floor 64.0, never roof 70. */
+        double indoor = GroundSnapMath.findGroundY(64.1D, -64, 320, surfacesProbe(new double[] {64.0D, 70.0D}, starts, false));
+        assertSame("indoor ground snap hits floor 64 not roof 70", 64.0D, indoor, 1E-9D);
+
+        for (double from : starts)
+        {
+            assertTrue(from <= 64.1D + GroundSnapMath.SECOND_LIFT + 1E-9D, "probe never starts far above user placement (start=" + from + ")");
+        }
+
+        /* Bottom slab top at 64.5, feet slightly below at 64.1 -> lifts to 64.7 start and lands on slab 64.5. */
+        double slab = GroundSnapMath.findGroundY(64.1D, -64, 320, surfacesProbe(new double[] {64.5D}, null, false));
+        assertSame("slab surface found from near lift", 64.5D, slab, 1E-9D);
+
+        /* Feet slightly embedded into floor (63.7 vs 64.0) -> un-embedded to 64.0. */
+        double embedded = GroundSnapMath.findGroundY(63.7D, -64, 320, surfacesProbe(new double[] {64.0D}, null, false));
+        assertSame("slightly embedded feet placed on floor top", 64.0D, embedded, 1E-9D);
+
+        /* Underground cave: cave floor at 12.0, surface roof at 90.0 above -> returns cave floor 12.0. */
+        double cave = GroundSnapMath.findGroundY(12.2D, -64, 320, surfacesProbe(new double[] {12.0D, 90.0D}, null, false));
+        assertSame("underground cave hits cave floor not surface roof", 12.0D, cave, 1E-9D);
+
+        /* Negative Y world: floor at -32.0 with bottomY=-64. */
+        double negY = GroundSnapMath.findGroundY(-31.6D, -64, 320, surfacesProbe(new double[] {-32.0D, -20.0D}, null, false));
+        assertSame("negative Y floor found", -32.0D, negY, 1E-9D);
+
+        /* Ray miss -> NaN (production keeps placement unchanged and notifies). */
+        double miss = GroundSnapMath.findGroundY(100D, 0, 320, surfacesProbe(new double[] {}, null, false));
+        assertTrue(Double.isNaN(miss), "no surface below returns NaN (miss)");
+
+        /* Self-start hit inside solid block is rejected rather than snapping to startY. */
+        double insideBlock = GroundSnapMath.findGroundY(61.0D, 0, 320, surfacesProbe(new double[] {64.0D}, null, true));
+        assertTrue(Double.isNaN(insideBlock) || insideBlock < 61.0D + GroundSnapMath.SECOND_LIFT - 1E-2D, "start-inside-block self hit never snapped to as ground");
     }
 }

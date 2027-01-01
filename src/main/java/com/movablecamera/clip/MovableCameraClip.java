@@ -1,6 +1,7 @@
 package com.movablecamera.clip;
 
 import com.movablecamera.core.CurveFit;
+import com.movablecamera.core.LensCalibration;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
@@ -23,6 +24,7 @@ import mchorse.bbs_mod.settings.values.numeric.ValueInt;
 import mchorse.bbs_mod.utils.MathUtils;
 import mchorse.bbs_mod.utils.clips.Clip;
 import mchorse.bbs_mod.utils.clips.ClipContext;
+import mchorse.bbs_mod.utils.clips.Clips;
 import mchorse.bbs_mod.utils.joml.Matrices;
 import mchorse.bbs_mod.utils.keyframes.KeyframeChannel;
 import org.joml.Vector3f;
@@ -112,10 +114,47 @@ public class MovableCameraClip extends KeyframeClip
     public final ValueBoolean showPath = new ValueBoolean("show_path", true);
     /** Show the 3D translate/rotate manipulator for the layer's anchor. */
     public final ValueBoolean showGizmo = new ValueBoolean("show_gizmo", true);
+    /** Gizmo display mode: 0 move (default), 1 rotate, 2 both. */
+    public final ValueInt gizmoMode = new ValueInt("gizmo_mode", 0, 0, 2);
 
     /* Filled by applyClip() so the additive edit path can ask what the camera was underneath. */
     private final Position underneath = new Position();
     private boolean evaluated;
+
+    /**
+     * Explicit additive reference baseline (compatibility scheme for cutting additive layers).
+     * Normally disabled: additive delta uses BBS convention {@code channel(0) - channel(t)}.
+     * When an additive layer is cut, the right piece's local frame 0 is no longer the original
+     * reference frame 0, and {@code channel(0) - channel(0)} would force delta(0)=0. Preserving the
+     * original reference value per channel here keeps right's delta identical to the uncut curve.
+     */
+    public static final class AdditiveReference extends mchorse.bbs_mod.settings.values.core.ValueGroup
+    {
+        public final ValueBoolean enabled = new ValueBoolean("enabled", false);
+        public final ValueDouble x = new ValueDouble("x", 0D);
+        public final ValueDouble y = new ValueDouble("y", 0D);
+        public final ValueDouble z = new ValueDouble("z", 0D);
+        public final ValueDouble yaw = new ValueDouble("yaw", 0D);
+        public final ValueDouble pitch = new ValueDouble("pitch", 0D);
+        public final ValueDouble roll = new ValueDouble("roll", 0D);
+        public final ValueDouble fov = new ValueDouble("fov", 0D);
+
+        public AdditiveReference(String id)
+        {
+            super(id);
+
+            this.add(this.enabled);
+            this.add(this.x);
+            this.add(this.y);
+            this.add(this.z);
+            this.add(this.yaw);
+            this.add(this.pitch);
+            this.add(this.roll);
+            this.add(this.fov);
+        }
+    }
+
+    public final AdditiveReference additiveRef = new AdditiveReference("additive_ref");
 
     /** Client-injected provider of live editor context (null on servers / headless). */
     private static volatile java.util.function.Supplier<mchorse.bbs_mod.camera.clips.CameraClipContext> liveContextProvider;
@@ -139,8 +178,10 @@ public class MovableCameraClip extends KeyframeClip
         this.add(this.anchorSlot);
         this.add(this.followPitch);
         this.add(this.segments);
+        this.add(this.additiveRef);
         this.add(this.showPath);
         this.add(this.showGizmo);
+        this.add(this.gizmoMode);
     }
 
     /* ------------------------------------------------------------ pose helpers */
@@ -327,19 +368,31 @@ public class MovableCameraClip extends KeyframeClip
         return this.anchorWorldAt(time, false, context == null ? null : contextLookup(context));
     }
 
+    /** Wraps a (possibly fractional) tick into [0, looping) preserving its fractional part; non-looping unchanged. */
+    public static float wrapLoopTick(float tick, int looping)
+    {
+        if (looping <= 0 || !LensCalibration.finite(tick))
+        {
+            return tick;
+        }
+
+        float floor = (float) Math.floor(tick);
+        int base = Math.floorMod((int) floor, looping);
+        float t = base + (tick - floor);
+
+        /* Guard float rounding so a value exactly at the loop length folds to 0. */
+        if (t >= looping)
+        {
+            t -= looping;
+        }
+
+        return t < 0F ? 0F : t;
+    }
+
     /** Camera-convention frame of a replay at a (possibly fractional) film tick, from its curves. */
     public static Rig replayEntityFrame(Replay replay, float tick, boolean followPitch)
     {
-        float t = tick;
-
-        if (replay.looping.get() > 0)
-        {
-            /* Looping replays wrap on whole ticks; floorMod keeps negative pre-origin ticks in [0, loop). */
-            float floor = (float) Math.floor(tick);
-            int base = Math.floorMod((int) floor, replay.looping.get());
-
-            t = base + (tick - floor);
-        }
+        float t = wrapLoopTick(tick, replay.looping.get());
 
         double x = replay.keyframes.x.interpolate(t);
         double y = replay.keyframes.y.interpolate(t);
@@ -399,6 +452,65 @@ public class MovableCameraClip extends KeyframeClip
         Rig anchor = this.anchorWorldAt(localTime, false, curveFrames(film, filmTime));
 
         return RigMath.compose(anchor, this.localPoseAt(localTime));
+    }
+
+    /** World pose using an explicit character frame lookup (preview can combine preview/target films). */
+    public Rig cameraWorldAtWithFrames(float localTime, FrameLookup frames)
+    {
+        Rig anchor = this.anchorWorldAt(localTime, false, frames);
+
+        return RigMath.compose(anchor, this.localPoseAt(localTime));
+    }
+
+    /**
+     * Full film evaluation of this layer at a clip-local time, mirroring BBS's camera pipeline:
+     * lower/equal camera layers are applied in ascending layer order (including additive delta and
+     * envelope blending) and the result is read back from the final position. Used for trajectory
+     * drawing so the path matches what playback actually evaluates; ordinary non-additive layers
+     * with full envelope produce exactly {@link #cameraWorldAt(float, Film)}.
+     */
+    public Rig evaluatedWorldAt(float localTime, Film film, Position initial)
+    {
+        if (film == null)
+        {
+            return this.cameraWorldAtWithFrames(localTime, null);
+        }
+
+        return this.evaluatedWorldAtOnSnapshot(localTime, film.camera, this.layer.get(), initial, curveFrames(film, this.tick.get() + localTime));
+    }
+
+    /**
+     * Container-level evaluation used by the trajectory renderer and plain-JVM tests: applies
+     * camera clips in ascending layer order up to (and including) {@code maxLayer}, exactly like
+     * BBS's CameraWorkCameraController, then reads the resulting position back. Additive deltas
+     * and envelope blending of lower/equal layers are therefore part of the drawn path.
+     *
+     * <p>Evaluates on a deep-copied {@link CameraPipelineSnapshot} so live clip runtime state
+     * ({@code underneath}, {@code evaluated}, {@code DragClip.cached/prevX}, etc.) is never mutated.</p>
+     */
+    public Rig evaluatedWorldAt(float localTime, Clips clips, int maxLayer, Position initial)
+    {
+        if (clips == null)
+        {
+            return this.cameraWorldAtWithFrames(localTime, null);
+        }
+
+        float filmTime = this.tick.get() + localTime;
+        Film owner = this.owningFilm();
+        FrameLookup frames = owner != null ? curveFrames(owner, filmTime) : null;
+
+        return this.evaluatedWorldAtOnSnapshot(localTime, clips, maxLayer, initial, frames);
+    }
+
+    private Rig evaluatedWorldAtOnSnapshot(float localTime, Clips clips, int maxLayer, Position initial, FrameLookup frames)
+    {
+        float[] tf = CameraPipelineSnapshot.ticksAndFraction(this.tick.get(), this.duration.get(), localTime);
+        CameraPipelineSnapshot snapshot = new CameraPipelineSnapshot(clips, clips.getFactory());
+        Clip selfCopy = snapshot.copyOf(this);
+
+        Position position = snapshot.evaluate((int) tf[0], tf[1], initial, frames, maxLayer, selfCopy);
+
+        return poseOf(position);
     }
 
     /* ------------------------------------------------------------ character bindings */
@@ -527,6 +639,32 @@ public class MovableCameraClip extends KeyframeClip
     }
 
     /**
+     * World anchor of the binding that would be in effect at {@code localTime} if {@code exclude}
+     * were not part of the schedule (used to keep a switch continuous when its start time moves).
+     */
+    public Rig bindingWorldBefore(AnchorSegment exclude, float localTime, FrameLookup frames)
+    {
+        AnchorSegment active = null;
+
+        for (AnchorSegment segment : this.segments.all())
+        {
+            /* Strict left limit (< localTime): a switch starting at localTime is not active yet. */
+            if (segment != exclude && segment.start.get() < localTime
+                && (active == null || segment.start.get() > active.start.get()))
+            {
+                active = segment;
+            }
+        }
+
+        if (active != null)
+        {
+            return this.segmentWorldAnchor(active, frames);
+        }
+
+        return this.baseAnchorWorldAt(frames);
+    }
+
+    /**
      * Shared no-jump segment character switch: converts {@code segment}'s own world anchor into
      * {@code entityId}'s frame and writes mode, entity and offset in one batched edit. Used by both
      * the segment's character picker and its world-to-character mode switch.
@@ -576,19 +714,25 @@ public class MovableCameraClip extends KeyframeClip
             this.underneath.set(position);
             this.evaluated = true;
 
-            /* Additive use: BBS convention (ref(0) - ref(t)) matching UIMovableCameraClip.insertAdditiveKeyframe. */
-            double dx = this.delta(this.x, t);
-            double dy = this.delta(this.y, t);
-            double dz = this.delta(this.z, t);
+            /* Additive use: BBS convention (ref - ref(t)) with ref = channel(0) unless an explicit
+             * preserved baseline was stored by additive breakdown. */
+            boolean custom = this.additiveRef.enabled.get();
+            double rx = custom ? this.additiveRef.x.get() : 0D;
+            double ry = custom ? this.additiveRef.y.get() : 0D;
+            double rz = custom ? this.additiveRef.z.get() : 0D;
+
+            double dx = this.delta(this.x, t, rx);
+            double dy = this.delta(this.y, t, ry);
+            double dz = this.delta(this.z, t, rz);
             Vec3 world = RigMath.vector(anchor, new Vec3(dx, dy, dz));
 
             position.point.x += world.x;
             position.point.y += world.y;
             position.point.z += world.z;
-            position.angle.yaw += (float) this.delta(this.yaw, t);
-            position.angle.pitch += (float) this.delta(this.pitch, t);
-            position.angle.roll += (float) this.delta(this.roll, t);
-            position.angle.fov += (float) this.delta(this.fov, t);
+            position.angle.yaw += (float) this.delta(this.yaw, t, custom ? this.additiveRef.yaw.get() : 0D);
+            position.angle.pitch += (float) this.delta(this.pitch, t, custom ? this.additiveRef.pitch.get() : 0D);
+            position.angle.roll += (float) this.delta(this.roll, t, custom ? this.additiveRef.roll.get() : 0D);
+            position.angle.fov += (float) this.delta(this.fov, t, custom ? this.additiveRef.fov.get() : 0D);
 
             return;
         }
@@ -610,14 +754,16 @@ public class MovableCameraClip extends KeyframeClip
         position.angle.set((float) world.yaw, (float) world.pitch, (float) world.roll, local.angle.fov);
     }
 
-    private double delta(KeyframeChannel<Double> channel, float t)
+    private double delta(KeyframeChannel<Double> channel, float t, double explicitRef)
     {
         if (channel.isEmpty())
         {
             return 0D;
         }
 
-        return channel.interpolate(0F) - channel.interpolate(t);
+        double ref = this.additiveRef.enabled.get() ? explicitRef : channel.interpolate(0F);
+
+        return ref - channel.interpolate(t);
     }
 
     /** Evaluates the keyframe channels into a local pose (position/angles = 0 fallback, fov inherited). */
@@ -762,11 +908,34 @@ public class MovableCameraClip extends KeyframeClip
 
         float dur = this.duration.get();
 
+        /* Always include 0 and duration even on completely empty channels so sample set is never empty
+         * and world pose is preserved at start and end. */
+        ticks.add(0F);
+
+        if (dur > 0F)
+        {
+            ticks.add(dur);
+
+            /* Every integer frame as a base sample keeps adjacent-sample rotation well below 180 deg so
+             * multi-turn motion unwraps continuously instead of collapsing to principal Euler angles. */
+            double stride = Math.max(1D, Math.ceil(dur / 4096D));
+
+            for (double t = 0D; t <= dur + 1E-6D; t += stride)
+            {
+                float ft = (float) t;
+
+                if (ft >= 0F && ft <= dur)
+                {
+                    ticks.add(ft);
+                }
+            }
+        }
+
         for (AnchorSegment segment : this.segments.all())
         {
             float startTick = segment.start.get();
 
-            if (startTick > 0F && (dur <= 0F || startTick <= dur))
+            if (startTick >= 0F && (dur <= 0F || startTick <= dur))
             {
                 ticks.add(startTick);
             }
@@ -781,17 +950,26 @@ public class MovableCameraClip extends KeyframeClip
         java.util.function.Function<Float, FrameLookup> lookupAt = film != null
             ? (t) -> curveFrames(film, this.tick.get() + t)
             : (t) -> staticLookup;
-        java.util.TreeMap<Float, Rig> initial = new java.util.TreeMap<>();
+        java.util.TreeMap<Float, Rig> principal = new java.util.TreeMap<>();
 
         for (float tick : ticks)
         {
-            initial.put(tick, this.rebasedLocalPoseAt(tick, lookupAt.apply(tick), newAnchorWorld));
+            principal.put(tick, this.rebasedLocalPoseAt(tick, lookupAt.apply(tick), newAnchorWorld));
         }
+
+        Rig firstPrincipal = principal.get(ticks.first());
+        float seedTick = ticks.first();
+        double seedYaw = !this.yaw.isEmpty() ? valueAt(this.yaw, seedTick) : firstPrincipal.yaw;
+        double seedPitch = !this.pitch.isEmpty() ? valueAt(this.pitch, seedTick) : firstPrincipal.pitch;
+        double seedRoll = !this.roll.isEmpty() ? valueAt(this.roll, seedTick) : firstPrincipal.roll;
+
+        /* Unwrap once over sorted samples (never per-key wrap back to (-180,180] on write). */
+        java.util.TreeMap<Float, Rig> initial = CurveFit.unwrapContinuous(principal, seedYaw, seedPitch, seedRoll);
 
         /* CurveFit samples only before writing: target sees original curves and auto tangents. */
         java.util.TreeMap<Float, Rig> rebased = CurveFit.fit(
             initial,
-            (t) -> this.rebasedLocalPoseAt(t, lookupAt.apply(t), newAnchorWorld),
+            (t) -> CurveFit.unwrapNearSamples(initial, t, this.rebasedLocalPoseAt(t, lookupAt.apply(t), newAnchorWorld)),
             CurveFit.DEFAULT_POS_TOLERANCE,
             CurveFit.DEFAULT_ANGLE_TOLERANCE_DEG,
             CurveFit.DEFAULT_MAX_DEPTH,
@@ -802,34 +980,49 @@ public class MovableCameraClip extends KeyframeClip
 
         try
         {
+            boolean writeX = !this.x.isEmpty() || hadDistance || hasNonZeroPosition(rebased, 0);
+            boolean writeY = !this.y.isEmpty() || hadDistance || hasNonZeroPosition(rebased, 1);
+            boolean writeZ = !this.z.isEmpty() || hadDistance || hasNonZeroPosition(rebased, 2);
+            boolean writeYaw = !this.yaw.isEmpty() || hasNonZeroAngle(rebased, 3);
+            boolean writePitch = !this.pitch.isEmpty() || hasNonZeroAngle(rebased, 4);
+            boolean writeRoll = !this.roll.isEmpty() || hasNonZeroAngle(rebased, 5);
             for (java.util.Map.Entry<Float, Rig> entry : rebased.entrySet())
             {
                 float tick = entry.getKey();
                 Rig local = entry.getValue();
 
-                if (!this.x.isEmpty() || hadDistance)
+                if (writeX)
                 {
                     this.x.insertInheriting(tick, local.x);
                 }
-                if (!this.y.isEmpty() || hadDistance)
+                if (writeY)
                 {
                     this.y.insertInheriting(tick, local.y);
                 }
-                if (!this.z.isEmpty() || hadDistance)
+                if (writeZ)
                 {
                     this.z.insertInheriting(tick, local.z);
                 }
-                if (!this.yaw.isEmpty())
+                if (writeYaw || writePitch || writeRoll)
                 {
-                    this.yaw.insertInheriting(tick, local.yaw);
-                }
-                if (!this.pitch.isEmpty())
-                {
-                    this.pitch.insertInheriting(tick, local.pitch);
-                }
-                if (!this.roll.isEmpty())
-                {
-                    this.roll.insertInheriting(tick, local.roll);
+                    /* rebased angles are already continuously unwrapped across turns; writing them
+                     * directly preserves 0..360, 0..720, 0..-360 and never re-wraps to (-180, 180]. */
+                    double yaw = local.yaw;
+                    double pitch = local.pitch;
+                    double roll = local.roll;
+
+                    if (writeYaw)
+                    {
+                        this.yaw.insertInheriting(tick, yaw);
+                    }
+                    if (writePitch)
+                    {
+                        this.pitch.insertInheriting(tick, pitch);
+                    }
+                    if (writeRoll)
+                    {
+                        this.roll.insertInheriting(tick, roll);
+                    }
                 }
             }
 
@@ -852,6 +1045,131 @@ public class MovableCameraClip extends KeyframeClip
         {
             this.postNotify(IValueListener.FLAG_UNMERGEABLE);
         }
+    }
+
+    private static boolean hasNonZeroPosition(java.util.TreeMap<Float, Rig> poses, int axis)
+    {
+        for (Rig rig : poses.values())
+        {
+            double v = axis == 0 ? rig.x : axis == 1 ? rig.y : rig.z;
+
+            if (Math.abs(v) > 1E-7D)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean hasNonZeroAngle(java.util.TreeMap<Float, Rig> poses, int axis)
+    {
+        for (Rig rig : poses.values())
+        {
+            double v = axis == 3 ? rig.yaw : axis == 4 ? rig.pitch : rig.roll;
+
+            if (!LensCalibration.finite(v) || Math.abs(v) > 1E-7D)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    @Override
+    protected void breakDownClip(Clip original, int offset)
+    {
+        /* Capture additive reference baseline BEFORE super shifts right keys and trims left keys. */
+        boolean sourceAdditive = original instanceof MovableCameraClip src && src.additive.get();
+        double refX = 0D, refY = 0D, refZ = 0D, refYaw = 0D, refPitch = 0D, refRoll = 0D, refFov = 0D;
+
+        if (sourceAdditive)
+        {
+            MovableCameraClip src = (MovableCameraClip) original;
+            boolean cr = src.additiveRef.enabled.get();
+
+            refX = cr ? src.additiveRef.x.get() : (src.x.isEmpty() ? 0D : src.x.interpolate(0F));
+            refY = cr ? src.additiveRef.y.get() : (src.y.isEmpty() ? 0D : src.y.interpolate(0F));
+            refZ = cr ? src.additiveRef.z.get() : (src.z.isEmpty() ? 0D : src.z.interpolate(0F));
+            refYaw = cr ? src.additiveRef.yaw.get() : (src.yaw.isEmpty() ? 0D : src.yaw.interpolate(0F));
+            refPitch = cr ? src.additiveRef.pitch.get() : (src.pitch.isEmpty() ? 0D : src.pitch.interpolate(0F));
+            refRoll = cr ? src.additiveRef.roll.get() : (src.roll.isEmpty() ? 0D : src.roll.interpolate(0F));
+            refFov = cr ? src.additiveRef.fov.get() : (src.fov.isEmpty() ? 0D : src.fov.interpolate(0F));
+        }
+
+        super.breakDownClip(original, offset);
+
+        if (sourceAdditive && this.additive.get())
+        {
+            /* Left keeps evaluating with its own channel(0) reference (unchanged). Right inherits the
+             * original reference baseline so delta_right(t) = ref - ch_orig(offset + t) == delta_orig(offset + t),
+             * continuous at local 0 and throughout the cut trajectory. */
+            this.additiveRef.preNotify();
+            this.additiveRef.x.set(refX);
+            this.additiveRef.y.set(refY);
+            this.additiveRef.z.set(refZ);
+            this.additiveRef.yaw.set(refYaw);
+            this.additiveRef.pitch.set(refPitch);
+            this.additiveRef.roll.set(refRoll);
+            this.additiveRef.fov.set(refFov);
+            this.additiveRef.enabled.set(true);
+            this.additiveRef.postNotify();
+        }
+
+        if (!(original instanceof MovableCameraClip source))
+        {
+            return;
+        }
+
+        java.util.List<AnchorSegment> sourceSegments = new java.util.ArrayList<>(source.segments.all());
+        AnchorSegment inherited = null;
+
+        for (AnchorSegment segment : sourceSegments)
+        {
+            if (segment.start.get() <= offset)
+            {
+                inherited = segment;
+            }
+        }
+
+        /* Left side keeps only switches strictly before the cut. */
+        source.segments.keepBefore(offset);
+
+        /* Right side inherits the binding active at the cut and shifts later switches to its 0. */
+        java.util.List<AnchorSegment> right = new java.util.ArrayList<>();
+
+        if (inherited != null)
+        {
+            right.add(copySegment(inherited, 0F));
+        }
+
+        for (AnchorSegment segment : sourceSegments)
+        {
+            if (segment.start.get() > offset)
+            {
+                right.add(copySegment(segment, segment.start.get() - offset));
+            }
+        }
+
+        this.segments.replaceSegments(right);
+    }
+
+    private static AnchorSegment copySegment(AnchorSegment source, float newStart)
+    {
+        AnchorSegment copy = new AnchorSegment("0");
+
+        copy.start.set(newStart);
+        copy.mode.set(source.mode.get());
+        copy.entity.set(source.entity.get());
+        copy.slot.set(source.slot.get());
+        copy.pos.set(new Point(source.pos.get().x, source.pos.get().y, source.pos.get().z));
+        copy.yaw.set(source.yaw.get());
+        copy.pitch.set(source.pitch.get());
+        copy.roll.set(source.roll.get());
+        copy.followPitch.set(source.followPitch.get());
+
+        return copy;
     }
 
     private Rig rebasedLocalPoseAt(float localTime, FrameLookup lookup, Rig newAnchorWorld)

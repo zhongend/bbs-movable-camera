@@ -1,6 +1,7 @@
 package com.movablecamera.client;
 
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.GizmoMath;
 import com.movablecamera.core.PlacementMath;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
@@ -24,20 +25,18 @@ import mchorse.bbs_mod.l10n.keys.IKey;
 import mchorse.bbs_mod.ui.dashboard.UIDashboard;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
+import mchorse.bbs_mod.ui.framework.UIScreen;
 import mchorse.bbs_mod.ui.framework.elements.UIElement;
 import mchorse.bbs_mod.ui.utils.Area;
-import mchorse.bbs_mod.ui.utils.icons.Icon;
-import mchorse.bbs_mod.ui.utils.icons.Icons;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.entity.Entity;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import org.joml.Vector2d;
+import org.joml.Vector3d;
 import org.joml.Vector3f;
-import org.joml.Vector4f;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -48,10 +47,11 @@ import java.util.Locale;
  *
  * <p>Before confirmation the target film is <b>never</b> touched: bundled characters are rendered
  * from a detached temporary {@link Film} through a {@link StageFilmController} registered on BBS's
- * {@code Films} (with {@code getActors() == null} so server actors are never driven and client actions
- * are skipped), while cameras are drawn as trajectory paths and heading markers. A group translation
- * gizmo moves every preview character and camera by the exact same delta. Clicking Confirm applies the
- * snapshot once through {@link PresetUi#applyWithOptions}; Cancel simply removes the preview.</p>
+ * {@code Films} (with {@code getActors() == null} so server actors are never driven and client
+ * actions are skipped), while cameras are drawn as trajectory paths and heading markers. A group
+ * translation gizmo moves every preview character and camera by the exact same delta. Clicking
+ * Confirm applies the snapshot once through {@link PresetUi#applyWithOptions}; Cancel simply removes
+ * the preview and restores the previous editing state.</p>
  */
 public final class PlacementStage
 {
@@ -80,6 +80,21 @@ public final class PlacementStage
         return isActive() && current.filmPanel == panel;
     }
 
+    /** Called from the Fabric client tick so safety checks keep running even if the HUD is hidden. */
+    public static void tickSafety()
+    {
+        PlacementStage stage = current;
+
+        if (stage != null && !stage.closed)
+        {
+            stage.safetyCheck();
+        }
+        else if (stage != null && current == stage)
+        {
+            current = null;
+        }
+    }
+
     public final PresetEntry entry;
     public final UIFilmPanel filmPanel;
     public final Film targetFilm;
@@ -89,6 +104,22 @@ public final class PlacementStage
     public final int baseTick;
     public final String targetEntityId;
     public final UIDashboard ownerDashboard;
+    /** World instance at preview entry: identity-checked so dimension switch / reconnect exits cleanly. */
+    public final World initialWorld;
+
+    /** Localized entry rejection (conflict / start failure) displayed verbatim by callers. */
+    public static final class EntryException extends IllegalStateException
+    {
+        public EntryException(String message)
+        {
+            super(message);
+        }
+
+        public EntryException(String message, Throwable cause)
+        {
+            super(message, cause);
+        }
+    }
 
     public Vec3 placement;
     public boolean autoPlayOnConfirm = true;
@@ -105,14 +136,45 @@ public final class PlacementStage
     public boolean previewPlaying = true;
     public float previewFilmTime;
 
+    /** Placement HUD state: layout shared with the overlay, explicit user HUD state and page, drag hint text. */
+    public PlacementMath.HudLayout hudLayout;
+    public int hudState = PlacementMath.HudLayout.STATE_AUTO;
+    public int hudPage;
+    public String dragHintText = "";
+
+    /** Pure input guard shared by tool hooks and overlay (single Enter entry + exclusive drag owner). */
+    public final com.movablecamera.core.PlacementInputGuard inputGuard = new com.movablecamera.core.PlacementInputGuard();
+
+    private PlacementMath.HudLayout cachedHudLayout;
+    private int cachedHudLayoutHash = Integer.MIN_VALUE;
+    private boolean hudPressActive;
+    private int hudPressButton = -1;
+    private boolean confirming;
+
     private final StageFilmController stageController;
     private final StageCameraController cameraController;
 
-    /* Drag state: dragMode 0 none, 1..3 = X/Y/Z axes, 4 = XZ ground plane. */
+    /* Original editor state, restored on cancel when still valid. */
+    private final boolean originalWasPlaying;
+    private final boolean originalWasFlying;
+    private final int originalCursor;
+    private boolean pausedByStage;
+    private boolean flightDisabledByStage;
+    private boolean followSuppressed;
+    private boolean followSettingRestored;
+    private boolean originalPlayerFollowsCamera;
+    private boolean filmControllerAdded;
+    private boolean cameraControllerAdded;
+
+    /* Drag state. dragMode: 0 none, 1..3 = X/Y/Z axes, 4 = XZ horizontal plane / center handle. */
     public int dragMode;
     public int viewDragMode;
     public int hoverMode;
-
+    public int viewDragButton = -1;
+    private int dragButton = -1;
+    private int dragStartMouseX;
+    private int dragStartMouseY;
+    private boolean dragMoved;
     private double dragStartParam;
     private Vec3 dragStartHit;
     private Vec3 dragBasePlacement;
@@ -124,10 +186,15 @@ public final class PlacementStage
     private boolean topDownView;
     public UIElement hudCard;
 
+    /* Cached baseline trajectory samples (preview film only, placement-independent). */
+    private final List<PathCache> pathCaches = new ArrayList<>();
+    private final List<Vec3> baselinePoints = new ArrayList<>();
+
     private PlacementStage(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride)
     {
         this.filmPanel = filmPanel;
         this.targetFilm = filmPanel.getData();
+        this.initialWorld = MinecraftClient.getInstance().world;
         this.entry = entry.copy();
         this.targetEntityId = targetEntityId == null ? "" : targetEntityId;
         this.initialPlacement = placementOverride != null ? placementOverride : PresetUi.defaultPlacement(filmPanel, this.entry);
@@ -136,12 +203,18 @@ public final class PlacementStage
         this.baseTick = Math.max(0, filmPanel.getCursor());
         this.previewFilmTime = this.baseTick;
         this.ownerDashboard = this.filmPanel.dashboard;
+        this.originalWasPlaying = filmPanel.isRunning();
+        this.originalWasFlying = filmPanel.isFlying();
+        this.originalCursor = filmPanel.getCursor();
 
         this.stageFilmId = "movablecamera_stage_" + Long.toHexString(System.nanoTime());
         this.previewFilm = new Film();
         this.previewFilm.setId(this.stageFilmId);
 
         this.buildPreviewContent();
+        this.buildPreviewEvaluator();
+        this.computeInitialGroupCenter();
+        this.buildPathCaches();
 
         this.stageController = new StageFilmController(this.previewFilm, this);
         this.cameraController = new StageCameraController(this);
@@ -151,12 +224,22 @@ public final class PlacementStage
 
         this.orbitYaw = view.angle.yaw;
         this.orbitPitch = MovableCameraSettings.birdEyePitch();
-        fitViewInternal();
+        this.fitViewInternal();
     }
 
     public void setCalibrateAfterConfirm(boolean value)
     {
         this.calibrateAfterConfirm = value;
+    }
+
+    public boolean isTopDown()
+    {
+        return this.topDownView;
+    }
+
+    public boolean isClosed()
+    {
+        return this.closed;
     }
 
     /** Starts a placement session with default placement. */
@@ -168,43 +251,128 @@ public final class PlacementStage
     /** Starts a placement session; optional placementOverride seeds the gizmo's starting position. */
     public static PlacementStage start(UIFilmPanel filmPanel, PresetEntry entry, String targetEntityId, Vec3 placementOverride)
     {
+        if (filmPanel == null || filmPanel.getData() == null)
+        {
+            throw new EntryException(MCKeys.BROWSE_NO_FILM.get());
+        }
+
+        if (entry == null)
+        {
+            throw new EntryException(MCKeys.PRECHECK_STRUCTURE_ERROR.get());
+        }
+
+        World entryWorld = MinecraftClient.getInstance().world;
+
+        if (entryWorld == null)
+        {
+            throw new EntryException(MCKeys.PLACE_NO_WORLD.get());
+        }
+
+        /* Pre-entry conflict checks BEFORE any temporary editor state changes or closing active sessions. */
+        mchorse.bbs_mod.ui.film.controller.UIFilmController controller = filmPanel.getController();
+        boolean controllerRec = controller != null && controller.isRecording();
+        boolean videoRec = filmPanel.recorder != null && filmPanel.recorder.isRecording();
+        boolean exporting = filmPanel.recorder != null && filmPanel.recorder.isExporting();
+        boolean controlling = controller != null && (controller.isControlling() || controller.getControlled() != null);
+        int conflict = com.movablecamera.core.PlacementLifecycle.preflightConflict(controllerRec, videoRec, exporting, controlling);
+
+        if (conflict != com.movablecamera.core.PlacementLifecycle.CONFLICT_NONE)
+        {
+            String msg = conflict == com.movablecamera.core.PlacementLifecycle.CONFLICT_RECORDING
+                ? MCKeys.PLACE_CONFLICT_RECORDING.get()
+                : conflict == com.movablecamera.core.PlacementLifecycle.CONFLICT_EXPORT
+                    ? MCKeys.PLACE_CONFLICT_EXPORT.get()
+                    : MCKeys.PLACE_CONFLICT_CONTROL.get();
+
+            throw new EntryException(msg);
+        }
+
         if (isActive())
         {
             current.cancel(false);
         }
 
-        if (filmPanel == null || filmPanel.getData() == null)
-        {
-            throw new IllegalStateException(MCKeys.BROWSE_NO_FILM.get());
-        }
-
-        if (MinecraftClient.getInstance().world == null)
-        {
-            throw new IllegalStateException(MCKeys.PLACE_NO_WORLD.get());
-        }
-
         PresetPrecheck.Result pre = PresetPrecheck.check(entry);
 
-        if (entry == null || pre.blockingWithoutFilmTarget())
+        if (pre.blockingWithoutFilmTarget())
         {
-            throw new IllegalStateException(MCKeys.PRECHECK_SLOT_ERROR.get());
+            throw new EntryException(MCKeys.PRECHECK_SLOT_ERROR.get());
         }
 
-        PlacementStage stage = new PlacementStage(filmPanel, entry, targetEntityId, placementOverride);
-
-        current = stage;
-
-        if (filmPanel.isRunning())
+        if (pre.legacyNeedsEntity && (targetEntityId == null || targetEntityId.isEmpty()))
         {
-            filmPanel.togglePlayback();
+            throw new EntryException(MCKeys.BROWSE_ENTITY_NEEDED.get());
         }
 
-        filmPanel.setFlight(false);
+        PlacementStage stage;
 
-        BBSModClient.getFilms().add(stage.stageController);
-        BBSModClient.getCameraController().add(stage.cameraController);
+        try
+        {
+            stage = new PlacementStage(filmPanel, entry, targetEntityId, placementOverride);
+        }
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.error("Failed to construct placement preview content for {}", entry.id, e);
+            throw new EntryException(String.format(Locale.ROOT, MCKeys.PLACE_ENTER_FAILED.get(), PresetUi.errorText(e)), e);
+        }
 
-        PresetUi.notify(filmPanel.getContext(), false, MCKeys.PLACE_ENTERED_MSG.get());
+        stage.originalPlayerFollowsCamera = mchorse.bbs_mod.BBSSettings.editorPlayerFollowsCamera.get();
+
+        try
+        {
+            /* Each step records its own applied flag so failure at ANY step rolls back exactly what succeeded. */
+            mchorse.bbs_mod.BBSSettings.editorPlayerFollowsCamera.set(false);
+            filmPanel.setPlayerToCamera(false);
+            stage.followSuppressed = true;
+
+            if (filmPanel.isRunning())
+            {
+                filmPanel.togglePlayback();
+                stage.pausedByStage = !filmPanel.isRunning();
+            }
+
+            filmPanel.setFlight(false);
+            stage.flightDisabledByStage = stage.originalWasFlying;
+
+            BBSModClient.getFilms().add(stage.stageController);
+            stage.filmControllerAdded = BBSModClient.getFilms().getControllers().contains(stage.stageController);
+
+            BBSModClient.getCameraController().add(stage.cameraController);
+            stage.cameraControllerAdded = BBSModClient.getCameraController().has(stage.cameraController);
+
+            current = stage;
+        }
+        catch (RuntimeException e)
+        {
+            if (current == stage)
+            {
+                current = null;
+            }
+
+            stage.closed = true;
+
+            try
+            {
+                stage.cleanupStageObjects(true);
+            }
+            catch (RuntimeException cleanupError)
+            {
+                e.addSuppressed(cleanupError);
+            }
+
+            MovableCameraClientAddon.LOGGER.error("Failed to start placement stage; temporary state rolled back", e);
+
+            throw new EntryException(String.format(Locale.ROOT, MCKeys.PLACE_ENTER_FAILED.get(), PresetUi.errorText(e)), e);
+        }
+
+        try
+        {
+            PresetUi.notify(filmPanel.getContext(), false, MCKeys.PLACE_ENTERED_MSG.get());
+        }
+        catch (RuntimeException notifyError)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Could not show placement entered notification", notifyError);
+        }
 
         return stage;
     }
@@ -217,34 +385,77 @@ public final class PlacementStage
         }
     }
 
+    /* Isolated preview camera pipeline: deep-copied target camera layers + preset layers placed at
+     * their exact formal insertion layers/ticks, evaluated with additive, envelope and bindings. */
+    private com.movablecamera.clip.CameraPipelineSnapshot previewSnapshot;
+    private final List<MovableCameraClip> presetEvalClips = new ArrayList<>();
+    private final java.util.IdentityHashMap<MovableCameraClip, Integer> evalIndexByClip = new java.util.IdentityHashMap<>();
+    private List<String> previewSlotIds = new ArrayList<>();
+    private Vec3 lastEvalPlacement;
+    private Vec3 lastPathPlacement;
+
     private void buildPreviewContent()
     {
-        List<mchorse.bbs_mod.data.types.MapType> replayMaps = ScenePresets.prepareReplays(this.entry.payload, this.initialPlacement, this.baseTick);
+        com.movablecamera.preset.PresetStructure.Shape shape = com.movablecamera.preset.PresetStructure.validate(this.entry.kind, this.entry.payload);
+        List<mchorse.bbs_mod.data.types.MapType> replayMaps = shape == com.movablecamera.preset.PresetStructure.Shape.SCENE
+            ? ScenePresets.prepareReplays(this.entry.payload, this.initialPlacement, this.baseTick)
+            : new ArrayList<>();
         List<String> previewIds = new ArrayList<>();
 
-        for (mchorse.bbs_mod.data.types.MapType data : replayMaps)
+        if (!replayMaps.isEmpty())
         {
-            Replay replay = this.previewFilm.replays.addReplay();
+            List<Replay> replays = ScenePresets.instantiateReplays(this.previewFilm, replayMaps);
 
-            replay.fromData(data);
-
-            String category = replay.category.get();
-
-            if (category != null && !category.isEmpty())
+            for (Replay replay : replays)
             {
-                this.previewFilm.replayCategories.ensure(category);
+                previewIds.add(replay.getId());
             }
-
-            previewIds.add(replay.getId());
         }
+
+        this.previewSlotIds = previewIds;
 
         mchorse.bbs_mod.utils.factory.IFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory =
             BBSMod.getFactoryCameraClips();
         Vec3 p = this.initialPlacement;
 
-        if (this.entry.kind == PresetKind.CAMERA && this.entry.payload.has("camera", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
+        if (shape == com.movablecamera.preset.PresetStructure.Shape.SINGLE_CAMERA)
         {
             ScenePresets.applyCameraTo(factory, this.entry.payload.getMap("camera"), this.previewFilm.camera, p, this.baseTick, this.targetEntityId);
+        }
+        else if (shape == com.movablecamera.preset.PresetStructure.Shape.SCENE)
+        {
+            for (mchorse.bbs_mod.data.types.BaseType type : this.entry.payload.getList("cameras"))
+            {
+                if (!type.isMap() || !type.asMap().has("clip", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
+                {
+                    continue;
+                }
+
+                mchorse.bbs_mod.data.types.MapType camEntry = type.asMap();
+                int cameraTick = Math.max(0, this.baseTick + camEntry.getInt("offset_tick", 0));
+
+                ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), previewIds, this.previewFilm.camera, p, cameraTick);
+            }
+        }
+    }
+
+    /** Builds the isolated combined camera pipeline mirroring formal apply's insertion layers and ticks. */
+    private void buildPreviewEvaluator()
+    {
+        mchorse.bbs_mod.utils.factory.IFactory<mchorse.bbs_mod.utils.clips.Clip, mchorse.bbs_mod.camera.clips.ClipFactoryData> factory =
+            BBSMod.getFactoryCameraClips();
+
+        this.previewSnapshot = new com.movablecamera.clip.CameraPipelineSnapshot(this.targetFilm != null ? this.targetFilm.camera : null, factory);
+        mchorse.bbs_mod.utils.clips.Clips combined = this.previewSnapshot.getIsolatedClips();
+        this.presetEvalClips.clear();
+        this.evalIndexByClip.clear();
+        this.lastEvalPlacement = null;
+
+        if (this.entry.kind == PresetKind.CAMERA && this.entry.payload.has("camera", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
+        {
+            MovableCameraClip c = ScenePresets.applyCameraTo(factory, this.entry.payload.getMap("camera"), combined, this.initialPlacement, this.baseTick, this.targetEntityId);
+            this.presetEvalClips.add(c);
+            this.previewSnapshot.trackIds(c);
         }
         else if (this.entry.payload.has("cameras", mchorse.bbs_mod.data.types.BaseType.TYPE_LIST))
         {
@@ -256,43 +467,162 @@ public final class PlacementStage
                 }
 
                 mchorse.bbs_mod.data.types.MapType camEntry = type.asMap();
-                int cameraTick = this.baseTick + camEntry.getInt("offset_tick", 0);
+                int cameraTick = Math.max(0, this.baseTick + camEntry.getInt("offset_tick", 0));
+                MovableCameraClip c = ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), this.previewSlotIds, combined, this.initialPlacement, cameraTick);
 
-                ScenePresets.applySceneCameraTo(factory, camEntry.getMap("clip"), camEntry.getInt("bind", -1), previewIds, this.previewFilm.camera, p, cameraTick);
+                this.presetEvalClips.add(c);
+                this.previewSnapshot.trackIds(c);
             }
         }
 
-        computeInitialGroupCenter();
+        /* Map both isolated preset copies and baseline preview clips (same payload order) to indices. */
+        int index = 0;
+
+        for (MovableCameraClip c : this.presetEvalClips)
+        {
+            this.evalIndexByClip.put(c, index++);
+        }
+
+        int baselineIndex = 0;
+
+        for (mchorse.bbs_mod.utils.clips.Clip clip : this.previewFilm.camera.get())
+        {
+            if (clip instanceof MovableCameraClip mc && baselineIndex < this.presetEvalClips.size())
+            {
+                this.evalIndexByClip.put(mc, baselineIndex++);
+            }
+        }
+    }
+
+    /** Updates isolated preset copies' anchor & segment fields to exact formal placement maps for atPlacement. */
+    private void ensurePreviewPlacementApplied(Vec3 atPlacement)
+    {
+        if (atPlacement.equals(this.lastEvalPlacement))
+        {
+            return;
+        }
+
+        Vec3 safeAt = atPlacement;
+
+        for (int i = 0; i < this.presetEvalClips.size(); i++)
+        {
+            MovableCameraClip target = this.presetEvalClips.get(i);
+            mchorse.bbs_mod.data.types.MapType prepared = null;
+
+            if (this.entry.kind == PresetKind.CAMERA && this.entry.payload.has("camera", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP) && i == 0)
+            {
+                MovableCameraClip.FrameLookup refFrames = MovableCameraClip.curveFrames(this.targetFilm, this.baseTick);
+
+                prepared = ScenePresets.prepareCameraMap(this.entry.payload.getMap("camera"), safeAt, this.targetEntityId, this.initialPlacement, refFrames);
+            }
+            else if (this.entry.payload.has("cameras", mchorse.bbs_mod.data.types.BaseType.TYPE_LIST) && i < this.entry.payload.getList("cameras").size())
+            {
+                mchorse.bbs_mod.data.types.BaseType item = this.entry.payload.getList("cameras").get(i);
+
+                if (item.isMap() && item.asMap().has("clip", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
+                {
+                    mchorse.bbs_mod.data.types.MapType camEntry = item.asMap();
+
+                    prepared = ScenePresets.prepareSceneCameraMap(camEntry.getMap("clip"), camEntry.getInt("bind", -1), this.previewSlotIds, safeAt);
+                }
+            }
+
+            if (prepared == null)
+            {
+                continue;
+            }
+
+            double px = target.anchorPos.get().x, py = target.anchorPos.get().y, pz = target.anchorPos.get().z;
+
+            if (prepared.has("anchor_pos", mchorse.bbs_mod.data.types.BaseType.TYPE_MAP))
+            {
+                mchorse.bbs_mod.data.types.MapType posMap = prepared.getMap("anchor_pos");
+
+                px = posMap.getDouble("x", px);
+                py = posMap.getDouble("y", py);
+                pz = posMap.getDouble("z", pz);
+            }
+
+            target.setBaseOffset(new Rig(px, py, pz,
+                prepared.getDouble("anchor_yaw", target.anchorYaw.get()),
+                prepared.getDouble("anchor_pitch", target.anchorPitch.get()),
+                prepared.getDouble("anchor_roll", target.anchorRoll.get())));
+            target.anchorMode.set(prepared.getInt("anchor_mode", target.anchorMode.get()));
+            target.anchorEntity.set(prepared.getString("anchor_entity", target.anchorEntity.get()));
+            target.anchorSlot.set(prepared.getInt("anchor_slot", target.anchorSlot.get()));
+            target.followPitch.set(prepared.getBool("follow_pitch", target.followPitch.get()));
+
+            if (prepared.has("segments", mchorse.bbs_mod.data.types.BaseType.TYPE_LIST))
+            {
+                target.segments.fromData(prepared.get("segments"));
+                target.segments.sortByStart();
+            }
+
+            this.previewSnapshot.trackIds(target);
+        }
+
+        this.lastEvalPlacement = safeAt;
+    }
+
+    /**
+     * Character frame lookup at filmTime that resolves preview characters first (shifted by group delta
+     * relative to initialPlacement, matching how preview characters are drawn) and falls back to the
+     * target film for legacy presets referencing an existing target character (which never moves).
+     */
+    private MovableCameraClip.FrameLookup previewFramesAtPlacement(float filmTime, Vec3 groupDelta)
+    {
+        MovableCameraClip.FrameLookup preview = MovableCameraClip.curveFrames(this.previewFilm, filmTime);
+        MovableCameraClip.FrameLookup target = MovableCameraClip.curveFrames(this.targetFilm, filmTime);
+
+        return (id, followPitch) ->
+        {
+            Rig rig = preview.frame(id, followPitch);
+
+            if (rig != null)
+            {
+                return groupDelta == null || groupDelta.isZero()
+                    ? rig
+                    : new Rig(rig.x + groupDelta.x, rig.y + groupDelta.y, rig.z + groupDelta.z, rig.yaw, rig.pitch, rig.roll);
+            }
+
+            return target.frame(id, followPitch);
+        };
+    }
+
+    private float previewLocalTime(MovableCameraClip clip)
+    {
+        return Math.max(0F, Math.min(clip.duration.get(), this.previewFilmTime - clip.tick.get()));
+    }
+
+    /** Full pipeline preview pose (lower target layers, insertion layer, additive, envelope, bindings). */
+    private Rig previewCameraPose(MovableCameraClip clip, float localTime)
+    {
+        this.ensurePreviewPlacementApplied(this.placement);
+
+        Integer index = this.evalIndexByClip.get(clip);
+
+        if (this.previewSnapshot == null || index == null || index < 0 || index >= this.presetEvalClips.size())
+        {
+            float filmTimeFallback = clip.tick.get() + localTime;
+            Vec3 gd = this.groupDelta();
+
+            return clip.cameraWorldAtWithFrames(localTime, this.previewFramesAtPlacement(filmTimeFallback, gd));
+        }
+
+        MovableCameraClip evalClip = this.presetEvalClips.get(index);
+        float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(evalClip.tick.get(), evalClip.duration.get(), localTime);
+        float evaluatedFilmTime = (float) ((int) tf[0]) + tf[1];
+        Vec3 delta = this.groupDelta();
+        MovableCameraClip.FrameLookup frames = this.previewFramesAtPlacement(evaluatedFilmTime, delta);
+        mchorse.bbs_mod.camera.data.Position pos = this.previewSnapshot.evaluate(
+            (int) tf[0], tf[1], null, frames, evalClip.layer.get(), evalClip);
+
+        return MovableCameraClip.poseOf(pos);
     }
 
     private void computeInitialGroupCenter()
     {
-        List<Vec3> samples = new ArrayList<>();
-
-        for (Replay replay : this.previewFilm.replays.getList())
-        {
-            for (int i = 0; i < 4; i++)
-            {
-                float t = this.baseTick + i * Math.max(1, this.entry.duration()) / 3F;
-
-                samples.add(new Vec3(replay.keyframes.x.interpolate(t), replay.keyframes.y.interpolate(t), replay.keyframes.z.interpolate(t)));
-            }
-        }
-
-        for (mchorse.bbs_mod.utils.clips.Clip clip : this.previewFilm.camera.get())
-        {
-            if (clip instanceof MovableCameraClip mc)
-            {
-                float dur = mc.duration.get();
-
-                for (int i = 0; i < 6; i++)
-                {
-                    Rig w = mc.cameraWorldAt(dur * i / 5F, this.previewFilm);
-
-                    samples.add(new Vec3(w.x, w.y, w.z));
-                }
-            }
-        }
+        List<Vec3> samples = this.collectSamples(false);
 
         Vec3 center = new Vec3(this.initialPlacement.x, this.initialPlacement.y, this.initialPlacement.z);
 
@@ -316,32 +646,145 @@ public final class PlacementStage
         this.viewCenterZ = center.z;
     }
 
-    /** Recompute only bounding radius for current preview content to fit view. */
-    private double estimateRadiusAround(Vec3 center)
+    /** Samples preview geometry in initial-placement space (independent of the current placement). */
+    private List<Vec3> collectSamples(boolean forRadius)
     {
-        List<Vec3> points = new ArrayList<>();
-        float span = Math.max(1, this.entry.duration());
+        List<Vec3> samples = new ArrayList<>();
+        float span = Math.max(1F, this.entry.duration());
 
         for (Replay replay : this.previewFilm.replays.getList())
         {
-            points.add(new Vec3(replay.keyframes.x.interpolate(this.baseTick), replay.keyframes.y.interpolate(this.baseTick), replay.keyframes.z.interpolate(this.baseTick)));
-            points.add(new Vec3(replay.keyframes.x.interpolate(this.baseTick + span), replay.keyframes.y.interpolate(this.baseTick + span), replay.keyframes.z.interpolate(this.baseTick + span)));
+            float[] ticks = forRadius
+                ? new float[] {this.baseTick, this.baseTick + span * 0.5F, this.baseTick + span}
+                : new float[] {this.baseTick, this.baseTick + span / 3F, this.baseTick + span * 2F / 3F, this.baseTick + span};
+
+            for (float tick : ticks)
+            {
+                float sample = replay.looping.get() > 0
+                    ? ((tick % replay.looping.get()) + replay.looping.get()) % replay.looping.get()
+                    : tick;
+                double x = replay.keyframes.x.interpolate(sample);
+                double y = replay.keyframes.y.interpolate(sample);
+                double z = replay.keyframes.z.interpolate(sample);
+
+                samples.add(new Vec3(x, y, z));
+
+                if (forRadius)
+                {
+                    /* Character height so the framing leaves headroom above the feet. */
+                    samples.add(new Vec3(x, y + 1.85D, z));
+                }
+            }
         }
 
         for (mchorse.bbs_mod.utils.clips.Clip clip : this.previewFilm.camera.get())
         {
             if (clip instanceof MovableCameraClip mc)
             {
-                for (int i = 0; i <= 6; i++)
-                {
-                    Rig w = mc.cameraWorldAt(mc.duration.get() * i / 6F, this.previewFilm);
+                float dur = Math.max(1F, mc.duration.get());
+                int count = forRadius ? 8 : 6;
 
-                    points.add(new Vec3(w.x, w.y, w.z));
+                for (int i = 0; i < count; i++)
+                {
+                    float localT = dur * i / (count - 1F);
+                    Rig w = this.previewCameraPose(mc, localT);
+
+                    samples.add(new Vec3(w.x, w.y, w.z));
                 }
             }
         }
 
-        return PlacementMath.horizontalRadius(points, center);
+        return samples;
+    }
+
+    private void buildPathCaches()
+    {
+        this.pathCaches.clear();
+        this.baselinePoints.clear();
+
+        for (mchorse.bbs_mod.utils.clips.Clip clip : this.previewFilm.camera.get())
+        {
+            if (!(clip instanceof MovableCameraClip mc))
+            {
+                continue;
+            }
+
+            PathCache cache = new PathCache();
+
+            cache.clip = mc;
+            cache.duration = Math.max(1F, mc.duration.get());
+
+            for (float tick : cache.keyTicks(mc))
+            {
+                if (tick >= 0F && tick <= cache.duration)
+                {
+                    cache.keyLocalTicks.add(tick);
+                }
+            }
+
+            fillPathCache(cache, true);
+            this.pathCaches.add(cache);
+        }
+
+        for (Vec3 p : this.collectSamples(true))
+        {
+            this.baselinePoints.add(p);
+        }
+
+        this.lastPathPlacement = this.placement;
+    }
+
+    /** Re-samples displayed path curves at the current placement (delta semantics respected per layer). */
+    private void ensureDisplayPathsFresh()
+    {
+        if (this.lastPathPlacement != null && this.lastPathPlacement.equals(this.placement))
+        {
+            return;
+        }
+
+        for (PathCache cache : this.pathCaches)
+        {
+            fillPathCache(cache, false);
+        }
+
+        this.lastPathPlacement = this.placement;
+    }
+
+    private void fillPathCache(PathCache cache, boolean includeBaseline)
+    {
+        cache.samples.clear();
+        cache.keyPoses.clear();
+
+        int samples = Math.min(72, Math.max(12, (int) cache.duration));
+
+        for (int i = 0; i <= samples; i++)
+        {
+            float localT = cache.duration * i / samples;
+            Rig pose = this.previewCameraPose(cache.clip, localT);
+
+            cache.samples.add(new Vec3(pose.x, pose.y, pose.z));
+
+            if (includeBaseline)
+            {
+                this.baselinePoints.add(new Vec3(pose.x, pose.y, pose.z));
+            }
+        }
+
+        cache.start = this.previewCameraPose(cache.clip, 0F);
+        cache.end = this.previewCameraPose(cache.clip, cache.duration);
+
+        for (float tick : cache.keyLocalTicks)
+        {
+            Rig pose = this.previewCameraPose(cache.clip, tick);
+
+            cache.keyPoses.add(new Vec3(pose.x, pose.y, pose.z));
+        }
+    }
+
+    /** Radius of preview geometry around the initial center — translation-invariant by construction. */
+    private double estimateRadius()
+    {
+        return PlacementMath.radius3D(this.baselinePoints, this.initialGroupCenter);
     }
 
     public Vec3 groupDelta()
@@ -355,7 +798,7 @@ public final class PlacementStage
 
     public Vec3 gizmoOrigin()
     {
-        Vec3 d = groupDelta();
+        Vec3 d = this.groupDelta();
 
         return new Vec3(this.initialGroupCenter.x + d.x, this.initialGroupCenter.y + d.y, this.initialGroupCenter.z + d.z);
     }
@@ -365,6 +808,7 @@ public final class PlacementStage
         if (finite(x) && finite(y) && finite(z))
         {
             this.placement = new Vec3(x, y, z);
+            this.lastPathPlacement = null;
         }
     }
 
@@ -379,7 +823,7 @@ public final class PlacementStage
 
         if (mc.player != null)
         {
-            this.placement = new Vec3(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+            this.setPlacement(mc.player.getX(), mc.player.getY(), mc.player.getZ());
         }
     }
 
@@ -392,8 +836,8 @@ public final class PlacementStage
         double x = this.viewCenterX + fwd.x / horiz * distance;
         double z = this.viewCenterZ + fwd.z / horiz * distance;
 
-        this.placement = new Vec3(x, this.placement.y, z);
-        snapPlacementToGround();
+        this.setPlacement(x, this.placement.y, z);
+        this.snapPlacementToGround();
     }
 
     public void snapPlacementToGround()
@@ -401,28 +845,52 @@ public final class PlacementStage
         MinecraftClient mc = MinecraftClient.getInstance();
         World world = mc.world;
 
-        if (world == null || mc.player == null)
+        if (world == null || world != this.initialWorld || mc.player == null || this.closed)
         {
             return;
         }
 
         double x = this.placement.x;
         double z = this.placement.z;
-        double top = Math.max(this.placement.y + 64D, world.getTopY() + 2D);
-        Vec3d start = new Vec3d(x, top, z);
-        Vec3d end = new Vec3d(x, top - 256D, z);
+        int bottom = world.getBottomY();
+        int top = world.getTopY();
+        final World probeWorld = world;
 
-        BlockHitResult hit = world.raycast(new RaycastContext(start, end, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
-
-        if (hit != null && hit.getType() != net.minecraft.util.hit.HitResult.Type.MISS)
+        /* Downward-only ray starting at most 0.6-1.5 blocks above feet: never hits an indoor roof above
+         * the placement point, escapes slightly embedded slabs, handles negative Y and partial blocks. */
+        double groundY = com.movablecamera.core.GroundSnapMath.findGroundY(this.placement.y, bottom, top, (fromY, toY) ->
         {
-            this.placement = new Vec3(x, hit.getPos().y, z);
+            if (fromY <= toY)
+            {
+                return Double.NaN;
+            }
+
+            BlockHitResult hit = probeWorld.raycast(new RaycastContext(
+                new Vec3d(x, fromY, z), new Vec3d(x, toY, z),
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, mc.player));
+
+            if (hit == null || hit.getType() == net.minecraft.util.hit.HitResult.Type.MISS)
+            {
+                return Double.NaN;
+            }
+
+            double hy = hit.getPos().y;
+            return Double.isFinite(hy) ? hy : Double.NaN;
+        });
+
+        if (Double.isFinite(groundY))
+        {
+            this.setPlacement(x, groundY, z);
+        }
+        else
+        {
+            PresetUi.notify(this.filmPanel.getContext(), true, MCKeys.PLACE_GROUND_NONE.get());
         }
     }
 
     public void resetPlacement()
     {
-        this.placement = this.initialPlacement;
+        this.setPlacement(this.initialPlacement.x, this.initialPlacement.y, this.initialPlacement.z);
     }
 
     public void fitView()
@@ -433,11 +901,36 @@ public final class PlacementStage
 
     private void fitViewInternal()
     {
-        this.viewCenterX = this.gizmoOrigin().x;
-        this.viewCenterY = this.gizmoOrigin().y;
-        this.viewCenterZ = this.gizmoOrigin().z;
+        Vec3 origin = this.gizmoOrigin();
+
+        this.viewCenterX = origin.x;
+        this.viewCenterY = origin.y;
+        this.viewCenterZ = origin.z;
         this.orbitPitch = MovableCameraSettings.birdEyePitch();
-        this.orbitDistance = PlacementMath.birdEyeDistance(estimateRadiusAround(this.gizmoOrigin()), MovableCameraSettings.birdEyeDistanceScale());
+
+        double radius = this.estimateRadius();
+        double fovDeg = 70D;
+
+        if (this.filmPanel.getCamera() != null)
+        {
+            float fov = this.filmPanel.getCamera().fov;
+
+            if (fov > 0.01F && Float.isFinite(fov))
+            {
+                fovDeg = Math.toDegrees(fov);
+            }
+        }
+
+        Area viewport = this.filmPanel.preview.getViewport();
+        double aspect = viewport != null && viewport.h > 0 ? viewport.w / (double) viewport.h : 16D / 9D;
+        double hudFrac = viewport != null && viewport.h > 0 && this.hudLayout != null
+            ? Math.min(0.35D, this.hudLayout.h / (double) viewport.h) : 0D;
+        double dist = PlacementMath.fitViewDistance(radius, fovDeg, aspect);
+
+        /* Reserve a little room for the HUD overlay above the subject. */
+        dist *= 1D + hudFrac * 0.6D;
+
+        this.orbitDistance = Math.max(6D, Math.min(600D, dist * MovableCameraSettings.birdEyeDistanceScale()));
     }
 
     public void toggleTopDown()
@@ -480,7 +973,7 @@ public final class PlacementStage
         }
 
         this.closed = true;
-        cleanupStageObjects();
+        this.cleanupStageObjects(true);
 
         if (notifyUser)
         {
@@ -490,8 +983,38 @@ public final class PlacementStage
 
     public boolean confirm(boolean openCalibration)
     {
-        if (this.closed)
+        if (this.closed || this.confirming)
         {
+            return false;
+        }
+
+        this.confirming = true;
+
+        try
+        {
+            return this.confirmInternal(openCalibration);
+        }
+        finally
+        {
+            this.confirming = false;
+        }
+    }
+
+    private boolean confirmInternal(boolean openCalibration)
+    {
+        if (!this.contextStillValid())
+        {
+            try
+            {
+                PresetUi.notify(this.filmPanel.getContext(), true, MCKeys.PLACE_CONFIRM_STALE.get());
+            }
+            catch (RuntimeException notifyError)
+            {
+                MovableCameraClientAddon.LOGGER.warn("Could not display stale confirm notice", notifyError);
+            }
+
+            this.cancel(false);
+
             return false;
         }
 
@@ -500,29 +1023,71 @@ public final class PlacementStage
         Vec3 finalPlacement = this.placement;
         int tick = this.baseTick;
         String targetId = this.targetEntityId;
+        boolean autoPlay = this.autoPlayOnConfirm;
 
         this.closed = true;
-        cleanupStageObjects();
+        this.cleanupStageObjects(false);
+
+        PresetUi.ApplyOutcome outcome;
 
         try
         {
             PresetUi.ApplyOptions options = new PresetUi.ApplyOptions();
 
             options.placement = finalPlacement;
+            options.referencePlacement = this.initialPlacement;
             options.tick = tick;
             options.targetEntityId = targetId;
-            options.autoPlay = this.autoPlayOnConfirm;
+            options.autoPlay = autoPlay;
             options.switchToCameraPov = true;
 
-            PresetUi.ApplyOutcome outcome = PresetUi.applyWithOptions(panel, snapshot, options);
+            /* Formal commit happens here; ScenePresets.apply rolls back atomically on failure. */
+            outcome = PresetUi.applyWithOptions(panel, snapshot, options);
+        }
+        catch (Exception e)
+        {
+            MovableCameraClientAddon.LOGGER.error("Placement confirm failed for preset {}: {}", snapshot.id, e.toString(), e);
 
+            String reason = MCKeys.BROWSE_APPLY_FAILED.get() + ": " + PresetUi.errorText(e);
+
+            try
+            {
+                PresetUi.notify(panel.getContext(), true, reason);
+            }
+            catch (RuntimeException notifyError)
+            {
+                MovableCameraClientAddon.LOGGER.warn("Could not display failure notification", notifyError);
+            }
+
+            return false;
+        }
+
+        /* Data is committed to the film now. Subsequent usage-count, summary or calibration UI failures
+         * must NEVER prompt a reload or repeat apply. */
+
+        try
+        {
             MovableCameraStore.get().touch(snapshot.id);
+        }
+        catch (RuntimeException touchError)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Preset committed but usage count touch failed for {}", snapshot.id, touchError);
+        }
 
+        try
+        {
             String summary = PresetUi.formatApplySummary(snapshot, outcome);
 
             PresetUi.notify(panel.getContext(), false, summary);
+        }
+        catch (RuntimeException summaryError)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Preset committed but apply summary notification failed", summaryError);
+        }
 
-            if ((openCalibration || this.calibrateAfterConfirm) && outcome.mainClip != null)
+        if ((openCalibration || this.calibrateAfterConfirm) && outcome.mainClip != null)
+        {
+            try
             {
                 UIContext context = panel.getContext();
 
@@ -533,31 +1098,201 @@ public final class PlacementStage
                     );
                 }
             }
+            catch (RuntimeException calibError)
+            {
+                MovableCameraClientAddon.LOGGER.error("Preset committed but calibration panel failed to open", calibError);
 
-            return true;
+                try
+                {
+                    PresetUi.notify(panel.getContext(), true, String.format(Locale.ROOT,
+                        MCKeys.PLACE_CALIB_OPEN_FAILED.get(), PresetUi.errorText(calibError)));
+                }
+                catch (RuntimeException notifyError)
+                {
+                    MovableCameraClientAddon.LOGGER.warn("Could not display calibration failure notice", notifyError);
+                }
+            }
         }
-        catch (Exception e)
-        {
-            MovableCameraClientAddon.LOGGER.error("Placement confirm failed for preset {}: {}", snapshot.id, e.toString(), e);
 
-            String reason = MCKeys.BROWSE_APPLY_FAILED.get() + ": " + PresetUi.errorText(e);
-
-            PresetUi.notify(panel.getContext(), true, reason);
-
-            return false;
-        }
+        return true;
     }
 
-    private void cleanupStageObjects()
+    /** Full world/film/dashboard/panel/preview identity validity shared by confirm and safety checks. */
+    public boolean contextStillValid()
     {
-        BBSModClient.getFilms().remove(this.stageFilmId);
-        BBSModClient.getCameraController().remove(this.cameraController);
-        this.dragMode = 0;
-        this.viewDragMode = 0;
-        this.hoverMode = 0;
+        boolean sameWorld = MinecraftClient.getInstance().world != null && MinecraftClient.getInstance().world == this.initialWorld;
+        boolean sameFilm = this.filmPanel != null && this.filmPanel.getData() == this.targetFilm;
+        boolean dashCurrent = this.ownerDashboard == null
+            || (UIScreen.getCurrentMenu() == this.ownerDashboard && this.ownerDashboard.getPanels() != null);
+        boolean panelSelected = this.ownerDashboard == null
+            || (this.ownerDashboard.getPanels() != null && this.ownerDashboard.getPanels().panel == this.filmPanel);
+        boolean previewOk = this.filmPanel != null && this.filmPanel.preview != null && this.filmPanel.preview.getViewport() != null;
+
+        return com.movablecamera.core.PlacementLifecycle.contextStillValid(sameWorld, sameFilm, dashCurrent, panelSelected, previewOk);
     }
 
-    /* ------------------------------------------------------------ per-frame update */
+    private void cleanupStageObjects(boolean restoreOriginal)
+    {
+        /* Remove only this stage's controllers; removals are idempotent and individually guarded. */
+        try
+        {
+            BBSModClient.getFilms().remove(this.stageFilmId);
+        }
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Could not remove placement stage film controller cleanly", e);
+        }
+
+        this.filmControllerAdded = false;
+
+        try
+        {
+            BBSModClient.getCameraController().remove(this.cameraController);
+        }
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Could not remove placement stage camera controller cleanly", e);
+        }
+
+        this.cameraControllerAdded = false;
+
+        this.inputGuard.reset();
+        this.clearDragFields();
+        this.hoverMode = 0;
+        this.hudPressActive = false;
+        this.hudPressButton = -1;
+        this.cachedHudLayout = null;
+        this.cachedHudLayoutHash = Integer.MIN_VALUE;
+        this.hudCard = null;
+        this.hudLayout = null;
+
+        if (current == this)
+        {
+            current = null;
+        }
+
+        boolean editorIntact = false;
+
+        try
+        {
+            editorIntact = this.contextStillValid();
+        }
+        catch (RuntimeException e)
+        {
+            editorIntact = false;
+        }
+
+        boolean panelRunning = false, panelFlying = false;
+        if (this.filmPanel != null)
+        {
+            try { panelRunning = this.filmPanel.isRunning(); } catch (RuntimeException ignored) {}
+            try { panelFlying = this.filmPanel.isFlying(); } catch (RuntimeException ignored) {}
+        }
+
+        boolean followNeedsRestore = this.followSuppressed && !this.followSettingRestored;
+        com.movablecamera.core.PlacementLifecycle.RestorePlan plan = com.movablecamera.core.PlacementLifecycle.computeRestore(
+            restoreOriginal, this.pausedByStage, this.originalWasPlaying, this.flightDisabledByStage, this.originalWasFlying,
+            followNeedsRestore, editorIntact, panelRunning, panelFlying);
+
+        /* Global follow setting is ALWAYS restored once, regardless of dashboard/panel closure. */
+        if (!this.followSettingRestored && this.followSuppressed)
+        {
+            this.followSettingRestored = true;
+            this.followSuppressed = false;
+
+            try
+            {
+                mchorse.bbs_mod.BBSSettings.editorPlayerFollowsCamera.set(this.originalPlayerFollowsCamera);
+
+                if (this.filmPanel != null)
+                {
+                    this.filmPanel.setPlayerToCamera(this.originalPlayerFollowsCamera);
+                }
+            }
+            catch (RuntimeException e)
+            {
+                MovableCameraClientAddon.LOGGER.warn("Could not restore editorPlayerFollowsCamera setting", e);
+            }
+        }
+
+        /* Never reactivate playback/flight on a closed, switched or invalid panel/world. */
+        if (editorIntact && this.filmPanel != null)
+        {
+            if (plan.restoreCursor)
+            {
+                try
+                {
+                    if (this.filmPanel.getCursor() != this.originalCursor)
+                    {
+                        this.filmPanel.setCursor(this.originalCursor);
+                    }
+                }
+                catch (RuntimeException e)
+                {
+                    MovableCameraClientAddon.LOGGER.warn("Could not restore editor cursor", e);
+                }
+            }
+
+            if (plan.restorePlayback)
+            {
+                try
+                {
+                    if (!this.filmPanel.isRunning())
+                    {
+                        this.filmPanel.togglePlayback();
+                    }
+                }
+                catch (RuntimeException e)
+                {
+                    MovableCameraClientAddon.LOGGER.warn("Could not restore playback state", e);
+                }
+            }
+
+            if (plan.restoreFlight)
+            {
+                try
+                {
+                    if (!this.filmPanel.isFlying())
+                    {
+                        this.filmPanel.setFlight(true);
+                    }
+                }
+                catch (RuntimeException e)
+                {
+                    MovableCameraClientAddon.LOGGER.warn("Could not restore flight state", e);
+                }
+            }
+        }
+
+        this.pausedByStage = false;
+        this.flightDisabledByStage = false;
+    }
+
+    /* ------------------------------------------------------------ safety / per-frame update */
+
+    private void safetyCheck()
+    {
+        if (this.closed)
+        {
+            return;
+        }
+
+        boolean invalid;
+
+        try
+        {
+            invalid = !this.contextStillValid();
+        }
+        catch (RuntimeException e)
+        {
+            invalid = true;
+        }
+
+        if (invalid)
+        {
+            this.cancel(false);
+        }
+    }
 
     public void update(UIContext context, Area viewport)
     {
@@ -566,43 +1301,57 @@ public final class PlacementStage
             return;
         }
 
-        /* Safety: closing the dashboard screen, switching films or unloading the world cancels cleanly. */
-        if (this.ownerDashboard != null && mchorse.bbs_mod.ui.framework.UIScreen.getCurrentMenu() != this.ownerDashboard)
+        try
         {
-            this.cancel(false);
+            this.safetyCheck();
 
-            return;
-        }
-
-        if (this.filmPanel.getData() != this.targetFilm || MinecraftClient.getInstance().world == null)
-        {
-            this.cancel(false);
-
-            return;
-        }
-
-        long now = System.nanoTime();
-        float dt = Math.min(0.1F, Math.max(0F, (now - this.lastFrameNanos) / 1E9F));
-
-        this.lastFrameNanos = now;
-
-        if (this.previewPlaying)
-        {
-            this.previewFilmTime += dt * 20F;
-
-            float end = previewEndTime();
-
-            if (this.previewFilmTime >= end)
+            if (this.closed)
             {
-                this.previewFilmTime = this.baseTick;
+                return;
+            }
+
+            long now = System.nanoTime();
+            float dt = Math.min(0.1F, Math.max(0F, (now - this.lastFrameNanos) / 1E9F));
+
+            this.lastFrameNanos = now;
+
+            if (this.previewPlaying)
+            {
+                this.previewFilmTime += dt * 20F;
+
+                float end = this.previewEndTime();
+
+                if (this.previewFilmTime >= end)
+                {
+                    this.previewFilmTime = this.baseTick;
+                }
+            }
+
+            if (!this.gizmoHandlesAllowed())
+            {
+                this.hoverMode = 0;
+
+                if (this.dragMode != 0)
+                {
+                    /* F8 hidden mid-drag: stop Gizmo drag cleanly (preview placement stays where it is). */
+                    this.endDrags();
+                }
+            }
+
+            this.updateHover(context, viewport);
+            this.updateActiveDrags(context, viewport);
+
+            if (this.viewDragMode == 0 && this.dragMode == 0)
+            {
+                this.lastMouseX = context.mouseX;
+                this.lastMouseY = context.mouseY;
             }
         }
-
-        updateHover(context, viewport);
-        updateActiveDrags(context, viewport);
-
-        this.lastMouseX = context.mouseX;
-        this.lastMouseY = context.mouseY;
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.error("Placement stage update failed; cancelling preview", e);
+            this.cancel(false);
+        }
     }
 
     private Camera rayCamera()
@@ -616,47 +1365,19 @@ public final class PlacementStage
         return cam;
     }
 
-    private double worldPerPixelAt(Camera cam, Vec3 point, Area viewport)
+    /** Unified F8 / hold-hide gate shared by placement Gizmo drawing, labels, hover and hit testing. */
+    public boolean gizmoHandlesAllowed()
     {
-        Vector4f v = new Vector4f((float) (point.x - cam.position.x), (float) (point.y - cam.position.y), (float) (point.z - cam.position.z), 1F);
-
-        cam.view.transform(v);
-
-        double depth = -v.z;
-        float m11 = cam.projection.m11();
-
-        if (!(m11 > 1E-4F))
-        {
-            m11 = 1.732F;
-        }
-
-        if (depth <= 0.05D)
-        {
-            return -1D;
-        }
-
-        return 2D * depth / (Math.max(1, viewport.h) * m11);
+        return mchorse.bbs_mod.ui.framework.UIBaseMenu.shouldRenderAxes();
     }
 
-    private static double segmentDistance2D(double px, double py, double ax, double ay, double bx, double by)
-    {
-        double dx = bx - ax;
-        double dy = by - ay;
-        double len2 = dx * dx + dy * dy;
-
-        if (len2 < 1E-9D)
-        {
-            return Math.hypot(px - ax, py - ay);
-        }
-
-        double t = Math.max(0D, Math.min(1D, ((px - ax) * dx + (py - ay) * dy) / len2));
-
-        return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
-    }
-
-    /** Hit mode: 0 none, 1..3 axis X/Y/Z, 4 ground-plane center handle. */
     private int hitTestGizmo(Camera cam, Area viewport, double mx, double my)
     {
+        if (!this.gizmoHandlesAllowed())
+        {
+            return 0;
+        }
+
         Vec3 origin = this.gizmoOrigin();
         Vector2d center2 = new Vector2d();
 
@@ -665,31 +1386,104 @@ public final class PlacementStage
             return 0;
         }
 
-        double ppw = worldPerPixelAt(cam, origin, viewport);
+        double ppw = WorldOverlayDraw.worldPerPixelAt(cam, origin, viewport);
 
-        if (ppw <= 0D)
+        if (!(ppw > 0D))
         {
             return 0;
         }
 
+        double scale = GizmoMath.effectiveScale(MovableCameraSettings.gizmoScale(), viewport.w, viewport.h);
+        double centerRadius = GizmoMath.centerRadius(scale);
+        double tolerance = GizmoMath.hitTolerance(scale);
+
+        /* 1. Center handle has a dedicated exclusive area. */
+        if (GizmoMath.centerHit(mx, my, center2.x, center2.y, centerRadius, tolerance))
+        {
+            return 4;
+        }
+
+        /* 2. Yellow XZ diamond, tested against the real projected polygon. */
+        double planeRadius = GizmoMath.PLANE_TWO_AXIS_PX * scale;
+        double[] xs = new double[4];
+        double[] ys = new double[4];
+        boolean planeOk = true;
+        double[][] corners = {
+            {origin.x + ppw * planeRadius, origin.y, origin.z},
+            {origin.x, origin.y, origin.z - ppw * planeRadius},
+            {origin.x - ppw * planeRadius, origin.y, origin.z},
+            {origin.x, origin.y, origin.z + ppw * planeRadius}
+        };
+        Vector2d tmp = new Vector2d();
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (!WorldOverlayDraw.project(corners[i][0], corners[i][1], corners[i][2], cam, viewport, tmp))
+            {
+                planeOk = false;
+                break;
+            }
+
+            xs[i] = tmp.x;
+            ys[i] = tmp.y;
+        }
+
+        if (planeOk && GizmoMath.pointInPolygon(mx, my, xs, ys, 4))
+        {
+            return 4;
+        }
+
+        /* 3. Axis arrow heads first, then shafts. Nearly view-aligned axes get no pick. */
+        double axisLen = GizmoMath.axisLength(scale);
+        double arrowLen = GizmoMath.arrowLength(scale);
+        double arrowRadius = GizmoMath.arrowRadius(scale);
         double[][] axes = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
-        int bestAxis = 0;
-        double bestDist = 11D;
+        double[] tipX = new double[3];
+        double[] tipY = new double[3];
+        double[] baseX = new double[3];
+        double[] baseY = new double[3];
+        boolean[] ok = new boolean[3];
 
         for (int i = 0; i < 3; i++)
         {
             double[] u = axes[i];
-            Vector2d tip = new Vector2d();
+            double tipWorldX = origin.x + u[0] * ppw * axisLen;
+            double tipWorldY = origin.y + u[1] * ppw * axisLen;
+            double tipWorldZ = origin.z + u[2] * ppw * axisLen;
+            double baseWorldX = origin.x + u[0] * ppw * (axisLen - arrowLen);
+            double baseWorldY = origin.y + u[1] * ppw * (axisLen - arrowLen);
+            double baseWorldZ = origin.z + u[2] * ppw * (axisLen - arrowLen);
 
-            if (WorldOverlayDraw.project(origin.x + u[0] * ppw * 84D, origin.y + u[1] * ppw * 84D, origin.z + u[2] * ppw * 84D, cam, viewport, tip))
+            if (WorldOverlayDraw.project(tipWorldX, tipWorldY, tipWorldZ, cam, viewport, tmp))
             {
-                double d = segmentDistance2D(mx, my, center2.x, center2.y, tip.x, tip.y);
+                tipX[i] = tmp.x;
+                tipY[i] = tmp.y;
 
-                if (d < bestDist)
+                if (WorldOverlayDraw.project(baseWorldX, baseWorldY, baseWorldZ, cam, viewport, tmp))
                 {
-                    bestDist = d;
-                    bestAxis = i + 1;
+                    baseX[i] = tmp.x;
+                    baseY[i] = tmp.y;
+                    ok[i] = GizmoMath.axisProjectable(center2.x, center2.y, tipX[i], tipY[i]);
                 }
+            }
+        }
+
+        int bestAxis = 0;
+        double bestScore = Double.MAX_VALUE;
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (!ok[i])
+            {
+                continue;
+            }
+
+            double score = GizmoMath.arrowHitScore(mx, my, center2.x, center2.y, baseX[i], baseY[i], tipX[i], tipY[i], arrowRadius, tolerance);
+
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestAxis = i + 1;
             }
         }
 
@@ -698,24 +1492,45 @@ public final class PlacementStage
             return bestAxis;
         }
 
-        double centerDist = Math.hypot(mx - center2.x, my - center2.y);
+        double bestShaft = Double.MAX_VALUE;
 
-        return centerDist <= 17D ? 4 : 0;
+        for (int i = 0; i < 3; i++)
+        {
+            if (!ok[i])
+            {
+                continue;
+            }
+
+            if (GizmoMath.shaftHit(mx, my, center2.x, center2.y, baseX[i], baseY[i], tipX[i], tipY[i], tolerance, scale))
+            {
+                double d = GizmoMath.segmentDistance(mx, my, center2.x, center2.y, baseX[i], baseY[i]);
+
+                if (d < bestShaft)
+                {
+                    bestShaft = d;
+                    bestAxis = i + 1;
+                }
+            }
+        }
+
+        return bestAxis;
     }
 
     private void updateHover(UIContext context, Area viewport)
     {
-        if (this.dragMode != 0)
+        if (this.dragMode != 0 || this.viewDragMode != 0 || this.hudPressActive)
         {
             return;
         }
 
-        this.hoverMode = viewport.isInside(context) ? hitTestGizmo(rayCamera(), viewport, context.mouseX, context.mouseY) : 0;
+        this.hoverMode = GizmoMath.handleHitAllowed(this.gizmoHandlesAllowed(), viewport.isInside(context), this.insideHud(context))
+            ? hitTestGizmo(rayCamera(), viewport, context.mouseX, context.mouseY) : 0;
     }
 
     public boolean tryStartGizmo(UIContext context, Area viewport)
     {
-        if (this.closed || context.mouseButton != 0 || !viewport.isInside(context))
+        if (this.closed || this.inputGuard.isDragging() || context.mouseButton != 0
+            || !GizmoMath.handleHitAllowed(this.gizmoHandlesAllowed(), viewport.isInside(context), this.insideHud(context)))
         {
             return false;
         }
@@ -732,9 +1547,28 @@ public final class PlacementStage
         Vector3f direction = cam.getMouseRay(context.mouseX, context.mouseY, viewport.x, viewport.y, viewport.w, viewport.h, offset);
         Vec3 rayOrigin = new Vec3(cam.position.x + offset.x, cam.position.y + offset.y, cam.position.z + offset.z);
         Vec3 rayDir = new Vec3(direction.x, direction.y, direction.z);
-
         Vec3 g = this.gizmoOrigin();
         Vec3 base = this.placement;
+
+        if (!this.inputGuard.beginDrag(com.movablecamera.core.PlacementInputGuard.OWNER_GIZMO, context.mouseButton))
+        {
+            return false;
+        }
+
+        /* Initialise every drag field before any write: no stale state from previous drags. */
+        this.viewDragMode = 0;
+        this.viewDragButton = -1;
+        this.dragMode = hit;
+        this.hoverMode = hit;
+        this.dragButton = context.mouseButton;
+        this.dragStartMouseX = context.mouseX;
+        this.dragStartMouseY = context.mouseY;
+        this.dragMoved = false;
+        this.dragBasePlacement = new Vec3(base.x, base.y, base.z);
+        this.dragAxisOrigin = new Vec3(g.x, g.y, g.z);
+        this.dragStartParam = 0D;
+        this.dragStartHit = null;
+        this.dragHintText = "";
 
         if (hit >= 1 && hit <= 3)
         {
@@ -742,7 +1576,6 @@ public final class PlacementStage
             Vec3 axisVec = new Vec3(axis[0], axis[1], axis[2]);
 
             this.dragStartParam = PlacementMath.rayAxisParameter(g, axisVec, rayOrigin, rayDir);
-            this.dragAxisOrigin = g;
         }
         else
         {
@@ -750,22 +1583,22 @@ public final class PlacementStage
 
             if (hitPoint == null)
             {
+                this.endDragsInternal();
                 return false;
             }
 
             this.dragStartHit = hitPoint;
         }
 
-        this.dragMode = hit;
-        this.dragBasePlacement = base;
-        this.hoverMode = hit;
+        this.lastMouseX = context.mouseX;
+        this.lastMouseY = context.mouseY;
 
         return true;
     }
 
     public boolean tryStartViewDrag(UIContext context, Area viewport)
     {
-        if (this.closed || !viewport.isInside(context))
+        if (this.closed || this.inputGuard.isDragging() || !viewport.isInside(context) || this.insideHud(context))
         {
             return false;
         }
@@ -775,17 +1608,150 @@ public final class PlacementStage
             return false;
         }
 
+        if (!this.inputGuard.beginDrag(com.movablecamera.core.PlacementInputGuard.OWNER_VIEW, context.mouseButton))
+        {
+            return false;
+        }
+
+        this.dragMode = 0;
+        this.dragButton = -1;
         this.viewDragMode = context.mouseButton == 1 ? 1 : 2;
+        this.viewDragButton = context.mouseButton;
         this.lastMouseX = context.mouseX;
         this.lastMouseY = context.mouseY;
 
         return true;
     }
 
+    /** Shared HUD layout resolution: the exact same method is used by overlay drawing and click gating. */
+    public PlacementMath.HudLayout resolveHudLayout(Area viewport)
+    {
+        double[] parts = this.computeGizmoFootprint(viewport);
+        int key = (((viewport.x * 31 + viewport.y) * 31 + viewport.w) * 31 + viewport.h) * 31 + this.hudState;
+        key = key * 31 + (this.hudPage % 3);
+
+        long partsHash = 1125899906842597L;
+
+        for (double v : parts)
+        {
+            partsHash = partsHash * 31L + Math.round(v * 2D);
+        }
+
+        int combined = (int) (partsHash ^ (partsHash >>> 32)) ^ key;
+
+        if (this.cachedHudLayout != null && this.cachedHudLayoutHash == combined)
+        {
+            return this.cachedHudLayout;
+        }
+
+        PlacementMath.HudLayout layout = PlacementMath.hudLayout(viewport.x, viewport.y, viewport.w, viewport.h, this.hudState, this.hudPage, parts);
+
+        this.cachedHudLayout = layout;
+        this.cachedHudLayoutHash = combined;
+
+        return layout;
+    }
+
+    /** Exact 2D Gizmo footprint (center, shafts, arrowheads, plane bounds, labels + pick tolerances). */
+    public double[] computeGizmoFootprint(Area viewport)
+    {
+        if (viewport == null || viewport.w <= 0 || viewport.h <= 0 || !this.gizmoHandlesAllowed())
+        {
+            return new double[0];
+        }
+
+        Camera cam = rayCamera();
+        Vec3 origin = this.gizmoOrigin();
+        Vector2d center2 = new Vector2d();
+
+        if (!WorldOverlayDraw.project(origin.x, origin.y, origin.z, cam, viewport, center2))
+        {
+            return new double[0];
+        }
+
+        double ppw = WorldOverlayDraw.worldPerPixelAt(cam, origin, viewport);
+
+        if (!(ppw > 0D))
+        {
+            return new double[0];
+        }
+
+        double scale = GizmoMath.effectiveScale(MovableCameraSettings.gizmoScale(), viewport.w, viewport.h);
+        double axisLen = GizmoMath.axisLength(scale);
+        double arrowLen = GizmoMath.arrowLength(scale);
+
+        double[] tipX = new double[3], tipY = new double[3], baseX = new double[3], baseY = new double[3];
+        boolean[] tipOk = new boolean[3];
+        double[][] dirs = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
+        Vector2d p = new Vector2d();
+
+        for (int i = 0; i < 3; i++)
+        {
+            double[] u = dirs[i];
+
+            if (WorldOverlayDraw.project(origin.x + u[0] * ppw * axisLen, origin.y + u[1] * ppw * axisLen, origin.z + u[2] * ppw * axisLen, cam, viewport, p))
+            {
+                tipX[i] = p.x;
+                tipY[i] = p.y;
+
+                if (WorldOverlayDraw.project(origin.x + u[0] * ppw * (axisLen - arrowLen), origin.y + u[1] * ppw * (axisLen - arrowLen), origin.z + u[2] * ppw * (axisLen - arrowLen), cam, viewport, p))
+                {
+                    baseX[i] = p.x;
+                    baseY[i] = p.y;
+                    tipOk[i] = true;
+                }
+            }
+        }
+
+        double pr = ppw * GizmoMath.PLANE_TWO_AXIS_PX * scale;
+        double[][] corners = {
+            {origin.x + pr, origin.z},
+            {origin.x, origin.z - pr},
+            {origin.x - pr, origin.z},
+            {origin.x, origin.z + pr}
+        };
+        double[] dx = new double[4], dy = new double[4];
+        boolean diamondOk = true;
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (!WorldOverlayDraw.project(corners[i][0], origin.y, corners[i][1], cam, viewport, p))
+            {
+                diamondOk = false;
+                break;
+            }
+
+            dx[i] = p.x;
+            dy[i] = p.y;
+        }
+
+        return GizmoMath.footprintParts(center2.x, center2.y, tipX, tipY, tipOk, baseX, baseY, dx, dy, 4, diamondOk,
+            scale, MovableCameraSettings.showGizmoLabels(), viewport.w, viewport.h);
+    }
+
+    private PlacementMath.HudLayout currentHudLayout(Area viewport)
+    {
+        return this.resolveHudLayout(viewport);
+    }
+
+    private boolean insideHud(UIContext context)
+    {
+        Area viewport = this.filmPanel.preview.getViewport();
+
+        if (viewport == null)
+        {
+            return false;
+        }
+
+        PlacementMath.HudLayout layout = this.currentHudLayout(viewport);
+
+        return layout.inside(context.mouseX, context.mouseY);
+    }
+
     /** Unified click routing called first from MovableCameraTool (before BBS actor pickers). */
     public boolean handleToolClick(UIContext context)
     {
-        if (this.closed)
+        if (this.closed || this.filmPanel.getData() != this.targetFilm)
         {
             return false;
         }
@@ -794,26 +1760,32 @@ public final class PlacementStage
 
         if (viewport == null)
         {
+            return false;
+        }
+
+        /* While a drag is active, secondary button presses never reach HUD buttons or start new drags. */
+        if (this.dragMode != 0 || this.viewDragMode != 0 || this.inputGuard.isDragging())
+        {
             return true;
         }
 
-        int[] rect = PlacementMath.hudRect(viewport.x, viewport.y, viewport.w, viewport.h);
-
-        if (PlacementMath.pointInRect(rect, context.mouseX, context.mouseY))
+        if (this.insideHud(context))
         {
-            if (this.hudCard != null)
+            if (context.mouseButton == 0 && this.hudCard != null && this.hudCard.isEnabled())
             {
+                this.hudPressActive = true;
+                this.hudPressButton = context.mouseButton;
                 this.hudCard.mouseClicked(context);
             }
 
             return true;
         }
 
-        tryStartGizmo(context, viewport);
+        this.tryStartGizmo(context, viewport);
 
         if (this.dragMode == 0)
         {
-            tryStartViewDrag(context, viewport);
+            this.tryStartViewDrag(context, viewport);
         }
 
         /* Consume every remaining click during placement so film actor picking never fires. */
@@ -822,21 +1794,35 @@ public final class PlacementStage
 
     public boolean handleToolRelease(UIContext context)
     {
-        if (this.closed)
+        if (this.closed || this.filmPanel.getData() != this.targetFilm)
         {
             return false;
         }
 
-        endDrags();
-
-        if (this.hudCard != null)
+        if (this.inputGuard.releaseButton(context.mouseButton))
         {
-            this.hudCard.mouseReleased(context);
+            this.clearDragFields();
+        }
+
+        if (this.hudPressActive && context.mouseButton == this.hudPressButton)
+        {
+            if (this.hudCard != null)
+            {
+                this.hudCard.mouseReleased(context);
+            }
+
+            this.hudPressActive = false;
+            this.hudPressButton = -1;
         }
 
         return true;
     }
 
+    /**
+     * Single Enter / Escape handling entry point for the placement stage. Focus state is captured
+     * here (before child inputs run), so an Enter that starts inside a coordinate input only finishes
+     * and unfocuses that input and is consumed; a later Enter (not editing) confirms once.
+     */
     public boolean handleToolKey(UIContext context)
     {
         if (this.closed)
@@ -844,37 +1830,81 @@ public final class PlacementStage
             return false;
         }
 
-        if (context.isPressed(org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE))
+        int key = context.getKeyCode();
+        boolean isEnter = key == org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER || key == org.lwjgl.glfw.GLFW.GLFW_KEY_KP_ENTER;
+        boolean isEscape = key == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
+        mchorse.bbs_mod.ui.utils.keys.KeyAction ka = context.getKeyAction();
+        int action = ka == mchorse.bbs_mod.ui.utils.keys.KeyAction.PRESSED
+            ? com.movablecamera.core.PlacementInputGuard.KEY_PRESS
+            : ka == mchorse.bbs_mod.ui.utils.keys.KeyAction.REPEAT
+                ? com.movablecamera.core.PlacementInputGuard.KEY_REPEAT
+                : com.movablecamera.core.PlacementInputGuard.KEY_RELEASE;
+
+        int decision = this.inputGuard.onKey(isEnter, isEscape, action, context.isFocused());
+
+        switch (decision)
         {
-            this.cancel(true);
+            case com.movablecamera.core.PlacementInputGuard.DECISION_CONFIRM:
+                this.confirm(false);
+                return true;
+            case com.movablecamera.core.PlacementInputGuard.DECISION_FINISH_EDIT:
+            case com.movablecamera.core.PlacementInputGuard.DECISION_UNFOCUS:
+                context.unfocus();
+                return true;
+            case com.movablecamera.core.PlacementInputGuard.DECISION_CONSUME:
+                return true;
+            default:
+                if (isEscape && action == com.movablecamera.core.PlacementInputGuard.KEY_PRESS)
+                {
+                    this.cancel(true);
+                    return true;
+                }
 
-            return true;
+                return false;
         }
-
-        /* All other keys pass so trackpads in the HUD still accept typing. */
-        return false;
     }
 
     public boolean endDrags()
     {
-        boolean any = this.dragMode != 0 || this.viewDragMode != 0;
+        if (!this.inputGuard.isDragging() && this.dragMode == 0 && this.viewDragMode == 0)
+        {
+            return false;
+        }
 
+        this.endDragsInternal();
+
+        return true;
+    }
+
+    private void endDragsInternal()
+    {
+        this.inputGuard.resetDrag();
+        this.clearDragFields();
+    }
+
+    private void clearDragFields()
+    {
         this.dragMode = 0;
+        this.dragButton = -1;
         this.viewDragMode = 0;
-
-        return any;
+        this.viewDragButton = -1;
+        this.dragMoved = false;
+        this.dragStartHit = null;
+        this.dragBasePlacement = null;
+        this.dragAxisOrigin = null;
+        this.dragHintText = "";
     }
 
     public boolean scrollZoom(UIContext context, Area viewport)
     {
-        if (this.closed || !viewport.isInside(context))
+        if (this.closed || !viewport.isInside(context) || this.insideHud(context))
         {
             return false;
         }
 
         double factor = Math.exp(-context.mouseWheel * 0.12D);
 
-        this.orbitDistance = Math.max(4D, Math.min(300D, this.orbitDistance * factor));
+        this.orbitDistance = Math.max(4D, Math.min(600D, this.orbitDistance * factor));
 
         return true;
     }
@@ -883,49 +1913,50 @@ public final class PlacementStage
     {
         if (this.dragMode != 0)
         {
+            if (!this.dragMoved)
+            {
+                if (!GizmoMath.exceedsDragThreshold(this.dragStartMouseX, this.dragStartMouseY, context.mouseX, context.mouseY))
+                {
+                    return;
+                }
+
+                this.dragMoved = true;
+            }
+
             Camera cam = rayCamera();
             Vector3f offset = new Vector3f();
             Vector3f direction = cam.getMouseRay(context.mouseX, context.mouseY, viewport.x, viewport.y, viewport.w, viewport.h, offset);
             Vec3 rayOrigin = new Vec3(cam.position.x + offset.x, cam.position.y + offset.y, cam.position.z + offset.z);
             Vec3 rayDir = new Vec3(direction.x, direction.y, direction.z);
             double snap = MovableCameraSettings.moveSnap();
-            Vec3 next = this.placement;
+            Vec3 base = this.dragBasePlacement;
+            Vec3 next = base;
 
             if (this.dragMode >= 1 && this.dragMode <= 3)
             {
                 double[] axis = axisVector(this.dragMode);
                 double nowParam = PlacementMath.rayAxisParameter(this.dragAxisOrigin, new Vec3(axis[0], axis[1], axis[2]), rayOrigin, rayDir);
                 double delta = nowParam - this.dragStartParam;
+                double snapped = PlacementMath.applySnap(delta, snap);
 
-                next = this.dragBasePlacement.add(new Vec3(axis[0] * delta, axis[1] * delta, axis[2] * delta));
+                next = new Vec3(base.x + axis[0] * snapped, base.y + axis[1] * snapped, base.z + axis[2] * snapped);
+                this.dragHintText = String.format(Locale.ROOT, MCKeys.GIZMO_DRAG_MOVE_FMT.get(),
+                    next.x - base.x, next.y - base.y, next.z - base.z);
             }
             else if (this.dragMode == 4)
             {
                 Vec3 hitPoint = PlacementMath.rayHorizontalPlane(rayOrigin, rayDir, this.dragAxisOrigin.y);
 
-                if (hitPoint != null)
+                if (hitPoint != null && this.dragStartHit != null)
                 {
-                    double dx = hitPoint.x - this.dragStartHit.x;
-                    double dz = hitPoint.z - this.dragStartHit.z;
+                    Vec3 target = GizmoMath.horizontalDrag(base, this.dragStartHit, hitPoint, snap);
 
-                    next = this.dragBasePlacement.add(new Vec3(dx, 0D, dz));
+                    next = target;
+                    this.dragHintText = String.format(Locale.ROOT, MCKeys.GIZMO_DRAG_MOVE_FMT.get(), next.x - base.x, 0D, next.z - base.z);
                 }
             }
 
-            if (this.dragMode == 1 || this.dragMode == 4)
-            {
-                next = new Vec3(PlacementMath.applySnap(next.x, snap), next.y, next.z);
-            }
-            if (this.dragMode == 2)
-            {
-                next = new Vec3(next.x, PlacementMath.applySnap(next.y, snap), next.z);
-            }
-            if (this.dragMode == 3 || this.dragMode == 4)
-            {
-                next = new Vec3(next.x, next.y, PlacementMath.applySnap(next.z, snap));
-            }
-
-            setPlacement(next.x, next.y, next.z);
+            this.setPlacement(next.x, next.y, next.z);
         }
 
         if (this.viewDragMode != 0)
@@ -949,6 +1980,9 @@ public final class PlacementStage
                 this.viewCenterY += up.y * dy * scale;
                 this.viewCenterZ += (-right.z * dx + up.z * dy) * scale;
             }
+
+            this.lastMouseX = context.mouseX;
+            this.lastMouseY = context.mouseY;
         }
     }
 
@@ -970,7 +2004,7 @@ public final class PlacementStage
 
     public void renderWorld(WorldRenderContext context)
     {
-        if (this.closed)
+        if (this.closed || mchorse.bbs_mod.client.BBSRendering.isIrisShadowPass())
         {
             return;
         }
@@ -982,118 +2016,292 @@ public final class PlacementStage
             return;
         }
 
-        WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, this.filmPanel.lastProjection.m11());
-        Vec3 delta = groupDelta();
-        int index = 0;
+        this.ensureDisplayPathsFresh();
 
-        for (mchorse.bbs_mod.utils.clips.Clip clip : this.previewFilm.camera.get())
+        WorldOverlayDraw.Batch batch = new WorldOverlayDraw.Batch(context, viewport, this.rayCamera());
+
+        try
         {
-            if (!(clip instanceof MovableCameraClip mc) || !mc.enabled.get())
+            int index = 0;
+
+            for (PathCache cache : this.pathCaches)
             {
-                continue;
+                MovableCameraClip mc = cache.clip;
+
+                if (!mc.enabled.get())
+                {
+                    continue;
+                }
+
+                double[] color = COLORS[index % COLORS.length];
+                index += 1;
+
+                Vec3 prev = null;
+
+                for (Vec3 cur : cache.samples)
+                {
+                    if (prev != null)
+                    {
+                        batch.line(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z, 2.4F, (float) color[0], (float) color[1], (float) color[2], 0.9F);
+                    }
+
+                    prev = cur;
+                }
+
+                Rig start = cache.start;
+                Rig end = cache.end;
+
+                batch.box(start.x, start.y, start.z, 8F, 0.3F, 1F, 0.45F, 1F);
+                batch.box(end.x, end.y, end.z, 8F, 1F, 0.35F, 0.3F, 1F);
+
+                for (Vec3 k : cache.keyPoses)
+                {
+                    batch.box(k.x, k.y, k.z, 5F, 0.95F, 0.88F, 0.35F, 0.95F);
+                }
+
+                float localNow = this.previewLocalTime(mc);
+                Rig now = this.previewCameraPose(mc, localNow);
+                Vec3 forward = RigMath.vector(now, new Vec3(0D, 0D, -1D));
+
+                batch.box(now.x, now.y, now.z, 11F, 1F, 1F, 1F, 1F);
+                batch.line(now.x, now.y, now.z, now.x + forward.x * 2.4D, now.y + forward.y * 2.4D, now.z + forward.z * 2.4D, 3.0F, (float) color[0], (float) color[1], (float) color[2], 1F);
             }
 
-            double[] color = COLORS[index % COLORS.length];
-            index += 1;
-
-            float dur = Math.max(1F, mc.duration.get());
-            int samples = Math.min(64, Math.max(12, (int) dur));
-            Rig prev = withDelta(mc.cameraWorldAt(0F, this.previewFilm), delta);
-
-            for (int i = 1; i <= samples; i++)
+            if (this.gizmoHandlesAllowed())
             {
-                float localT = dur * i / samples;
-                Rig cur = withDelta(mc.cameraWorldAt(localT, this.previewFilm), delta);
-
-                batch.line(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z, 2.4F, (float) color[0], (float) color[1], (float) color[2], 0.9F);
-                prev = cur;
+                this.renderGizmo(batch, viewport);
             }
-
-            /* Camera start/end anchors. */
-            Rig start = withDelta(mc.cameraWorldAt(0F, this.previewFilm), delta);
-            Rig end = withDelta(mc.cameraWorldAt(dur, this.previewFilm), delta);
-
-            batch.box(start.x, start.y, start.z, 8F, 0.3F, 1F, 0.45F, 1F);
-            batch.box(end.x, end.y, end.z, 8F, 1F, 0.35F, 0.3F, 1F);
-
-            /* Current preview-time camera position and look direction. */
-            float localNow = Math.max(0F, Math.min(dur, this.previewFilmTime - mc.tick.get()));
-            Rig now = withDelta(mc.cameraWorldAt(localNow, this.previewFilm), delta);
-            Vec3 forward = RigMath.vector(now, new Vec3(0D, 0D, -1D));
-
-            batch.box(now.x, now.y, now.z, 13F, 1F, 1F, 1F, 1F);
-            batch.line(now.x, now.y, now.z, now.x + forward.x * 2.4D, now.y + forward.y * 2.4D, now.z + forward.z * 2.4D, 3.2F, (float) color[0], (float) color[1], (float) color[2], 1F);
         }
-
-        renderGizmo(batch, viewport);
-
-        batch.finish();
-    }
-
-    private static Rig withDelta(Rig r, Vec3 d)
-    {
-        return new Rig(r.x + d.x, r.y + d.y, r.z + d.z, r.yaw, r.pitch, r.roll);
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.error("Placement world render failed", e);
+        }
+        finally
+        {
+            batch.finish();
+        }
     }
 
     private void renderGizmo(WorldOverlayDraw.Batch batch, Area viewport)
     {
-        Camera cam = rayCamera();
+        Camera cam = this.rayCamera();
         Vec3 origin = this.gizmoOrigin();
-        double ppw = worldPerPixelAt(cam, origin, viewport);
+        double ppw = WorldOverlayDraw.worldPerPixelAt(cam, origin, viewport);
 
-        if (ppw <= 0D)
+        if (!(ppw > 0D))
         {
             return;
         }
 
+        double scale = GizmoMath.effectiveScale(MovableCameraSettings.gizmoScale(), viewport.w, viewport.h);
+        double axisLen = ppw * GizmoMath.axisLength(scale);
+        double arrowLen = ppw * GizmoMath.arrowLength(scale);
+        double arrowRadius = ppw * GizmoMath.arrowRadius(scale);
+        double centerRadiusWorld = ppw * GizmoMath.centerRadius(scale);
+
         /* Reference line from initial center to current center so the move vector is visible. */
         batch.line(this.initialGroupCenter.x, this.initialGroupCenter.y, this.initialGroupCenter.z, origin.x, origin.y, origin.z, 2F, 0.75F, 0.78F, 0.82F, 0.7F);
 
-        double[][] axes = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
-        float[][] colors = {{1F, 0.25F, 0.25F}, {0.3F, 1F, 0.35F}, {0.3F, 0.6F, 1F}};
         int active = this.dragMode != 0 ? this.dragMode : this.hoverMode;
+        double[][] axes = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
+        float[][] axisColors = {GizmoMath.COLOR_X, GizmoMath.COLOR_Y, GizmoMath.COLOR_Z};
 
-        for (int i = 0; i < 3; i++)
-        {
-            double[] u = axes[i];
-            boolean highlight = active == i + 1;
-            float r = highlight ? 1F : colors[i][0];
-            float g = highlight ? 1F : colors[i][1];
-            float b = highlight ? 1F : colors[i][2];
-            double len = ppw * (highlight ? 94D : 84D);
-            double tx = origin.x + u[0] * len;
-            double ty = origin.y + u[1] * len;
-            double tz = origin.z + u[2] * len;
-
-            batch.line(origin.x, origin.y, origin.z, tx, ty, tz, highlight ? 5F : 3.4F, r, g, b, 1F);
-            batch.box(tx, ty, tz, highlight ? 13F : 10F, r, g, b, 1F);
-        }
-
-        /* Ground-plane diamond + center handle for Cities Skylines style XZ dragging. */
-        double radius = ppw * 30D;
+        /* Yellow XZ diamond plane (drawn first, below axes). */
+        double planeRadius = ppw * GizmoMath.PLANE_TWO_AXIS_PX * scale;
+        boolean planeActive = active == 4;
+        float[] planeColor = planeActive ? GizmoMath.COLOR_HIGHLIGHT : GizmoMath.COLOR_XZ_PLANE;
         double[][] ring = {
-            {origin.x + radius, origin.z},
-            {origin.x, origin.z - radius},
-            {origin.x - radius, origin.z},
-            {origin.x, origin.z + radius}
+            {origin.x + planeRadius, origin.z},
+            {origin.x, origin.z - planeRadius},
+            {origin.x - planeRadius, origin.z},
+            {origin.x, origin.z + planeRadius}
         };
 
-        boolean groundActive = active == 4;
+        batch.quad(
+            ring[0][0], origin.y, ring[0][1],
+            ring[1][0], origin.y, ring[1][1],
+            ring[2][0], origin.y, ring[2][1],
+            ring[3][0], origin.y, ring[3][1],
+            planeColor[0], planeColor[1], planeColor[2], planeActive ? 0.22F : 0.10F
+        );
 
         for (int i = 0; i < 4; i++)
         {
             double[] a = ring[i];
             double[] b = ring[(i + 1) % 4];
 
-            batch.line(a[0], origin.y, a[1], b[0], origin.y, b[1], groundActive ? 4F : 2.6F, 1F, groundActive ? 1F : 0.85F, 0.25F, 0.95F);
+            batch.line(a[0], origin.y, a[1], b[0], origin.y, b[1], planeActive ? 3.0F * (float) scale : 2.2F * (float) scale,
+                0.09F, 0.125F, 0.165F, 0.55F);
+            batch.line(a[0], origin.y, a[1], b[0], origin.y, b[1], planeActive ? 2.2F * (float) scale : 1.6F * (float) scale,
+                planeColor[0], planeColor[1], planeColor[2], planeActive ? 1F : 0.85F);
         }
 
-        batch.box(origin.x, origin.y, origin.z, groundActive ? 20F : 15F, 1F, 0.88F, 0.25F, 1F);
+        /* Axis shafts + cones. During a drag the other axes dim to about 30%. */
+        for (int i = 0; i < 3; i++)
+        {
+            double[] u = axes[i];
+            boolean dragging = this.dragMode != 0;
+            boolean highlight = active == i + 1;
+            float alpha = dragging && !highlight ? 0.3F : highlight ? 1F : 0.95F;
+            float[] baseColor = highlight ? GizmoMath.COLOR_HIGHLIGHT : axisColors[i];
+            float r = baseColor[0], g = baseColor[1], b = baseColor[2];
+            float width = (float) ((highlight ? GizmoMath.HIGHLIGHT_LINE_WIDTH_PX : GizmoMath.LINE_WIDTH_PX) * scale);
+            double baseX = origin.x + u[0] * (axisLen - arrowLen);
+            double baseY = origin.y + u[1] * (axisLen - arrowLen);
+            double baseZ = origin.z + u[2] * (axisLen - arrowLen);
+            double tipX = origin.x + u[0] * axisLen;
+            double tipY = origin.y + u[1] * axisLen;
+            double tipZ = origin.z + u[2] * axisLen;
+            float outlineA = alpha * 0.85F;
+
+            batch.line(origin.x, origin.y, origin.z, baseX, baseY, baseZ, width + 2F * (float) scale, 0.09F, 0.125F, 0.165F, outlineA);
+            batch.line(origin.x, origin.y, origin.z, baseX, baseY, baseZ, width, r, g, b, alpha);
+
+            batch.cone(tipX, tipY, tipZ, baseX, baseY, baseZ, arrowRadius * 1.22D, 12, 0.09F, 0.125F, 0.165F, outlineA);
+            batch.cone(tipX, tipY, tipZ, baseX, baseY, baseZ, arrowRadius, 12, r, g, b, alpha);
+        }
+
+        /* Center handle: white normally, yellow when hovered/dragged. */
+        boolean centerHighlight = active == 4;
+        float[] centerColor = centerHighlight ? GizmoMath.COLOR_HIGHLIGHT : GizmoMath.COLOR_CENTER;
+
+        batch.disc(origin, centerRadiusWorld * 1.22D, 20, 0.09F, 0.125F, 0.165F, 0.9F);
+        batch.disc(origin, centerRadiusWorld, 20, centerColor[0], centerColor[1], centerColor[2], 1F);
+    }
+
+    /** GUI-pass overlay: drag value hint and axis letters (never draws over an active HUD card). */
+    public void renderGuiOverlay(UIContext context)
+    {
+        if (this.closed || context == null)
+        {
+            return;
+        }
+
+        Area viewport = this.filmPanel.preview.getViewport();
+
+        if (viewport == null || viewport.w <= 0 || viewport.h <= 0 || !this.gizmoHandlesAllowed())
+        {
+            return;
+        }
+
+        if (MovableCameraSettings.showGizmoDragValues() && !this.dragHintText.isEmpty() && this.dragMode != 0)
+        {
+            if (MovableCameraSettings.showGizmoDragValues())
+            {
+                context.batcher.textShadow(this.dragHintText, context.mouseX + 14, context.mouseY - 12, 0xFFFFFFFF);
+            }
+        }
+
+        if (!MovableCameraSettings.showGizmoLabels() || viewport.w < 280 || viewport.h < 160)
+        {
+            return;
+        }
+
+        Camera cam = this.rayCamera();
+        Vec3 origin = this.gizmoOrigin();
+        double ppw = WorldOverlayDraw.worldPerPixelAt(cam, origin, viewport);
+
+        if (!(ppw > 0D))
+        {
+            return;
+        }
+
+        double scale = GizmoMath.effectiveScale(MovableCameraSettings.gizmoScale(), viewport.w, viewport.h);
+        double axisLen = GizmoMath.axisLength(scale);
+        double[][] axes = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
+        String[] labels = {MCKeys.GIZMO_LABEL_X.get(), MCKeys.GIZMO_LABEL_Y.get(), MCKeys.GIZMO_LABEL_Z.get()};
+        int[] colors = {0xFFFF5252, 0xFF58D86B, 0xFF4285FF};
+        Vector2d p = new Vector2d();
+        double[] lx = new double[3];
+        double[] ly = new double[3];
+        boolean[] ok = new boolean[3];
+        int shown = 0;
+
+        for (int i = 0; i < 3; i++)
+        {
+            double[] u = axes[i];
+
+            if (!WorldOverlayDraw.project(origin.x + u[0] * ppw * axisLen, origin.y + u[1] * ppw * axisLen, origin.z + u[2] * ppw * axisLen, cam, viewport, p))
+            {
+                continue;
+            }
+
+            double x = p.x + 5D;
+            double y = p.y - 4D;
+
+            if (x < viewport.x + 2 || x > viewport.x + viewport.w - 12 || y < viewport.y + 2 || y > viewport.y + viewport.h - 12)
+            {
+                continue;
+            }
+
+            boolean overlaps = false;
+
+            for (int j = 0; j < 3; j++)
+            {
+                if (ok[j] && Math.hypot(x - lx[j], y - ly[j]) < 14D)
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+
+            if (overlaps)
+            {
+                continue;
+            }
+
+            lx[i] = x;
+            ly[i] = y;
+            ok[i] = true;
+
+            context.batcher.textShadow(labels[i], (float) x, (float) y, colors[i]);
+
+            if (++shown >= 3)
+            {
+                break;
+            }
+        }
+    }
+
+    private static final class PathCache
+    {
+        MovableCameraClip clip;
+        float duration;
+        final List<Vec3> samples = new ArrayList<>();
+        final List<Vec3> keyPoses = new ArrayList<>();
+        final List<Float> keyLocalTicks = new ArrayList<>();
+        Rig start;
+        Rig end;
+
+        List<Float> keyTicks(MovableCameraClip mc)
+        {
+            java.util.TreeSet<Float> ticks = new java.util.TreeSet<>();
+
+            collect(ticks, mc.x);
+            collect(ticks, mc.y);
+            collect(ticks, mc.z);
+            collect(ticks, mc.yaw);
+            collect(ticks, mc.pitch);
+            collect(ticks, mc.roll);
+            collect(ticks, mc.fov);
+            collect(ticks, mc.distance);
+
+            return new ArrayList<>(ticks);
+        }
+
+        private static void collect(java.util.TreeSet<Float> ticks, mchorse.bbs_mod.utils.keyframes.KeyframeChannel<Double> channel)
+        {
+            for (int i = 0; i < channel.getKeyframes().size(); i++)
+            {
+                ticks.add(channel.getKeyframes().get(i).getTick());
+            }
+        }
     }
 
     /* ------------------------------------------------------------ nested controllers */
 
-    /** Visual-only preview controller: renders StubEntity models from keyframes, never drives actors or actions. */
+    /** Visual-only preview controller: renders StubEntity models from keyframes at the fractional
+     * preview time, never drives actors, actions, item-use particles, sounds or commands. */
     private static final class StageFilmController extends BaseFilmController
     {
         private final PlacementStage owner;
@@ -1118,7 +2326,8 @@ public final class PlacementStage
 
             if (this.owner != null)
             {
-                update();
+                /* Overwrite integer-tick initial positions with the fractional preview sample. */
+                this.updateVisualEntities();
             }
         }
 
@@ -1135,35 +2344,88 @@ public final class PlacementStage
         }
 
         @Override
-        protected void updateEntityAndForm(IEntity entity, int tick)
+        protected void updateEntities(int ticks)
         {
-            if (this.owner.previewPlaying && entity.getForm() != null)
+            this.updateVisualEntities();
+        }
+
+        private void updateVisualEntities()
+        {
+            List<Replay> replays = this.film == null ? java.util.Collections.emptyList() : this.film.replays.getList();
+
+            for (Replay replay : replays)
             {
-                entity.getForm().update(entity);
+                IEntity entity = this.entities.get(replay.getId());
+
+                if (entity == null || !replay.enabled.get())
+                {
+                    continue;
+                }
+
+                /* Animation simulation runs separately from render pose sampling, so limb/physics
+                 * state keeps its normal velocity and is never replayed from action tracks. */
+                if (this.owner.previewPlaying)
+                {
+                    if (entity.getForm() != null)
+                    {
+                        entity.update();
+                        entity.getForm().update(entity);
+                    }
+                }
+
+                this.sampleEntityAtPreviewTime(replay, entity);
             }
         }
 
-        @Override
-        protected void applyReplay(Replay replay, int ticks, IEntity entity)
+        /** Samples spatial and non-spatial curves at the unified preview time and syncs prev = cur. */
+        private float sampleEntityAtPreviewTime(Replay replay, IEntity entity)
         {
-            replay.keyframes.apply(ticks, entity);
+            float sample = this.owner.sampleTickFor(replay);
 
-            Vec3 d = this.owner.groupDelta();
-            double x = entity.getX() + d.x;
-            double y = entity.getY() + d.y;
-            double z = entity.getZ() + d.z;
+            replay.keyframes.apply(sample, entity);
+            com.movablecamera.clip.StagePoseSampler.applySpatialAndSync(
+                com.movablecamera.clip.StagePoseSampler.channelsOf(replay), sample, entity, this.owner.groupDelta());
 
-            entity.setPosition(x, y, z);
-            entity.setPrevX(x);
-            entity.setPrevY(y);
-            entity.setPrevZ(z);
+            return sample;
+        }
+
+        @Override
+        public void startRenderFrame(float transition)
+        {
+            List<Replay> replays = this.film == null ? java.util.Collections.emptyList() : this.film.replays.getList();
+
+            for (Replay replay : replays)
+            {
+                IEntity entity = this.entities.get(replay.getId());
+
+                if (entity == null || !replay.enabled.get())
+                {
+                    continue;
+                }
+
+                /* Re-sample every render frame so fractional previewFilmTime and continuous camera
+                 * trajectories are sampled at the exact same instant. */
+                float sample = this.sampleEntityAtPreviewTime(replay, entity);
+
+                if (entity.getForm() != null)
+                {
+                    this.applyTracks(replay, entity.getForm(), sample, 0F);
+                }
+            }
         }
 
         @Override
         protected float getTransition(IEntity entity, float transition)
         {
-            return this.owner.previewPlaying ? transition : 0F;
+            /* prev == cur is maintained at sample time, so any transition yields the exact pose. */
+            return 0F;
         }
+    }
+
+    /** Fractional preview tick for a replay, wrapping modulo its loop length exactly like curveFrames. */
+    private float sampleTickFor(Replay replay)
+    {
+        return MovableCameraClip.wrapLoopTick(this.previewFilmTime, replay.looping.get());
     }
 
     /** High-priority bird's-eye camera controller; removing it restores whatever controller BBS used before. */

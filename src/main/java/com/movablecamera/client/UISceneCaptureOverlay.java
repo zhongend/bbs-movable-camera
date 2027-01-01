@@ -35,7 +35,8 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
 {
     public interface CaptureCallback
     {
-        void captured(String name, String category, String tags, String description, List<Replay> replays);
+        /** Returns true only when the preset was captured and persisted; false keeps the dialog open. */
+        boolean captured(String name, String category, String tags, String description, List<Replay> replays);
     }
 
     private final Film film;
@@ -160,7 +161,7 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
             sceneName = this.clip != null ? MCKeys.NEW_SCENE_DEFAULT_NAME.get() : MCKeys.NEW_CHARS_DEFAULT_NAME.get();
         }
 
-        this.callback.captured(
+        boolean created = this.callback.captured(
             sceneName,
             this.category.getText(),
             this.tags.getText(),
@@ -168,7 +169,10 @@ public class UISceneCaptureOverlay extends UIOverlayPanel
             selected
         );
 
-        this.close();
+        if (created)
+        {
+            this.close();
+        }
     }
 
     private List<Replay> collectSelected()

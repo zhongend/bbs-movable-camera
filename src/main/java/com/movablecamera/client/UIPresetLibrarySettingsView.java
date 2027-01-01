@@ -8,7 +8,9 @@ import com.movablecamera.preset.PresetKind;
 import com.movablecamera.preset.PresetPrecheck;
 import com.movablecamera.preset.PresetSort;
 import com.movablecamera.preset.PresetStore;
+import com.movablecamera.preset.LibraryListPresentation;
 import com.movablecamera.preset.ScenePresets;
+import com.movablecamera.preset.StoreListenerBinding;
 import mchorse.bbs_mod.BBSModClient;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.l10n.keys.IKey;
@@ -16,6 +18,7 @@ import mchorse.bbs_mod.ui.dashboard.UIDashboard;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.UIScreen;
+import mchorse.bbs_mod.ui.framework.elements.IUITreeEventListener;
 import mchorse.bbs_mod.ui.framework.elements.UIElement;
 import mchorse.bbs_mod.ui.framework.elements.UIScrollView;
 import mchorse.bbs_mod.ui.framework.elements.buttons.UIButton;
@@ -38,7 +41,7 @@ import java.util.List;
  * <p>Primary job is loading presets through the non-committal bird's-eye placement stage: nothing
  * touches the film until the user clicks Confirm inside that stage.</p>
  */
-public class UIPresetLibrarySettingsView extends UIElement
+public class UIPresetLibrarySettingsView extends UIElement implements IUITreeEventListener
 {
     private final PresetStore store = MovableCameraStore.get();
     private final PresetUi.QueryFilter filter = new PresetUi.QueryFilter();
@@ -52,8 +55,12 @@ public class UIPresetLibrarySettingsView extends UIElement
 
     private final UILabel statusLine1;
     private final UILabel statusLine2;
+    private UIButton favoriteButton;
 
     private final List<PresetListRow> rows = new ArrayList<>();
+    private final StoreListenerBinding storeBinding;
+    private boolean listening;
+    private LibraryListPresentation.Hint lastRenderedHint;
 
     private String selectedId = "";
     private String legacyTargetId = "";
@@ -158,10 +165,11 @@ public class UIPresetLibrarySettingsView extends UIElement
         UIButton duplicateBtn = new UIButton(MCKeys.BTN_DUPLICATE, (b) -> this.duplicateSelected());
         UIButton depsBtn = new UIButton(MCKeys.LIB_DEPS_SHORT, (b) -> this.checkDeps());
         depsBtn.tooltip(MCKeys.BTN_CHECK_DEPS_TOOLTIP);
+        this.favoriteButton = new UIButton(MCKeys.BTN_FAVORITE, (b) -> this.toggleFavorite());
         UIButton deleteBtn = new UIButton(MCKeys.BTN_DELETE, (b) -> this.confirmDelete());
         deleteBtn.color(0x8c2f2f, 0xa83d3d);
 
-        UIElement manageRow = UI.row(4, 0, 20, duplicateBtn, depsBtn, deleteBtn);
+        UIElement manageRow = UI.row(4, 0, 20, duplicateBtn, depsBtn, this.favoriteButton, deleteBtn);
 
         manageRow.relative(this).x(0).y(342).w(1F).h(20);
 
@@ -178,6 +186,12 @@ public class UIPresetLibrarySettingsView extends UIElement
             place, large, captureLayer, captureChars, this.nameBox, saveName, importRow, manageRow,
             calibrate, this.statusLine1, this.statusLine2, header);
 
+        this.storeBinding = new StoreListenerBinding(this.store, () ->
+        {
+            this.refreshList();
+            this.rebuildSelectionInfo();
+        }, this::isViewAliveInTree);
+
         this.filter.sort = PresetSort.RECENTLY_UPDATED;
         this.refreshFavButton();
         this.refreshList();
@@ -190,35 +204,138 @@ public class UIPresetLibrarySettingsView extends UIElement
         this.favButton.label = PresetUi.key((this.filter.favoritesOnly ? "★ " : "☆ ") + MCKeys.FILTER_FAVORITES.get());
     }
 
+    @Override
+    protected void onAdd(UIElement parent)
+    {
+        super.onAdd(parent);
+
+        this.listening = true;
+        this.attachIfAlive();
+    }
+
+    @Override
+    protected void onRemove(UIElement parent)
+    {
+        this.listening = false;
+        this.storeBinding.detach();
+
+        super.onRemove(parent);
+    }
+
+    @Override
+    public void onAddedToTree(UIElement element)
+    {
+        this.listening = true;
+        this.attachIfAlive();
+    }
+
+    @Override
+    public void onRemovedFromTree(UIElement element)
+    {
+        this.listening = false;
+        this.storeBinding.detach();
+    }
+
+    @Override
+    public void render(UIContext context)
+    {
+        if (this.isViewAliveInTree())
+        {
+            this.listening = true;
+            this.storeBinding.attach();
+        }
+        else
+        {
+            this.storeBinding.detach();
+        }
+
+        super.render(context);
+    }
+
+    private void attachIfAlive()
+    {
+        if (this.listening && isAttachedToLiveTree(this))
+        {
+            this.storeBinding.attach();
+        }
+    }
+
+    private boolean isViewAliveInTree()
+    {
+        return this.listening && isAttachedToLiveTree(this);
+    }
+
+    /**
+     * Verifies the element is still genuinely inside a live UI root (not merely pointing at a stale
+     * parent reference left behind by non-callback removals such as remove(IUIElement)).
+     */
+    public static boolean isAttachedToLiveTree(UIElement element)
+    {
+        return element != null
+            && element.hasParent()
+            && element.getParent().getChildren().contains(element)
+            && element.getRoot() != null;
+    }
+
     private void refreshList()
     {
         List<PresetEntry> entries = this.filter.apply(this.store);
-        boolean hasSelected = false;
+        List<String> filteredIds = new ArrayList<>();
+        List<String> rowIds = new ArrayList<>();
 
         for (PresetEntry entry : entries)
         {
-            if (entry.id.equals(this.selectedId))
-            {
-                hasSelected = true;
-
-                break;
-            }
+            filteredIds.add(entry.id);
         }
 
-        if (!hasSelected)
+        for (PresetListRow row : this.rows)
         {
-            this.selectedId = entries.isEmpty() ? "" : entries.get(0).id;
+            rowIds.add(row.entryId);
+        }
+
+        LibraryListPresentation.Hint hint = LibraryListPresentation.hintFor(this.store.size(), entries.size());
+        String nextSelected = LibraryListPresentation.resolveSelectedId(this.selectedId, filteredIds);
+        boolean selectionChanged = !nextSelected.equals(this.selectedId == null ? "" : this.selectedId);
+
+        this.selectedId = nextSelected;
+
+        if (selectionChanged)
+        {
             this.legacyTargetId = "";
-            this.rebuildSelectionInfo();
+        }
+
+        /* Only reuse rendered children when the hint state and row ids both match. First render of an
+         * empty library has lastRenderedHint == null and therefore always builds the hint label. */
+        if (LibraryListPresentation.canReuseRows(hint, this.lastRenderedHint, filteredIds, rowIds))
+        {
+            this.refreshRowHighlights();
+
+            if (selectionChanged)
+            {
+                this.rebuildSelectionInfo();
+            }
+
+            return;
         }
 
         this.list.removeAll();
         this.rows.clear();
+        this.lastRenderedHint = hint;
 
-        if (entries.isEmpty())
+        if (hint == LibraryListPresentation.Hint.LIBRARY_EMPTY)
         {
-            this.list.add(UI.label(this.store.size() == 0 ? MCKeys.EMPTY_LIBRARY : MCKeys.BROWSE_EMPTY, 20, 0xb0bec8));
+            this.list.add(UI.label(MCKeys.EMPTY_LIBRARY, 20, 0xb0bec8));
             this.list.resize();
+            this.rebuildSelectionInfo();
+
+            return;
+        }
+
+        if (hint == LibraryListPresentation.Hint.FILTER_EMPTY)
+        {
+            this.list.add(UI.label(MCKeys.BROWSE_EMPTY, 20, 0xb0bec8));
+            this.list.resize();
+            this.rebuildSelectionInfo();
 
             return;
         }
@@ -236,6 +353,30 @@ public class UIPresetLibrarySettingsView extends UIElement
         }
 
         this.list.resize();
+        this.rebuildSelectionInfo();
+    }
+
+    private void toggleFavorite()
+    {
+        PresetEntry saved = this.store.get(this.selectedId);
+
+        if (saved == null)
+        {
+            return;
+        }
+
+        boolean target = !saved.favorite;
+
+        if (PresetUi.toggleFavorite(this.store, saved.id))
+        {
+            this.setStatus(target ? MCKeys.BTN_FAVORITE.get() : MCKeys.BTN_UNFAVORITE.get(), "", 0x9fd0a8);
+            this.refreshList();
+            this.rebuildSelectionInfo();
+        }
+        else
+        {
+            this.setStatus(MCKeys.MSG_FAVORITE_FAILED.get(), MCKeys.MSG_STORE_ERROR.get(), 0xff7b7b);
+        }
     }
 
     private void refreshRowHighlights()
@@ -251,6 +392,22 @@ public class UIPresetLibrarySettingsView extends UIElement
                 row.setRow(PresetUi.rowTitle(entry), PresetUi.rowSubtitle(entry, pre), entry.id.equals(this.selectedId), pre.invalidSlotBinding);
             }
         }
+    }
+
+    /** Resets filters so a freshly created/imported id is visible in the list. */
+    private void revealSelectionInList()
+    {
+        if (!this.filter.hasActiveFilters())
+        {
+            return;
+        }
+
+        this.updatingFilter = true;
+        this.filter.clear();
+        this.search.setText("");
+        this.kindFilter.setValue(0);
+        this.updatingFilter = false;
+        this.refreshFavButton();
     }
 
     private void select(String id)
@@ -273,20 +430,37 @@ public class UIPresetLibrarySettingsView extends UIElement
             this.infoLabel.label = MCKeys.EMPTY_SELECTION;
             this.infoLabel.color(0xb8c8d4, false);
 
+            if (this.favoriteButton != null)
+            {
+                this.favoriteButton.label = MCKeys.BTN_FAVORITE;
+                this.favoriteButton.setEnabled(false);
+            }
+
             return;
+        }
+
+        if (this.favoriteButton != null)
+        {
+            this.favoriteButton.setEnabled(true);
+            this.favoriteButton.label = entry.favorite ? MCKeys.BTN_UNFAVORITE : MCKeys.BTN_FAVORITE;
         }
 
         PresetPrecheck.Result pre = PresetPrecheck.check(entry);
 
-        this.infoLabel.label = PresetUi.key(PresetUi.kindLabel(entry) + "  ·  " + PresetUi.formatDurationCompact(pre.durationTicks)
-            + "  ·  " + MCKeys.META_CAMERAS.get() + " " + pre.cameraCount + " / " + MCKeys.META_CHARACTERS.get() + " " + pre.characterCount);
-
-        if (pre.blockingWithoutFilmTarget() || pre.staticCamera || pre.legacyNeedsEntity)
+        if (pre.staticCamera && pre.cameraCount > 0)
         {
+            this.infoLabel.label = MCKeys.PRECHECK_STATIC_CAMERA;
             this.infoLabel.color(0xf0b36a, false);
+        }
+        else if (pre.characterDrivenMotion && pre.cameraCount > 0)
+        {
+            this.infoLabel.label = MCKeys.PRECHECK_CHARACTER_MOTION;
+            this.infoLabel.color(0x8fd3ff, false);
         }
         else
         {
+            this.infoLabel.label = PresetUi.key(PresetUi.kindLabel(entry) + "  ·  " + PresetUi.formatDurationCompact(pre.durationTicks)
+                + "  ·  " + MCKeys.META_CAMERAS.get() + " " + pre.cameraCount + " / " + MCKeys.META_CHARACTERS.get() + " " + pre.characterCount);
             this.infoLabel.color(0x9fd89f, false);
         }
     }
@@ -317,7 +491,9 @@ public class UIPresetLibrarySettingsView extends UIElement
 
         if (pre.blockingWithoutFilmTarget())
         {
-            String reason = pre.invalidSlotBinding ? MCKeys.PRECHECK_SLOT_ERROR.get() : MCKeys.PRECHECK_STRUCTURE_ERROR.get();
+            String reason = pre.structureError ? MCKeys.PRECHECK_STRUCTURE_ERROR.get()
+                : pre.emptyPreset ? MCKeys.DEP_KIND_EMPTY.get()
+                : MCKeys.PRECHECK_SLOT_ERROR.get();
 
             this.setStatus(reason, MCKeys.PRECHECK_FIX_HINT.get(), 0xff7b7b);
 
@@ -360,7 +536,16 @@ public class UIPresetLibrarySettingsView extends UIElement
             if (context != null)
             {
                 UIOverlay.addOverlay(context, new UIDependencyOverlay(entry, this.store,
-                    () -> this.launchStage(entry, this.legacyTargetId), this::refreshAfterDependencyFix), 440, 0.74F);
+                    () ->
+                    {
+                        /* Re-read after fixes: the dependency overlay may have saved a new copy. */
+                        PresetEntry latest = this.store.get(entry.id);
+
+                        if (latest != null)
+                        {
+                            this.launchStage(latest, this.legacyTargetId);
+                        }
+                    }, this::refreshAfterDependencyFix), 440, 0.74F);
             }
 
             return;
@@ -382,8 +567,9 @@ public class UIPresetLibrarySettingsView extends UIElement
             return;
         }
 
-        /* Close the settings overlay first so it never covers the bird's-eye preview or eats gizmo clicks. */
-        closeHostOverlay();
+        /* Close every overlay of this preset flow (settings, large browser, dependency report) so
+         * nothing covers the bird's-eye preview or eats gizmo clicks; other overlays stay untouched. */
+        PresetUi.closePresetOverlays(context);
 
         if (dash.getPanels().panel != filmPanel)
         {
@@ -640,18 +826,26 @@ public class UIPresetLibrarySettingsView extends UIElement
             {
                 PresetUi.notify(this.getContext(), true, PresetUi.errorText(e));
 
-                return;
+                return false;
             }
 
             PresetEntry created = this.store.create(entry);
 
             if (created != null)
             {
+                this.revealSelectionInList();
                 this.selectedId = created.id;
                 this.refreshList();
                 this.rebuildSelectionInfo();
                 this.setStatus(MCKeys.BROWSE_CAPTURED.get(), created.name, 0x9fd0a8);
+
+                return true;
             }
+
+            this.setStatus(MCKeys.MSG_STORE_ERROR.get(), PresetUi.errorText(new IllegalStateException(MCKeys.MSG_STORE_ERROR.get())), 0xff7b7b);
+            PresetUi.notify(this.getContext(), true, MCKeys.MSG_STORE_ERROR.get());
+
+            return false;
         });
 
         UIOverlay.addOverlay(context, dialog, 360, 0.72F);
@@ -726,7 +920,8 @@ public class UIPresetLibrarySettingsView extends UIElement
         this.rebuildSelectionInfo();
 
         String main = imported.isEmpty() ? MCKeys.MSG_IMPORT_FAILED_ALL.get() : MCKeys.MSG_IMPORTED.get() + ": " + imported.size();
-        String detail = failures.isEmpty() ? "" : MCKeys.MSG_SKIPPED_FAILED_COUNT.get().replace("%s", String.valueOf(failures.size())) + " — " + failures.get(0);
+        String detail = failures.isEmpty() ? "" : MCKeys.MSG_SKIPPED_FAILED_COUNT.get().replace("%s", String.valueOf(failures.size())) + " — "
+            + (failures.get(0).contains("archiving") ? MCKeys.MSG_IMPORT_ARCHIVE_FAILED.get() : failures.get(0));
 
         this.setStatus(main, detail, imported.isEmpty() ? 0xff7b7b : failures.isEmpty() ? 0x9fd0a8 : 0xf0c46c);
 
@@ -765,8 +960,17 @@ public class UIPresetLibrarySettingsView extends UIElement
             return;
         }
 
+        if (PresetDependencies.analyze(entry).ok())
+        {
+            /* Already clean (e.g. fixed earlier in this batch): advance without an empty dialog. */
+            showDependencyQueue(entries, next);
+
+            return;
+        }
+
         UIOverlay.addOverlay(this.getContext(), new UIDependencyOverlay(entry, this.store,
-            () -> showDependencyQueue(entries, next), this::refreshAfterDependencyFix), 440, 0.74F);
+            () -> showDependencyQueue(entries, next), this::refreshAfterDependencyFix,
+            () -> showDependencyQueue(entries, next)), 440, 0.74F);
     }
 
     private void exportSelected()

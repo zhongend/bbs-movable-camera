@@ -17,8 +17,10 @@ import java.util.Locale;
 
 /**
  * Non-modal placement HUD layer on top of the film preview viewport (registered via BBS's official
- * {@code RegisterPreviewOverlaysEvent}). Renders nothing and consumes nothing when no placement
- * stage is active on its owning preview, so normal editing is unaffected.
+ * {@code RegisterPreviewOverlaysEvent}). The root element stays visible and full-viewport so its
+ * {@code render} is never skipped; only the child card is shown/enabled while a placement task is
+ * active on this preview, so normal editing is unaffected when it is not. Layout comes from the
+ * pure {@link PlacementMath.HudLayout}, shared by drawing and hit-testing.
  */
 public class PlacementOverlayElement extends UIElement
 {
@@ -30,14 +32,29 @@ public class PlacementOverlayElement extends UIElement
     private final UITrackpad padX;
     private final UITrackpad padY;
     private final UITrackpad padZ;
+    private final UIElement xyzRow;
+    private final UIElement quickRow;
+    private final UIElement viewRow;
     private final UIButton playPauseButton;
+    private final UIButton closeSmall;
+    private final UIButton collapseButton;
+    private final UIButton confirm;
+    private final UIButton cancel;
+    private final UIButton topView;
+    private final UIButton pageButton;
 
     private boolean syncingPads;
     private Vec3 lastSyncedPlacement;
+    private int lastLayoutKey = Integer.MIN_VALUE;
+    private PlacementStage lastStage;
 
     public PlacementOverlayElement(UIFilmPreview preview)
     {
         this.preview = preview;
+
+        /* Root covers the preview and is never hidden: its render() toggles the card child. */
+        this.culled = false;
+        this.full(preview);
 
         this.card = new UIElement()
         {
@@ -51,21 +68,49 @@ public class PlacementOverlayElement extends UIElement
         };
 
         this.titleLabel = UI.label(IKey.EMPTY, 16, 0x8fdcff).labelAnchor(0F, 0.5F);
-        this.titleLabel.relative(this.card).x(10).y(9).w(1F, -44).h(16);
-
-        UIButton closeSmall = new UIButton(PresetUi.key("✕"), (b) -> PlacementStage.cancelCurrent(true));
-        closeSmall.tooltip(MCKeys.PLACE_CANCEL_BTN);
-        closeSmall.relative(this.card).x(1F, -28).y(4).w(22).h(18);
-
         this.infoLabel = UI.label(IKey.EMPTY, 14, 0xb8c8d4).labelAnchor(0F, 0.5F);
-        this.infoLabel.relative(this.card).x(10).y(31).w(1F, -20).h(13);
+
+        this.closeSmall = new UIButton(PresetUi.key("✕"), (b) -> PlacementStage.cancelCurrent(true));
+        this.closeSmall.tooltip(MCKeys.PLACE_CANCEL_BTN);
+
+        this.collapseButton = new UIButton(PresetUi.key("▾"), (b) ->
+        {
+            PlacementStage s = this.activeStage();
+
+            if (s != null)
+            {
+                if (s.hudState == PlacementMath.HudLayout.STATE_COLLAPSED)
+                {
+                    s.hudState = PlacementMath.HudLayout.STATE_EXPANDED;
+                }
+                else
+                {
+                    s.hudState = PlacementMath.HudLayout.STATE_COLLAPSED;
+                }
+
+                s.hudLayout = null;
+                this.lastLayoutKey = Integer.MIN_VALUE;
+            }
+        });
+        this.collapseButton.tooltip(MCKeys.PLACE_COLLAPSE_BTN);
+
+        this.pageButton = new UIButton(PresetUi.key("1/3"), (b) ->
+        {
+            PlacementStage s = this.activeStage();
+
+            if (s != null)
+            {
+                s.hudPage = ((s.hudPage % 3) + 3 + 1) % 3;
+                s.hudLayout = null;
+                this.lastLayoutKey = Integer.MIN_VALUE;
+            }
+        });
+        this.pageButton.tooltip(MCKeys.PLACE_PAGE_TIP);
 
         this.padX = trackpad(0);
         this.padY = trackpad(1);
         this.padZ = trackpad(2);
-        UIElement xyzRow = UI.row(4, 0, 20, this.padX, this.padY, this.padZ);
-
-        xyzRow.relative(this.card).x(10).y(45).w(1F, -20).h(20);
+        this.xyzRow = UI.row(4, 0, 20, this.padX, this.padY, this.padZ);
 
         UIButton fromPlayer = new UIButton(MCKeys.BROWSE_PLACE_PLAYER, (b) ->
         {
@@ -92,16 +137,14 @@ public class PlacementOverlayElement extends UIElement
             if (s != null) s.resetPlacement();
         });
 
-        UIElement quickRow = UI.row(4, 0, 20, fromPlayer, ahead, ground, reset);
+        this.quickRow = UI.row(4, 0, 20, fromPlayer, ahead, ground, reset);
 
-        quickRow.relative(this.card).x(10).y(69).w(1F, -20).h(20);
-
-        UIButton topView = new UIButton(MCKeys.PLACE_TOP_VIEW_BTN, (b) ->
+        this.topView = new UIButton(MCKeys.PLACE_TOP_VIEW_BTN, (b) ->
         {
             PlacementStage s = this.activeStage();
             if (s != null) s.toggleTopDown();
         });
-        topView.tooltip(MCKeys.PLACE_TOP_VIEW_TIP);
+        this.topView.tooltip(MCKeys.PLACE_TOP_VIEW_TIP);
 
         UIButton centerView = new UIButton(MCKeys.PLACE_CENTER_VIEW_BTN, (b) ->
         {
@@ -121,27 +164,25 @@ public class PlacementOverlayElement extends UIElement
             if (s != null) s.fitView();
         });
 
-        UIElement viewRow = UI.row(4, 0, 20, topView, centerView, this.playPauseButton, fitView);
+        this.viewRow = UI.row(4, 0, 20, this.topView, centerView, this.playPauseButton, fitView);
 
-        viewRow.relative(this.card).x(10).y(93).w(1F, -20).h(20);
-
-        UIButton confirm = new UIButton(MCKeys.PLACE_CONFIRM_BTN, (b) ->
+        this.confirm = new UIButton(MCKeys.PLACE_CONFIRM_BTN, (b) ->
         {
             PlacementStage s = this.activeStage();
             if (s != null) s.confirm(false);
         });
+        this.confirm.color(0x2f7d4f, 0x3c9963);
+        this.confirm.tooltip(MCKeys.PLACE_CONFIRM_TIP);
 
-        confirm.color(0x2f7d4f, 0x3c9963);
-        confirm.tooltip(MCKeys.PLACE_CONFIRM_TIP);
-        confirm.relative(this.card).x(10).y(117).w(0.64F, -12).h(25);
+        this.cancel = new UIButton(MCKeys.PLACE_CANCEL_BTN, (b) -> PlacementStage.cancelCurrent(true));
+        this.cancel.color(0x6e2d2d, 0x8a3a3a);
 
-        UIButton cancel = new UIButton(MCKeys.PLACE_CANCEL_BTN, (b) -> PlacementStage.cancelCurrent(true));
-        cancel.color(0x6e2d2d, 0x8a3a3a);
-        cancel.relative(this.card).x(0.64F, 2).y(117).w(0.36F, -12).h(25);
-
-        this.card.add(this.titleLabel, closeSmall, this.infoLabel, xyzRow, quickRow, viewRow, confirm, cancel);
+        this.card.add(this.titleLabel, this.closeSmall, this.collapseButton, this.pageButton, this.infoLabel, this.xyzRow,
+            this.quickRow, this.viewRow, this.confirm, this.cancel);
         this.add(this.card);
-        this.setVisible(false);
+
+        this.card.setVisible(false);
+        this.card.setEnabled(false);
     }
 
     private UITrackpad trackpad(int axis)
@@ -179,17 +220,82 @@ public class PlacementOverlayElement extends UIElement
 
         PlacementStage stage = PlacementStage.get();
 
-        return this.getParent() == stage.filmPanel.preview ? stage : null;
+        return stage.filmPanel != null && stage.filmPanel.preview == this.preview ? stage : null;
+    }
+
+    private void place(UIElement element, int[] rect, PlacementMath.HudLayout layout)
+    {
+        element.relative(this.card);
+        element.x(rect[0] - layout.x).y(rect[1] - layout.y).w(rect[2]).h(rect[3]);
+    }
+
+    private void applyLayout(PlacementStage stage, PlacementMath.HudLayout layout)
+    {
+        this.card.x(layout.x).y(layout.y).w(layout.w).h(layout.h);
+
+        place(this.titleLabel, layout.titleRect, layout);
+        place(this.infoLabel, layout.infoRect, layout);
+        place(this.closeSmall, layout.closeRect, layout);
+        place(this.collapseButton, layout.expandRect, layout);
+        place(this.pageButton, layout.pageRect, layout);
+        place(this.confirm, layout.confirmRect, layout);
+        place(this.cancel, layout.cancelRect, layout);
+        place(this.xyzRow, layout.xyzRect, layout);
+        place(this.quickRow, layout.quickRect, layout);
+        place(this.viewRow, layout.viewRect, layout);
+
+        this.titleLabel.setVisible(layout.titleRect[2] > 0);
+        this.infoLabel.setVisible(layout.showInfo && layout.infoRect[2] > 0);
+        this.pageButton.setVisible(layout.pageRect[2] > 0 && layout.pageRect[3] > 0);
+        this.pageButton.setEnabled(layout.pageRect[2] > 0 && layout.pageRect[3] > 0);
+        this.pageButton.label = PresetUi.key((layout.page + 1) + "/3");
+
+        this.xyzRow.setVisible(layout.showXyz);
+        this.xyRowEnabled(this.xyzRow, layout.showXyz);
+        this.quickRow.setVisible(layout.showQuick);
+        this.quickRow.setEnabled(layout.showQuick);
+        this.viewRow.setVisible(layout.showView);
+        this.viewRow.setEnabled(layout.showView);
+        this.topView.setEnabled(layout.showView);
+        this.playPauseButton.setEnabled(layout.showView);
+
+        boolean mini = layout.mode == PlacementMath.HudLayout.MODE_MINI;
+        boolean compactLabels = mini || layout.mode == PlacementMath.HudLayout.MODE_PAGED || layout.w < 280;
+
+        this.collapseButton.label = PresetUi.key(mini ? "▴" : "▾");
+        this.collapseButton.tooltip(mini ? MCKeys.PLACE_EXPAND_BTN : MCKeys.PLACE_COLLAPSE_BTN);
+        this.confirm.label = compactLabels ? MCKeys.PLACE_CONFIRM_SHORT : MCKeys.PLACE_CONFIRM_BTN;
+        this.cancel.label = compactLabels ? MCKeys.PLACE_CANCEL_SHORT : MCKeys.PLACE_CANCEL_BTN;
+
+        this.card.resize();
+    }
+
+    private void xyRowEnabled(UIElement row, boolean enabled)
+    {
+        row.setEnabled(enabled);
     }
 
     private void layoutCard(PlacementStage stage)
     {
         Area viewport = stage.filmPanel.preview.getViewport();
-        int[] rect = PlacementMath.hudRect(viewport.x, viewport.y, viewport.w, viewport.h);
 
-        this.card.area.setPos(rect[0], rect[1]);
-        this.card.area.setSize(rect[2], rect[3]);
-        this.card.resize();
+        if (viewport == null || viewport.w <= 0 || viewport.h <= 0)
+        {
+            return;
+        }
+
+        PlacementMath.HudLayout layout = stage.resolveHudLayout(viewport);
+        int key = ((layout.mode * 31 + layout.x) * 31 * 31
+            + (layout.y * 131 + layout.w) * 131 + layout.h * 3 + layout.page) * 7 + layout.pagedRow;
+
+        if (key != this.lastLayoutKey || this.lastStage != stage)
+        {
+            this.lastLayoutKey = key;
+            this.lastStage = stage;
+            this.applyLayout(stage, layout);
+        }
+
+        stage.hudLayout = layout;
         stage.hudCard = this.card;
     }
 
@@ -198,14 +304,14 @@ public class PlacementOverlayElement extends UIElement
     {
         super.resize();
 
-        PlacementStage stage = activeStage();
+        PlacementStage stage = this.activeStage();
 
         if (stage != null)
         {
-            layoutCard(stage);
+            this.lastLayoutKey = Integer.MIN_VALUE;
+            this.layoutCard(stage);
         }
     }
-
 
     private void syncTrackpads(PlacementStage stage)
     {
@@ -225,21 +331,24 @@ public class PlacementOverlayElement extends UIElement
     @Override
     public void render(UIContext context)
     {
-        PlacementStage stage = activeStage();
-
-        /* Root stays visible so render is always called; toggling child visibility+enabled keeps
-         * inactive children from both drawing and receiving clicks via childrenMouseClicked. */
-        this.card.setEnabled(stage != null);
-        this.card.setVisible(stage != null);
+        PlacementStage stage = this.activeStage();
 
         if (stage == null)
         {
+            /* Inactive: nothing is drawn or intercepted; normal Gizmo labels/hints still draw. */
+            this.card.setVisible(false);
+            this.card.setEnabled(false);
+            this.lastStage = null;
+            AnchorGizmo.renderGuiOverlay(context, this.preview);
             return;
         }
 
-        layoutCard(stage);
-        syncTrackpads(stage);
-        this.playPauseButton.label = IKey.constant((stage.previewPlaying ? MCKeys.PLACE_PAUSE_PREVIEW : MCKeys.PLACE_PLAY_PREVIEW).get());
+        this.card.setEnabled(true);
+        this.card.setVisible(true);
+        this.layoutCard(stage);
+        this.syncTrackpads(stage);
+        this.playPauseButton.label = PresetUi.key((stage.previewPlaying ? MCKeys.PLACE_PAUSE_PREVIEW : MCKeys.PLACE_PLAY_PREVIEW).get());
+        this.topView.label = PresetUi.key((stage.isTopDown() ? MCKeys.PLACE_TOP_VIEW_BTN : MCKeys.PLACE_TOP_VIEW_BTN).get());
 
         this.titleLabel.label = PresetUi.key(MCKeys.PLACE_CARD_TITLE.get().replace("%s", stage.entry.name));
         this.infoLabel.label = PresetUi.key(String.format(
@@ -251,23 +360,32 @@ public class PlacementOverlayElement extends UIElement
         ));
 
         super.render(context);
+        stage.renderGuiOverlay(context);
     }
 
-    /* Clicks, release and ESC are routed through MovableCameraTool's FilmEditorTool hooks,
-     * which run before BBS's actor pickers. Wheel reaches this preview layer natively. */
+    /* Clicks, release and keys are routed through MovableCameraTool's FilmEditorTool hooks, which
+     * run before BBS's actor pickers. Wheel reaches this preview layer natively. */
 
     @Override
     protected boolean subMouseScrolled(UIContext context)
     {
-        PlacementStage stage = activeStage();
+        PlacementStage stage = this.activeStage();
 
         if (stage == null)
         {
             return false;
         }
 
-        if (this.card.area.isInside(context))
+        if (this.card.isVisible() && this.card.area.isInside(context))
         {
+            if (stage.hudLayout != null && stage.hudLayout.mode == PlacementMath.HudLayout.MODE_PAGED && context.mouseWheel != 0D)
+            {
+                int step = context.mouseWheel > 0D ? -1 : 1;
+                stage.hudPage = ((stage.hudPage + step) % 3 + 3) % 3;
+                stage.hudLayout = null;
+                this.lastLayoutKey = Integer.MIN_VALUE;
+            }
+
             return true;
         }
 
@@ -277,20 +395,14 @@ public class PlacementOverlayElement extends UIElement
     @Override
     protected boolean subKeyPressed(UIContext context)
     {
-        PlacementStage stage = activeStage();
+        PlacementStage stage = this.activeStage();
 
         if (stage == null)
         {
             return false;
         }
 
-        if (context.isPressed(GLFW.GLFW_KEY_ENTER) || context.isPressed(GLFW.GLFW_KEY_KP_ENTER))
-        {
-            stage.confirm(false);
-
-            return true;
-        }
-
-        return false;
+        /* Single shared handler with the tool hook; PlacementInputGuard prevents any double confirm. */
+        return stage.handleToolKey(context);
     }
 }

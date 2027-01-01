@@ -2,6 +2,7 @@ package com.movablecamera.core;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -79,29 +80,121 @@ public final class CurveFit
             return;
         }
 
-        float mid = (float) ((a + b) * 0.5D);
+        /* Probe quarter, half and three-quarter points instead of only the midpoint: symmetric periodic
+         * motion (e.g. yaw sine wave returning to chord midpoint) aliases at 0.5 and was skipped. */
+        float[] fractions = {0.25F, 0.5F, 0.75F};
+        float bestT = Float.NaN;
+        double bestScore = -1D;
+        Rig bestExact = null;
 
-        if (mid <= a || mid >= b || s.containsKey(mid))
+        for (float f : fractions)
+        {
+            float probe = (float) (a + (b - a) * (double) f);
+
+            if (probe <= a || probe >= b || s.containsKey(probe))
+            {
+                continue;
+            }
+
+            Rig exact = fn.at(probe);
+            Rig pred = lerp(s.get(a), s.get(b), f);
+            double dx = exact.x - pred.x;
+            double dy = exact.y - pred.y;
+            double dz = exact.z - pred.z;
+            double posErr = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            double angErr = orientationAngleDeg(exact, pred);
+            double score = Math.max(posErr / Math.max(1E-9D, posTol), angErr / Math.max(1E-9D, angTol));
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestT = probe;
+                bestExact = exact;
+            }
+        }
+
+        if (bestExact == null || bestScore <= 1.0D)
         {
             return;
         }
 
-        Rig exact = fn.at(mid);
-        Rig pred = lerp(s.get(a), s.get(b), 0.5D);
-        double dx = exact.x - pred.x;
-        double dy = exact.y - pred.y;
-        double dz = exact.z - pred.z;
-        double posErr = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        double angErr = orientationAngleDeg(exact, pred);
-
-        if (posErr <= posTol && angErr <= angTol)
-        {
-            return;
-        }
-
-        s.put(mid, exact);
+        s.put(bestT, bestExact);
         budget[0]--;
-        refine(s, fn, a, mid, depth + 1, maxDepth, posTol, angTol, budget);
-        refine(s, fn, mid, b, depth + 1, maxDepth, posTol, angTol, budget);
+        refine(s, fn, a, bestT, depth + 1, maxDepth, posTol, angTol, budget);
+        refine(s, fn, bestT, b, depth + 1, maxDepth, posTol, angTol, budget);
+    }
+
+    /**
+     * Unwraps a sequence of principal-range angle poses (sorted by tick) into a continuous angle
+     * sequence so multi-turn motion (0..360, 0..720, 0..-360) is not collapsed by principal Euler
+     * decomposition. First sample unwraps near {@code seedYaw/Pitch/Roll}; each later sample unwraps
+     * near the previous unwrapped sample.
+     */
+    public static TreeMap<Float, Rig> unwrapContinuous(SortedMap<Float, Rig> principal, double seedYaw, double seedPitch, double seedRoll)
+    {
+        TreeMap<Float, Rig> out = new TreeMap<>();
+        double py = seedYaw, pp = seedPitch, pr = seedRoll;
+
+        for (Map.Entry<Float, Rig> e : principal.entrySet())
+        {
+            Rig p = e.getValue();
+            double y = LensCalibration.unwrapAngleNear(p.yaw, py);
+            double pi = LensCalibration.unwrapAngleNear(p.pitch, pp);
+            double r = LensCalibration.unwrapAngleNear(p.roll, pr);
+
+            out.put(e.getKey(), new Rig(p.x, p.y, p.z, y, pi, r));
+            py = y;
+            pp = pi;
+            pr = r;
+        }
+
+        return out;
+    }
+
+    /**
+     * Unwraps a principal pose at arbitrary time {@code t} near the linear interpolation of the
+     * surrounding unwrapped base samples so adaptive refinement keys stay on the same multi-turn
+     * branch instead of snapping back to (-180, 180].
+     */
+    public static Rig unwrapNearSamples(TreeMap<Float, Rig> baseUnwrapped, float t, Rig principal)
+    {
+        Map.Entry<Float, Rig> lo = baseUnwrapped.floorEntry(t);
+        Map.Entry<Float, Rig> hi = baseUnwrapped.ceilingEntry(t);
+        double refYaw, refPitch, refRoll;
+
+        if (lo == null && hi == null)
+        {
+            refYaw = principal.yaw;
+            refPitch = principal.pitch;
+            refRoll = principal.roll;
+        }
+        else if (lo == null)
+        {
+            refYaw = hi.getValue().yaw;
+            refPitch = hi.getValue().pitch;
+            refRoll = hi.getValue().roll;
+        }
+        else if (hi == null)
+        {
+            refYaw = lo.getValue().yaw;
+            refPitch = lo.getValue().pitch;
+            refRoll = lo.getValue().roll;
+        }
+        else
+        {
+            float t0 = lo.getKey(), t1 = hi.getKey();
+            double f = t1 - t0 < 1E-9D ? 0D : (t - t0) / (t1 - t0);
+
+            refYaw = lo.getValue().yaw + (hi.getValue().yaw - lo.getValue().yaw) * f;
+            refPitch = lo.getValue().pitch + (hi.getValue().pitch - lo.getValue().pitch) * f;
+            refRoll = lo.getValue().roll + (hi.getValue().roll - lo.getValue().roll) * f;
+        }
+
+        return new Rig(
+            principal.x, principal.y, principal.z,
+            LensCalibration.unwrapAngleNear(principal.yaw, refYaw),
+            LensCalibration.unwrapAngleNear(principal.pitch, refPitch),
+            LensCalibration.unwrapAngleNear(principal.roll, refRoll)
+        );
     }
 }

@@ -261,6 +261,39 @@ public final class RigMath
         return relative(newAnchor, compose(oldAnchor, oldLocal));
     }
 
+    /**
+     * Converts a world-space translation of an anchor into a character-local offset translation:
+     * returns a new local offset whose position is {@code offset.pos + frame^-1_rotation * worldDelta}
+     * and whose angles are unchanged. Consequently {@code compose(frame, result)} has the exact same
+     * orientation as {@code compose(frame, offset)} and its position equals
+     * {@code compose(frame, offset).pos + worldDelta}. Pure group identity at the given frame.
+     */
+    public static Rig translateLocalOffset(Rig offset, Rig frame, Vec3 worldDelta)
+    {
+        if (offset == null)
+        {
+            return null;
+        }
+
+        if (worldDelta == null || (worldDelta.x == 0D && worldDelta.y == 0D && worldDelta.z == 0D))
+        {
+            return offset;
+        }
+
+        if (frame == null)
+        {
+            return new Rig(offset.x + worldDelta.x, offset.y + worldDelta.y, offset.z + worldDelta.z,
+                offset.yaw, offset.pitch, offset.roll);
+        }
+
+        double[] bt = transpose(basis(frame.yaw, frame.pitch, frame.roll));
+        double lx = bt[0] * worldDelta.x + bt[1] * worldDelta.y + bt[2] * worldDelta.z;
+        double ly = bt[3] * worldDelta.x + bt[4] * worldDelta.y + bt[5] * worldDelta.z;
+        double lz = bt[6] * worldDelta.x + bt[7] * worldDelta.y + bt[8] * worldDelta.z;
+
+        return new Rig(offset.x + lx, offset.y + ly, offset.z + lz, offset.yaw, offset.pitch, offset.roll);
+    }
+
     /** Transforms a point from the pose's local frame into world space: {@code P + B * p}. */
     public static Vec3 point(Rig t, Vec3 p)
     {

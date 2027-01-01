@@ -64,9 +64,9 @@ public class UISegmentEditOverlay extends UIOverlayPanel
         body.relative(this.content).xy(8, 6).w(1F, -16).h(1F, -12);
         body.column(4).stretch().vertical().height(20);
 
-        /* Start tick (clip-relative). */
+        /* Start tick (clip-relative). Moving it keeps the switch continuous at the new time. */
         body.add(UI.label(MCKeys.SEG_START));
-        body.add(this.floatTrackpad(segment.start));
+        body.add(this.startTrackpad());
 
         /* Binding kind: fixed world pose or character frame. */
         body.add(UI.label(MCKeys.SEG_BINDING));
@@ -103,6 +103,7 @@ public class UISegmentEditOverlay extends UIOverlayPanel
 
         this.onClose((event) ->
         {
+            /* Never delete segments on close: keep sorted; changeStart already resolves collisions. */
             BaseValue.edit(clip, (c) -> clip.segments.sortByStart());
 
             if (this.onChanged != null)
@@ -110,6 +111,77 @@ public class UISegmentEditOverlay extends UIOverlayPanel
                 this.onChanged.run();
             }
         });
+    }
+
+    private UITrackpad startTrackpad()
+    {
+        UITrackpad trackpad = new UITrackpad((v) -> this.changeStart(v.floatValue()));
+
+        trackpad.limit(0D, 100000D);
+        trackpad.valueBinding(() -> trackpad.setValue(this.segment.start.get()));
+
+        return trackpad;
+    }
+
+    /**
+     * Moves the switch to a clamped new time and re-solves its offset so the world anchor stays
+     * continuous with the previous binding at the new switch tick (no unexplained jump).
+     */
+    private void changeStart(float requested)
+    {
+        float duration = this.clip.duration.get();
+        float newStart = Math.max(0F, Math.min(Math.max(0F, duration), requested));
+        float oldStart = this.segment.start.get();
+
+        if (newStart == oldStart)
+        {
+            return;
+        }
+
+        /* Resolve collision to the actual free start FIRST so the offset is solved at the exact time
+         * that gets written. Other segments' starts are never moved and no binding is deleted. */
+        float freeStart = this.clip.segments.findFreeStart(newStart, duration, this.segment);
+        float filmTime = this.clip.tick.get() + freeStart;
+        MovableCameraClip.FrameLookup frames = MovableCameraClip.curveFrames(this.film, filmTime);
+        Rig previousWorld = this.clip.bindingWorldBefore(this.segment, freeStart, frames);
+        Rig newOffset = null;
+
+        if (this.segment.mode.get() == MovableCameraClip.ANCHOR_ENTITY)
+        {
+            String id = this.segment.entity.get();
+
+            if (id != null && !id.isEmpty() && frames != null)
+            {
+                Rig frame = frames.frame(id, this.segment.followPitch.get());
+
+                if (frame != null)
+                {
+                    newOffset = com.movablecamera.core.RigMath.relative(frame, previousWorld);
+                }
+            }
+        }
+        else
+        {
+            newOffset = previousWorld;
+        }
+
+        final Rig offset = newOffset;
+        final float finalStart = freeStart;
+
+        BaseValue.edit(this.clip, (c) ->
+        {
+            float written = this.clip.segments.setStartClamped(this.segment, finalStart, duration);
+
+            if (offset != null && Math.abs(written - finalStart) < 1E-5F)
+            {
+                this.segment.setOffset(offset);
+            }
+        });
+
+        if (this.onChanged != null)
+        {
+            this.onChanged.run();
+        }
     }
 
     private void refreshLabels()

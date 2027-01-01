@@ -433,19 +433,10 @@ public final class PresetEntry
         }
     }
 
-    private void validatePayload()
+    /** Validates shape and structural item sanity via the single shared {@link PresetStructure} rules. */
+    public void validatePayload()
     {
-        if (this.kind == PresetKind.SCENE)
-        {
-            if (!this.payload.has("replays", BaseType.TYPE_LIST) || !this.payload.has("cameras", BaseType.TYPE_LIST))
-            {
-                throw new IllegalArgumentException("Scene preset is missing its replay or camera list.");
-            }
-        }
-        else if (!this.payload.has("camera", BaseType.TYPE_MAP))
-        {
-            throw new IllegalArgumentException("Camera preset is missing its camera layer.");
-        }
+        PresetStructure.validate(this.kind, this.payload);
     }
 
     public static List<String> parseTags(String raw)

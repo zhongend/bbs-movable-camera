@@ -123,6 +123,39 @@ public final class PresetDependencies
             return this.issues.isEmpty();
         }
 
+        /**
+         * Whether forcing past the report is safe. Structural data errors and broken slot bindings
+         * can crash apply or write wrong data, so only pure resource/link issues may be skipped.
+         */
+        /** True when structural data errors or broken slot bindings forbid forcing proceed (state C). */
+        public boolean hasBlockingIssues()
+        {
+            for (Issue issue : this.issues)
+            {
+                if (KIND_DATA.equals(issue.kind) || KIND_BINDING.equals(issue.kind))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /** State B: issues exist, but none of them are structural or binding errors. */
+        public boolean hasOnlyIgnorableIssues()
+        {
+            return !this.ok() && !this.hasBlockingIssues();
+        }
+
+        /**
+         * State A ({@link #ok()}) and state B ({@link #hasOnlyIgnorableIssues()}) both allow proceeding
+         * (state B still requires explicit user confirmation in the UI); only state C is blocked.
+         */
+        public boolean allowProceed()
+        {
+            return !this.hasBlockingIssues();
+        }
+
         /** Issues that carry a replaceable link (model / texture / resource / unknown form type). */
         public List<Issue> links()
         {
@@ -184,23 +217,20 @@ public final class PresetDependencies
 
         MapType payload = entry.payload;
 
+        if (!PresetStructure.isValidShape(entry.kind, payload))
+        {
+            report.add(new Issue(KIND_DATA, null, null, "Contradictory or invalid preset structure for kind "
+                + (entry.kind == null ? "null" : entry.kind.id) + ".", -1, -1, -1));
+
+            return report;
+        }
+
         if (entry.kind == PresetKind.CAMERA)
         {
-            if (!payload.has("camera", BaseType.TYPE_MAP))
-            {
-                report.add(new Issue(KIND_DATA, null, null, "Camera preset is missing its camera layer.", -1, -1, -1));
-            }
-
             return report;
         }
 
         /* Scene / character preset. */
-        if (!payload.has("replays", BaseType.TYPE_LIST) || !payload.has("cameras", BaseType.TYPE_LIST))
-        {
-            report.add(new Issue(KIND_DATA, null, null, "Scene preset is missing its character or camera list.", -1, -1, -1));
-
-            return report;
-        }
 
         ListType replays = payload.getList("replays");
         ListType cameras = payload.getList("cameras");

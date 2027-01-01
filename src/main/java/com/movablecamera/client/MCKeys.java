@@ -162,6 +162,7 @@ public final class MCKeys
     public static final IKey DEP_REPLACE_MODEL = k("deps.replace_model");
     public static final IKey DEP_BIND_SLOT = k("deps.bind_slot");
     public static final IKey DEP_PROCEED = k("deps.proceed");
+    public static final IKey DEP_CONTINUE_OK = k("deps.continue.ok");
     public static final IKey DEP_REBIND_TITLE = k("deps.rebind.title");
     public static final IKey DEP_REBIND_MESSAGE = k("deps.rebind.message");
     public static final IKey DEP_REBIND_MESSAGE_MODEL = k("deps.rebind.message_model");
@@ -326,6 +327,10 @@ public final class MCKeys
     public static final IKey PLACE_GROUND_BTN = k("place.ground.btn");
     public static final IKey PLACE_GROUND_TIP = k("place.ground.tip");
     public static final IKey PLACE_NO_WORLD = k("place.no.world");
+    public static final IKey PLACE_CONFLICT_RECORDING = k("place.conflict.recording");
+    public static final IKey PLACE_CONFLICT_EXPORT = k("place.conflict.export");
+    public static final IKey PLACE_CONFLICT_CONTROL = k("place.conflict.control");
+    public static final IKey PLACE_ENTER_FAILED = k("place.enter.failed");
     public static final IKey PLACE_PAUSE_PREVIEW = k("place.pause.preview");
     public static final IKey PLACE_PLAY_PREVIEW = k("place.play.preview");
     public static final IKey PLACE_RESET_BTN = k("place.reset.btn");
@@ -349,4 +354,41 @@ public final class MCKeys
     public static final IKey CFG_SNAP_COMMENT = k("config.placement.move_snap-comment");
     public static final IKey CFG_DEFCAT_LABEL = k("config.placement.default_category");
     public static final IKey CFG_DEFCAT_COMMENT = k("config.placement.default_category-comment");
+
+    /* v1.5.1: layer preset button, unified Gizmo and placement HUD */
+    public static final IKey BTN_IMPORT_PRESET = k("clip.button.import_preset");
+    public static final IKey BTN_IMPORT_PRESET_TOOLTIP = k("clip.button.import_preset.tooltip");
+    public static final IKey GIZMO_MODE_LABEL = k("clip.gizmo_mode");
+    public static final IKey GIZMO_MODE_MOVE = k("clip.gizmo_mode.move");
+    public static final IKey GIZMO_MODE_ROTATE = k("clip.gizmo_mode.rotate");
+    public static final IKey GIZMO_MODE_BOTH = k("clip.gizmo_mode.both");
+    public static final IKey GIZMO_DRAG_MOVE_FMT = k("gizmo.drag.move_fmt");
+    public static final IKey GIZMO_DRAG_ROT_FMT = k("gizmo.drag.rot_fmt");
+    public static final IKey GIZMO_DRAG_TANGENT_FMT = k("gizmo.drag.tangent_fmt");
+    public static final IKey GIZMO_LABEL_X = k("gizmo.label.x");
+    public static final IKey GIZMO_LABEL_Y = k("gizmo.label.y");
+    public static final IKey GIZMO_LABEL_Z = k("gizmo.label.z");
+    public static final IKey GIZMO_DRAG_BLOCKED = k("gizmo.drag.blocked");
+    public static final IKey CFG_GIZMO_SCALE_LABEL = k("config.placement.gizmo_scale");
+    public static final IKey CFG_GIZMO_SCALE_COMMENT = k("config.placement.gizmo_scale-comment");
+    public static final IKey CFG_GIZMO_LABELS_LABEL = k("config.placement.show_gizmo_labels");
+    public static final IKey CFG_GIZMO_LABELS_COMMENT = k("config.placement.show_gizmo_labels-comment");
+    public static final IKey CFG_GIZMO_DRAG_LABEL = k("config.placement.show_gizmo_drag_values");
+    public static final IKey CFG_GIZMO_DRAG_COMMENT = k("config.placement.show_gizmo_drag_values-comment");
+    public static final IKey PLACE_COLLAPSE_BTN = k("place.collapse.btn");
+    public static final IKey PLACE_PAGE_TIP = k("place.page.tip");
+    public static final IKey PLACE_CALIB_OPEN_FAILED = k("place.calib.open_failed");
+    public static final IKey PLACE_EXPAND_BTN = k("place.expand.btn");
+    public static final IKey PLACE_GROUND_NONE = k("place.ground.none");
+    public static final IKey BTN_FAVORITE = k("button.favorite");
+    public static final IKey BTN_UNFAVORITE = k("button.unfavorite");
+    public static final IKey MSG_FAVORITE_FAILED = k("msg.favorite.failed");
+    public static final IKey MSG_IMPORT_ARCHIVE_FAILED = k("msg.import.archive_failed");
+    public static final IKey DEP_SAVE_FAILED = k("deps.save.failed");
+    public static final IKey DEP_CANNOT_PROCEED = k("deps.cannot_proceed");
+    public static final IKey DEP_KIND_EMPTY = k("deps.kind.empty");
+    public static final IKey PLACE_CONFIRM_STALE = k("place.confirm.stale");
+    public static final IKey PRECHECK_CHARACTER_MOTION = k("precheck.character.motion");
+    public static final IKey PLACE_CONFIRM_SHORT = k("place.confirm.short");
+    public static final IKey PLACE_CANCEL_SHORT = k("place.cancel.short");
 }
