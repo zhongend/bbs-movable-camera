@@ -361,6 +361,7 @@
   "movablecamera.place.conflict.export": "Video export is in progress. Wait for it to finish before entering placement preview.",
   "movablecamera.place.conflict.control": "You are controlling an actor. Exit control mode before entering placement preview.",
   "movablecamera.place.enter.failed": "Could not enter placement preview (editor state restored): %s",
+  "movablecamera.place.dock.failed": "The right properties area could not mount or display the placement controls",
   "movablecamera.deps.continue.ok": "Continue",
   "movablecamera.clip.section.presets": "Layer Presets",
   "movablecamera.preset.search": "Search presets…",

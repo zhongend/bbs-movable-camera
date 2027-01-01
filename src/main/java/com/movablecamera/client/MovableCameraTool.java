@@ -84,7 +84,14 @@ public class MovableCameraTool extends FilmEditorTool
     @Override
     public void stopTool()
     {
-        PlacementStage.cancelCurrent(false);
+        /* BBS calls stopTool() as an interaction-ended callback (notably from UIFilmController.
+         * stopGizmoInteraction() on every unconsumed mouse release, and from setFlight(true)).
+         * It must only end in-progress drags — never cancel the whole placement session. */
+        if (PlacementStage.isActive())
+        {
+            PlacementStage.get().endDrags();
+        }
+
         this.gizmo.cancelDragRestore();
         this.gizmo.cancel();
     }

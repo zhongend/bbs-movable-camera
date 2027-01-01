@@ -22,7 +22,10 @@ import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
 import mchorse.bbs_mod.forms.entities.IEntity;
 import mchorse.bbs_mod.l10n.keys.IKey;
+import mchorse.bbs_mod.settings.values.ui.EditorLayoutNode;
+import mchorse.bbs_mod.settings.values.ui.ValueEditorLayout;
 import mchorse.bbs_mod.ui.dashboard.UIDashboard;
+import mchorse.bbs_mod.ui.framework.elements.IUIElement;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.UIScreen;
@@ -39,8 +42,10 @@ import org.joml.Vector3d;
 import org.joml.Vector3f;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Non-committal Cities: Skylines-style placement stage for loading a preset.
@@ -228,16 +233,149 @@ public final class PlacementStage
         this.fitViewInternal();
     }
 
+    private static final String DOCK_EDIT_AREA_ID = "editArea";
+    private String savedDockLayoutId;
+    private EditorLayoutNode savedDockLayoutRoot;
+    private Set<String> savedDockHiddenPanels;
+    private boolean dockLayoutTouched;
+
     private void installDockPanel()
     {
-        if (this.filmPanel == null || this.filmPanel.editArea == null)
+        if (this.filmPanel == null || this.filmPanel.editArea == null || this.filmPanel.dock == null)
         {
-            return;
+            throw new IllegalStateException(MCKeys.PLACE_DOCK_FAILED.get());
         }
+
+        /* Snapshot raw layout + hidden set (not dock.getLayoutRoot(), which already reconciles). */
+        ValueEditorLayout layouts = BBSSettings.editorLayoutSettings;
+        String editorLayoutId = this.filmPanel.isReplayEditorSelected() ? ValueEditorLayout.FILM_REPLAY : ValueEditorLayout.FILM_CAMERA;
+
+        this.savedDockLayoutId = layouts.isBound(editorLayoutId) ? editorLayoutId : ValueEditorLayout.FILM;
+        this.savedDockLayoutRoot = layouts.getLayout(this.savedDockLayoutId, EditorLayoutNode::defaultFilmLayout);
+        this.savedDockHiddenPanels = new HashSet<>(layouts.getHiddenPanels(this.savedDockLayoutId));
+        this.dockLayoutTouched = true;
+
+        this.activatePropertiesDock();
 
         this.dockPanel = new UIPlacementDockPanel(this.filmPanel);
         this.dockPanel.full(this.filmPanel.editArea);
         this.filmPanel.editArea.add(this.dockPanel);
+        this.dockPanel.setVisible(true);
+        this.dockPanel.setEnabled(true);
+
+        this.filmPanel.dock.setupFlex(true);
+        this.filmPanel.updateTabVisibility();
+        this.filmPanel.dock.resize();
+        this.filmPanel.editArea.resize();
+        this.dockPanel.resize();
+
+        if (this.dockPanel.getParent() != this.filmPanel.editArea
+            || !this.filmPanel.editArea.getChildren().contains(this.dockPanel)
+            || this.dockPanel.area.w <= 0 || this.dockPanel.area.h <= 0)
+        {
+            throw new IllegalStateException(MCKeys.PLACE_DOCK_FAILED.get());
+        }
+    }
+
+    /** Makes sure editArea is present, unhidden and its stack's active tab, without pushing layout undo. */
+    private void activatePropertiesDock()
+    {
+        if (this.savedDockLayoutId == null || this.filmPanel == null || this.filmPanel.dock == null)
+        {
+            return;
+        }
+
+        ValueEditorLayout layouts = BBSSettings.editorLayoutSettings;
+        Set<String> unhidden = new HashSet<>(layouts.getHiddenPanels(this.savedDockLayoutId));
+        unhidden.remove(DOCK_EDIT_AREA_ID);
+        layouts.setHiddenPanels(this.savedDockLayoutId, unhidden);
+
+        EditorLayoutNode current = layouts.getLayout(this.savedDockLayoutId, EditorLayoutNode::defaultFilmLayout);
+        Set<String> ids = new HashSet<>();
+        EditorLayoutNode.collectPanelIds(current, ids);
+
+        EditorLayoutNode next = ids.contains(DOCK_EDIT_AREA_ID)
+            ? current
+            : EditorLayoutNode.copyWithInsertSplitAtRoot(current, DOCK_EDIT_AREA_ID, EditorLayoutNode.EDGE_RIGHT, 0.25F);
+        next = EditorLayoutNode.copyWithStackActivePanel(next, DOCK_EDIT_AREA_ID, DOCK_EDIT_AREA_ID);
+
+        layouts.setLayout(this.savedDockLayoutId, next);
+        this.filmPanel.dock.setupFlex(true);
+        this.filmPanel.dock.refreshVisibility();
+    }
+
+    /** Restores exact pre-preview layout root, hidden panels and properties panel visibility (idempotent). */
+    private void restorePropertiesDock()
+    {
+        if (!this.dockLayoutTouched || this.filmPanel == null || this.filmPanel.dock == null || this.savedDockLayoutId == null)
+        {
+            return;
+        }
+
+        this.dockLayoutTouched = false;
+
+        try
+        {
+            ValueEditorLayout layouts = BBSSettings.editorLayoutSettings;
+            layouts.setLayout(this.savedDockLayoutId, this.savedDockLayoutRoot);
+            layouts.setHiddenPanels(this.savedDockLayoutId, new HashSet<>(this.savedDockHiddenPanels));
+            this.filmPanel.dock.setupFlex(true);
+            layouts.setHiddenPanels(this.savedDockLayoutId, new HashSet<>(this.savedDockHiddenPanels));
+            this.filmPanel.updateTabVisibility();
+            this.filmPanel.dock.resize();
+        }
+        catch (RuntimeException e)
+        {
+            MovableCameraClientAddon.LOGGER.warn("Could not restore film dock layout after placement", e);
+        }
+
+        this.savedDockLayoutId = null;
+        this.savedDockLayoutRoot = null;
+        this.savedDockHiddenPanels = null;
+    }
+
+    /** Cheap per-frame guard: keeps our dock panel on top inside editArea and editArea active/visible. */
+    private void ensureDockPanelAccessible()
+    {
+        if (this.closed || this.dockPanel == null || this.filmPanel == null || this.filmPanel.editArea == null)
+        {
+            return;
+        }
+
+        UIElement area = this.filmPanel.editArea;
+        List<IUIElement> children = area.getChildren();
+        boolean topmost = !children.isEmpty() && children.get(children.size() - 1) == this.dockPanel;
+
+        if (this.dockPanel.getParent() != area)
+        {
+            area.add(this.dockPanel);
+            area.resize();
+        }
+        else if (!topmost)
+        {
+            this.dockPanel.removeFromParent();
+            area.add(this.dockPanel);
+        }
+
+        boolean active = this.filmPanel.dock == null || this.filmPanel.dock.isPanelActive(DOCK_EDIT_AREA_ID);
+
+        if (!active || !area.isVisible())
+        {
+            this.activatePropertiesDock();
+        }
+
+        if (!area.isVisible())
+        {
+            area.setVisible(true);
+        }
+        if (!this.dockPanel.isVisible())
+        {
+            this.dockPanel.setVisible(true);
+        }
+        if (!this.dockPanel.isEnabled())
+        {
+            this.dockPanel.setEnabled(true);
+        }
     }
 
     public void setCalibrateAfterConfirm(boolean value)
@@ -1188,11 +1326,13 @@ public final class PlacementStage
 
         if (this.dockPanel != null)
         {
-            this.dockPanel.setVisible(false);
             this.dockPanel.setEnabled(false);
+            this.dockPanel.setVisible(false);
             this.dockPanel.removeFromParent();
             this.dockPanel = null;
         }
+
+        this.restorePropertiesDock();
 
         if (current == this)
         {
@@ -1337,6 +1477,8 @@ public final class PlacementStage
             {
                 return;
             }
+
+            this.ensureDockPanelAccessible();
 
             long now = System.nanoTime();
             float dt = Math.min(0.1F, Math.max(0F, (now - this.lastFrameNanos) / 1E9F));

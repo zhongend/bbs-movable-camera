@@ -506,7 +506,6 @@ public class UIPresetLibrarySettingsView extends UIElement implements IUITreeEve
         {
             this.setStatus(MCKeys.BROWSE_NO_FILM.get(), MCKeys.NO_FILM_OPEN_IN_MANAGER_HINT.get(), 0xff7b7b);
             PresetUi.notify(context, true, MCKeys.BROWSE_NO_FILM.get());
-            goToFilmEditorPanel();
 
             return;
         }
@@ -558,18 +557,23 @@ public class UIPresetLibrarySettingsView extends UIElement implements IUITreeEve
     {
         UIContext context = this.getContext();
         UIDashboard dash = findOrOpenDashboard();
+
+        if (dash != null && dash.getPanel(UIFilmPanel.class) == null && !dash.isFullyBuilt())
+        {
+            dash.finishBuilding();
+        }
+
         UIFilmPanel filmPanel = dash == null ? null : dash.getPanel(UIFilmPanel.class);
 
         if (filmPanel == null || filmPanel.getData() == null)
         {
-            PresetUi.notify(context, true, MCKeys.BROWSE_NO_FILM.get());
+            String reason = MCKeys.BROWSE_NO_FILM.get();
+            this.setStatus(reason, MCKeys.NO_FILM_OPEN_IN_MANAGER_HINT.get(), 0xff7b7b);
+            PresetUi.notify(context != null ? context : filmPanel.getContext(), true, reason);
+            MovableCameraClientAddon.LOGGER.warn("Placement from settings library rejected: no film open in editor");
 
             return;
         }
-
-        /* Close every overlay of this preset flow (settings, large browser, dependency report) so
-         * nothing covers the bird's-eye preview or eats gizmo clicks; other overlays stay untouched. */
-        PresetUi.closePresetOverlays(context);
 
         if (dash.getPanels().panel != filmPanel)
         {
@@ -578,18 +582,31 @@ public class UIPresetLibrarySettingsView extends UIElement implements IUITreeEve
 
         try
         {
+            /* Start first and close preset-flow overlays only after the stage is actually running:
+             * nothing covers the bird's-eye preview on success, and on failure the settings page
+             * stays open with both its red status line and an error notification. */
             PlacementStage.start(filmPanel, entry, targetEntityId);
+            PresetUi.closePresetOverlays(context);
         }
         catch (Exception e)
         {
             MovableCameraClientAddon.LOGGER.error("Could not start placement stage: {}", e.toString(), e);
-            PresetUi.notify(context, true, e.getMessage() == null ? MCKeys.BROWSE_APPLY_FAILED.get() : e.getMessage());
+            String reason = e.getMessage() == null || e.getMessage().isEmpty()
+                ? MCKeys.BROWSE_APPLY_FAILED.get() : e.getMessage();
+
+            this.setStatus(reason, MCKeys.APPLY_ERROR_RECOVERY_HINT.get(), 0xff7b7b);
+            PresetUi.notify(context != null ? context : filmPanel.getContext(), true, reason);
         }
     }
 
     private static UIFilmPanel findFilmPanel()
     {
         UIDashboard dash = currentDashboardOrExisting();
+
+        if (dash != null && dash.getPanel(UIFilmPanel.class) == null && !dash.isFullyBuilt())
+        {
+            dash.finishBuilding();
+        }
 
         return dash == null ? null : dash.getPanel(UIFilmPanel.class);
     }

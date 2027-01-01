@@ -2,7 +2,7 @@
 
 一个 BBS Mod（Minecraft 1.20.1，BBS 2.7）插件：新增一种**可以整体移动、旋转的相机图层**，以及一套**插件自带的、跨存档可用的预设库（相机预设 / 角色镜头组 / 角色预设）**。组合预设是一个空间打包单位：角色与相机一起保存、一起预览、整体移动；确认放置后两者各自独立播放，角色运动不会带动相机。
 
-- 构建产物：`build/libs/bbs-movable-camera-1.6.0.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1；请删除旧的 1.5.1 / 1.5.0 / 1.4.x 版本 jar，避免两个版本同时加载）
+- 构建产物：`build/libs/bbs-movable-camera-1.6.1.jar`（丢进 `mods/` 即可，依赖 BBS 2.7-1.20.1；请删除旧的 1.6.0 / 1.5.x / 1.4.x 版本 jar，避免多个版本同时加载）
 - 参考源码：`../reference/bbs-fs`（master / 1.20.4）与 `../reference/bbs-fs-1.20.1`（编译对齐的 1.20.1 分支）
 - 仅使用 BBS 官方插件 API（`RegisterCameraClipsEvent`、`RegisterClipPanelsEvent`、`RegisterFilmToolsEvent`、`RegisterDashboardPanelsEvent`、`RegisterL10nEvent` 等），**没有修改 BBS 本身**。
 
@@ -27,7 +27,14 @@
 
 ---
 
-## v1.6.0：摄影师工作流修正（当前版本）
+## v1.6.1：右侧面板与放置预览紧急修复（当前版本）
+
+- **右侧属性面板恢复可用**：`UIMovableCameraClip` 不再重写 `registerPanels()`（BBS `UIClip` 构造函数第 213 行会提前调用它，导致子类字段尚未初始化而触发 NPE，被 `UIClipsPanel.pickClip` 吞掉后右侧按钮消失）；所有子类分组（锚点与角色参考、绑定切换、图层预设列表、保存预设、进入放置预览、完整预设库）统一在 `super()` 返回、字段初始化完成后由构造函数加入 `panels`，同时保留原版关键帧/加性/包络编辑。
+- **放置预览不再被鼠标松开自动取消**：`MovableCameraTool.stopTool()` 移除 `PlacementStage.cancelCurrent(false)`，只安全结束当前拖动（`endDrags()` 与锚点 Gizmo `cancelDragRestore()`/`cancel()`）。放置预览只由确认放置、取消按钮、Esc、关闭/离开编辑器、切换影片或世界、上下文失效和异常清理结束；右侧按钮与输入框照常接收鼠标事件（未强制吞掉全部释放事件）。
+- **右侧放置控制面板真实挂载与可访问**：进入放置时通过 BBS `UIDockLayout`/`EditorLayoutNode` 激活右侧 `editArea` 属性区并挂载同一个 `UIPlacementDockPanel`，退出后恢复原布局根、隐藏面板集合与原属性面板；面板使用 `BLOCK_INSIDE` 与 `UIScrollView`（高度不足可滚动），不再用 `BLOCK` 阻挡整个编辑器鼠标事件；即使设置进入时未选中任何相机图层也能正常放置。`UIPresetLibrarySettingsView.launchStage` 与 `UIPresetBrowserOverlay.applySelectedForce` 改为**先成功启动放置、再关闭设置/浏览器浮层**；启动失败时保留原设置/浏览器界面，并同时显示状态栏红字、错误通知与日志。
+- **无界面生产链回归测试**：新增 `./gradlew uiTest`（在无界面 JVM 测试专用类加载器中真实运行 `BBSMod.onInitialize`、官方注册事件、`UIClipsPanel.pickClip`、真实鼠标/键盘分发与 `PlacementStage` 放置/确认/取消链，11 项全过）和 `./gradlew jarContractTest`（对打包 JAR 做字节码契约检查），均已纳入 `check`（`gradlew build` 自动执行）。
+
+## v1.6.0：摄影师工作流修正（历史版本）
 
 - **相机与角色彻底解耦（固定锚点）**：预设只作为整体空间组合保存/导入/整体平移；确认放置后相机写入世界固定锚点 `FixedAnchor = Character(start) × Offset`，之后只执行相机自己的局部关键帧。角色如何移动、旋转、跳跃、改时间甚至删除，都不再改变相机轨迹。绑定切换段同样在导入时冻结为世界姿态；不再自动重绑角色，也不再自动改写用户相机曲线。
 - **旧预设兼容在副本上完成**：已有组合预设/未打包角色的旧版引用预设导入时只借用起点角色位姿并转为世界锚点；原始预设文件与源图层数据不被修改。已有影片中手动设置的角色跟随图层保持原样。

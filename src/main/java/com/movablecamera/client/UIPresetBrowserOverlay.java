@@ -830,18 +830,18 @@ public class UIPresetBrowserOverlay extends UIOverlayPanel
             Vec3 placement = new Vec3(this.placeX, this.placeY, this.placeZ);
             boolean autoPlay = !andCalibrate && this.autoPlay;
 
-            /* Close every overlay of our preset flow (browser + settings/dependency layers). */
-            PresetUi.closePresetOverlays(context);
-
             if (panel.dashboard != null && panel.dashboard.getPanels().panel != panel)
             {
                 panel.dashboard.setPanel(panel);
             }
 
+            /* Start before closing overlays: if launch fails, the browser remains visible with its status. */
             PlacementStage stage = PlacementStage.start(panel, entry, targetId, placement);
 
             stage.autoPlayOnConfirm = autoPlay;
             stage.setCalibrateAfterConfirm(andCalibrate);
+
+            PresetUi.closePresetOverlays(context);
         }
         catch (Exception e)
         {

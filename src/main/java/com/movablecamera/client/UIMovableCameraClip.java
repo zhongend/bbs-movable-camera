@@ -84,13 +84,11 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
     public UIMovableCameraClip(MovableCameraClip clip, IUIClipsDelegate editor)
     {
+        /* UIClip's constructor calls registerPanels() while subclass field initializers have NOT
+         * run yet (presetFilter / presetRowButtons / presetStore would still be null). So only stock
+         * panels are built during super(); addon sections that touch subclass fields are built here,
+         * after super() and after all field initializers have completed. */
         super(clip, editor);
-    }
-
-    @Override
-    protected void registerPanels()
-    {
-        super.registerPanels();
 
         this.anchorSection = this.buildAnchorSection();
         this.panels.add(this.anchorSection);
@@ -98,8 +96,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.switchesSection = this.buildSwitchesSection();
         this.panels.add(this.switchesSection);
 
-        UISection presetSection = this.buildPresetSection();
-        this.panels.add(presetSection);
+        this.panels.add(this.buildPresetSection());
+        this.panels.resize();
     }
 
     private UISection buildPresetSection()
@@ -344,6 +342,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
         }
         catch (Exception e)
         {
+            MovableCameraClientAddon.LOGGER.error("Could not start placement stage from layer panel for preset {}: {}", entry.id, e.toString(), e);
             this.notify(e.getMessage() == null ? MCKeys.BROWSE_APPLY_FAILED.get() : e.getMessage(), true);
         }
     }
@@ -399,7 +398,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
     private UISection buildAnchorSection()
     {
-        /* this.clip is assigned by UIClip's constructor before registerPanels() runs. */
+        /* this.clip is assigned by UIClip's constructor; this section is built after super() returns. */
         MovableCameraClip clip = (MovableCameraClip) this.clip;
 
         /* The mode switch is a change of reference frame, not a reset: onModeChanged converts the

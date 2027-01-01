@@ -7,21 +7,30 @@ import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.UIBaseMenu;
 import mchorse.bbs_mod.ui.framework.elements.UIElement;
+import mchorse.bbs_mod.ui.framework.elements.UIScrollView;
 import mchorse.bbs_mod.ui.framework.elements.buttons.UIButton;
 import mchorse.bbs_mod.ui.framework.elements.input.UITrackpad;
 import mchorse.bbs_mod.ui.framework.elements.utils.EventPropagation;
 import mchorse.bbs_mod.ui.framework.elements.utils.UILabel;
+import mchorse.bbs_mod.ui.utils.ScrollDirection;
 import mchorse.bbs_mod.ui.utils.UI;
+import mchorse.bbs_mod.ui.utils.UIConstants;
 
 /**
  * Right-dock placement panel shown while a preset placement session is active. It occupies the
- * film editor's properties dock (the same region as the clip properties panel) so placement is
- * reachable even when no camera layer is selected, including sessions started from the settings
- * preset library. Cancel restores whatever properties panel was there before.
+ * film editor's properties dock (editArea inside UIDockLayout) so placement is reachable even
+ * when no camera layer is selected, including sessions started from the settings preset library.
+ * Cancel/confirm teardown restores the layout and properties panel that were there before.
+ *
+ * <p>All controls live inside a vertical {@link UIScrollView} so a short properties dock still lets
+ * the user reach Confirm and Cancel. Mouse events only block propagation inside this panel's area
+ * ({@link EventPropagation#BLOCK_INSIDE}); keyboard propagation stays PASS so Esc/Enter still reach
+ * the film controller's placement tool hooks.</p>
  */
 public class UIPlacementDockPanel extends UIElement
 {
     private final UIFilmPanel filmPanel;
+    private final UIScrollView scroll;
     private final UILabel header;
     private final UILabel nameLabel;
     private final UILabel coordsLabel;
@@ -30,6 +39,7 @@ public class UIPlacementDockPanel extends UIElement
     private final UITrackpad padZ;
     private final UIButton playPause;
     private final UIButton confirm;
+    private final UIButton cancel;
     private boolean syncing;
     private Vec3 lastPlacement = new Vec3(0D, 0D, 0D);
 
@@ -38,54 +48,53 @@ public class UIPlacementDockPanel extends UIElement
         this.filmPanel = filmPanel;
 
         this.culled = false;
-        this.mouseEventPropagataion(EventPropagation.BLOCK);
+        this.mouseEventPropagataion(EventPropagation.BLOCK_INSIDE);
+
+        this.scroll = new UIScrollView(ScrollDirection.VERTICAL);
+        this.scroll.full(this).column(UIConstants.MARGIN).scroll().vertical().stretch().padding(UIConstants.SCROLL_PADDING);
 
         this.header = UI.label(PresetUi.key(MCKeys.DOCK_PLACEMENT_TITLE.get()), 16, 0x8fd3ff).labelAnchor(0F, 0.5F);
-        this.header.relative(this).x(10).y(8).w(1F, -20).h(18);
+        this.header.h(20);
         this.nameLabel = UI.label(IKey.EMPTY, 14, 0xe6eef5).labelAnchor(0F, 0.5F);
-        this.nameLabel.relative(this).x(10).y(30).w(1F, -20).h(16);
+        this.nameLabel.h(18);
 
         this.coordsLabel = UI.label(PresetUi.key(MCKeys.PLACE_XYZ_LABEL.get()), 13, 0xb8c8d4).labelAnchor(0F, 0.5F);
-        this.coordsLabel.relative(this).x(10).y(56).w(1F, -20).h(14);
+        this.coordsLabel.h(16);
 
         this.padX = this.trackpad("X", 0);
         this.padY = this.trackpad("Y", 1);
         this.padZ = this.trackpad("Z", 2);
-
         UIElement xyz = UI.row(4, 0, 20, this.padX, this.padY, this.padZ);
-        xyz.relative(this).x(10).y(76).w(1F, -20).h(20);
 
         UIButton fromPlayer = new UIButton(MCKeys.BROWSE_PLACE_PLAYER, (b) -> this.withStage(PlacementStage::placeFromPlayer));
         UIButton ahead = new UIButton(MCKeys.BROWSE_PLACE_AHEAD, (b) -> this.withStage(PlacementStage::placeAheadOfView));
         UIElement quickRow = UI.row(4, 0, 20, fromPlayer, ahead);
-        quickRow.relative(this).x(10).y(102).w(1F, -20).h(20);
 
         UIButton ground = new UIButton(MCKeys.PLACE_GROUND_BTN, (b) -> this.withStage(PlacementStage::snapPlacementToGround));
         UIButton reset = new UIButton(MCKeys.PLACE_RESET_BTN, (b) -> this.withStage(PlacementStage::resetPlacement));
         UIElement groundRow = UI.row(4, 0, 20, ground, reset);
-        groundRow.relative(this).x(10).y(128).w(1F, -20).h(20);
 
         this.playPause = new UIButton(MCKeys.PLACE_PAUSE_PREVIEW, (b) -> this.withStage((s) -> s.previewPlaying = !s.previewPlaying));
         UIButton center = new UIButton(MCKeys.PLACE_CENTER_VIEW_BTN, (b) -> this.withStage(PlacementStage::centerViewOnGroup));
         UIElement viewRow = UI.row(4, 0, 20, this.playPause, center);
-        viewRow.relative(this).x(10).y(154).w(1F, -20).h(20);
 
         this.confirm = new UIButton(MCKeys.PLACE_CONFIRM_BTN, (b) -> this.withStage((s) -> s.confirm(false)));
         this.confirm.color(0x2f7d4f, 0x3c9963);
-        this.confirm.relative(this).x(10).y(190).w(1F, -20).h(24);
+        this.confirm.h(24);
 
-        UIButton cancel = new UIButton(MCKeys.PLACE_CANCEL_BTN, (b) -> PlacementStage.cancelCurrent(true));
-        cancel.color(0x6e2d2d, 0x8a3a3a);
-        cancel.relative(this).x(10).y(218).w(1F, -20).h(24);
+        this.cancel = new UIButton(MCKeys.PLACE_CANCEL_BTN, (b) -> PlacementStage.cancelCurrent(true));
+        this.cancel.color(0x6e2d2d, 0x8a3a3a);
+        this.cancel.h(24);
 
         UILabel hint = UI.label(IKey.constant(MCKeys.DOCK_PLACEMENT_HINT.get()), 12, 0x9fb0bd).labelAnchor(0F, 0.5F);
-        hint.relative(this).x(10).y(250).w(1F, -20).h(30);
+        hint.h(18);
 
-        this.add(this.header, this.nameLabel, this.coordsLabel, xyz, quickRow, groundRow, viewRow, this.confirm, cancel, hint);
-        /* Visible stays true so the parent keeps calling render() while inactive (it draws
-         * nothing and stays disabled, so it never intercepts the normal properties panel). */
+        this.scroll.add(this.header, this.nameLabel, this.coordsLabel, xyz, quickRow, groundRow, viewRow,
+            this.confirm, this.cancel, hint);
+        this.add(this.scroll);
+
         this.setVisible(true);
-        this.setEnabled(false);
+        this.setEnabled(true);
     }
 
     private UITrackpad trackpad(String label, int axis)
@@ -133,19 +142,39 @@ public class UIPlacementDockPanel extends UIElement
         return stage.filmPanel == this.filmPanel ? stage : null;
     }
 
+    UIButton confirmButton()
+    {
+        return this.confirm;
+    }
+
+    UIButton cancelButton()
+    {
+        return this.cancel;
+    }
+
+    UIButton playPauseButton()
+    {
+        return this.playPause;
+    }
+
+    UIScrollView scrollView()
+    {
+        return this.scroll;
+    }
+
     @Override
     public void render(UIContext context)
     {
         PlacementStage stage = this.activeStage();
-        boolean active = stage != null;
 
-        this.setVisible(true);
-        this.setEnabled(active);
-
-        if (!active)
+        if (stage == null)
         {
+            this.setEnabled(false);
+
             return;
         }
+
+        this.setEnabled(true);
 
         /* Opaque backing so the clip properties underneath never show through. */
         context.batcher.box(this.area.x, this.area.y, this.area.ex(), this.area.ey(), 0xF0141B24);
