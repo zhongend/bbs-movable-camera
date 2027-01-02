@@ -5,11 +5,14 @@ import mchorse.bbs_mod.data.migration.SaveVersion;
 import mchorse.bbs_mod.data.types.ListType;
 import mchorse.bbs_mod.data.types.MapType;
 import mchorse.bbs_mod.utils.manager.storage.CompressedDataStorage;
+import mchorse.bbs_mod.ui.framework.elements.overlay.UIOverlay;
+import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /** Disposable files and real BBS storage, with no login, GL, or game process. */
 public final class FilmTransitionTest
@@ -28,6 +31,7 @@ public final class FilmTransitionTest
                 && !ExportFrames.required(0, -distance - 1, distance, true), "outside ticket square " + distance);
         }
         roundTripRoute();
+        entryPicker();
         var selected = new java.util.ArrayList<String>();
         var preloads = new java.util.ArrayList<String>();
         var picker = new UIWorldSwitchClip.WorldList(selected::addAll, preloads::add);
@@ -92,6 +96,91 @@ public final class FilmTransitionTest
             Files.deleteIfExists(file);
             Files.deleteIfExists(root);
         }
+    }
+
+    private static void entryPicker()
+    {
+        var target = source("other", "A", 12);
+        var shot = new mchorse.bbs_mod.camera.clips.overwrite.IdleClip();
+        shot.layer.set(3);
+        shot.duration.set(100);
+        shot.title.set("远景");
+        shot.enabled.set(false);
+        target.camera.addClip(shot);
+        target.markers.addMarker(63).title.set("换景");
+        var actor = target.replays.addReplay();
+        actor.label.set("夏");
+        actor.keyframes.x.insert(15F, 1D);
+        actor.keyframes.x.insert(150F, 2D);
+        var action = new mchorse.bbs_mod.actions.types.SwipeActionClip();
+        action.tick.set(17);
+        actor.actions.addClip(action);
+        var before = target.toData();
+        var film = FilmTimeline.read(before.asMap());
+        check(film.duration() == target.camera.calculateDuration() && film.tracks().size() == 4, "saved camera and actor tracks");
+        var layer = film.tracks().get(0);
+        var block = layer.blocks().get(0);
+        check(layer.layer() == 3 && block.title().equals("远景") && !block.enabled() && block.end() == 100,
+            "sparse camera layers ordered like BBS, with authored title and disabled state");
+        check(film.tracks().get(1).blocks().get(0).type().equals("movablecamera:world_switch")
+            && film.markers().get(0).title().equals("换景") && film.stops().higher(20) == 63, "cue and marker");
+        var actorRow = film.tracks().get(2);
+        check(actorRow.actor().contains("夏") && actorRow.blocks().get(0).start() == 15
+            && actorRow.blocks().get(0).end() == 100 && film.tracks().get(3).blocks().get(0).start() == 17,
+            "actor keyframe extent and actions clipped to the camera end");
+        var panel = HeadlessBbsEnvironment.filmPanel();
+        var ctx = panel.dashboard.context;
+        int original = panel.getCursor();
+        var edits = new java.util.ArrayList<Integer>();
+        var pending = new CompletableFuture<FilmTimeline>();
+        var picker = new UIEntryPoint("City_B", "other", pending, 25, edits::add);
+        UIOverlay.addOverlay(ctx, picker, 510, 240);
+        picker.resolve();
+        picker.confirm();
+        check(edits.isEmpty() && picker.hasParent(), "cannot commit until loaded");
+        pending.complete(film);
+        picker.resolve();
+        picker.tracks.area.set(0, 0, 507, 110); // graph x=102..502
+        int rulerX = picker.tracks.area.x + 150;
+        ctx.setMouse(rulerX, picker.tracks.area.y + 4, 0);
+        check(picker.tracks.subMouseClicked(ctx), "click the ruler");
+        ctx.setMouse(rulerX + 160, picker.tracks.area.my(), 0);
+        check(picker.tracks.subMouseReleased(ctx) && edits.isEmpty(), "drag across rows is provisional");
+        ctx.setKeyEvent(GLFW.GLFW_KEY_RIGHT, 0, GLFW.GLFW_PRESS);
+        check(picker.subKeyPressed(ctx), "step one tick");
+        ctx.setKeyEvent(GLFW.GLFW_KEY_ENTER, 0, GLFW.GLFW_PRESS);
+        check(picker.subKeyPressed(ctx) && edits.equals(List.of(53)) && !picker.hasParent(), "Enter commits exactly once");
+        picker.confirm();
+        check(edits.size() == 1 && panel.getCursor() == original && before.equals(target.toData()), "no source seek or target mutation");
+        for (boolean cancel : new boolean[]{true, false})
+        {
+            var again = new UIEntryPoint("City_B", "other", pending, 25, edits::add);
+            UIOverlay.addOverlay(ctx, again, 510, 240);
+            again.resolve();
+            again.tracks.area.set(0, 0, 507, 110);
+            ctx.setMouse(130, 36, 0);
+            again.tracks.subMouseClicked(ctx);
+            ctx.setMouse(900, 60, 0);
+            again.tracks.subMouseReleased(ctx);
+            if (cancel)
+            {
+                ctx.setKeyEvent(GLFW.GLFW_KEY_ESCAPE, 0, GLFW.GLFW_PRESS);
+                again.subKeyPressed(ctx);
+                check(edits.size() == 1 && !again.hasParent(), "escape discards drag");
+            }
+            else again.confirm();
+        }
+        check(edits.equals(List.of(53, 99)), "right edge stops at last legal tick");
+        var late = new CompletableFuture<FilmTimeline>();
+        var cancelled = new UIEntryPoint("X", "late", late, 7, edits::add);
+        UIOverlay.addOverlay(ctx, cancelled, 510, 240);
+        cancelled.close();
+        late.complete(film);
+        cancelled.resolve();
+        cancelled.confirm();
+        check(edits.size() == 2 && late.isCancelled(), "discard late loads");
+        ctx.setKeyEvent(GLFW.GLFW_KEY_ESCAPE, 0, GLFW.GLFW_RELEASE);
+        System.out.println("Target timeline: real camera layers, actor actions, markers, drag, step, confirm and Esc passed.");
     }
 
     private static mchorse.bbs_mod.film.Film source(String id, String destination, int... at)

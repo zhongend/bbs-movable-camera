@@ -143,14 +143,26 @@ final class MovieExportTest
         var initial = ExportShot.of(0, 60, 60, 0, null, instant);
         expect(initial.frames() == 1 && initial.total() == 0, "no phantom frames on a leading freeze at 60 fps");
         var first = ExportShot.of(0, 6, 20, 4, null, black);
+        expect(first.reveal() == 0, "first shot has no reveal");
         var second = ExportShot.of(51, 100, 20, 59, black, freeze);
         var third = ExportShot.of(13, 21, 20, 21, freeze, null);
         expect(first.frames() == 6 && first.total() == 10 && first.cut() == 8, "pad a short fade tail");
         expect(second.tick(2, 20) == 53 && second.total() == 10, "nonzero destination");
         expect(third.total() == 8, "final shot length");
+        var overlap = ExportShot.of(0, 2, 24, 1, black, black);
+        expect(overlap.fadeAt() == 2 && overlap.cut() == 6 && overlap.reveal() == 2 && overlap.total() == 9,
+            "incoming image reaches full frame before outgoing fade");
+        var timeline = new ExportShot.Timeline(0);
+        int aggregate = 0;
+        for (int i = 0; i < 180; i++) aggregate += timeline.plan(0, 1, 24, 1, null, null).total();
+        expect(aggregate == 216, "fractional frame remainder accumulates across repeated cuts");
+        var supersampled = new ExportShot.Timeline(2);
+        int blurTotal = 0;
+        for (int i = 0; i < 180; i++) blurTotal += supersampled.plan(0, 1, 96, 1, null, null).total();
+        expect(blurTotal == 864 && blurTotal % 4 == 0, "motion-blur samples stay grouped at final frame rate");
         var white = new TransitionPlan("B", "b", 1, true, 1, 100, 0, 100, true);
         var pixels = new byte[]{5, 7, 9};
-        ExportShot.of(0, 5, 20, 1, null, white).compose(pixels, null, 2, 20);
+        ExportShot.of(0, 5, 20, 1, null, white).compose(pixels, null, 2);
         expect((pixels[0] & 255) == 255 && (pixels[2] & 255) == 255, "white flash");
         expect(MovieAudio.samples(24, 24) == 48000 && MovieAudio.samples(10, 20) == 24000, "sample clock");
         System.out.println("Movie scheduling and terrain checks passed: " + checks);
@@ -177,13 +189,13 @@ final class MovieExportTest
                 }
             }
             send(writer, first, 2);
-            writer.audio.append(pcm, first.frames(), first.total());
+            writer.audio.append(pcm, first);
             Thread.sleep(150);
             send(writer, second, 0);
-            writer.audio.append(null, second.frames(), second.total());
+            writer.audio.append(null, second);
             Thread.sleep(300);
             send(writer, third, 1);
-            writer.audio.append(pcm, third.frames(), third.total());
+            writer.audio.append(pcm, third);
             writer.finish();
             Path path = writer.result.get(30, TimeUnit.SECONDS);
             expect(Files.readString(existing).equals("untouched") && !existing.equals(path), "unique output");
@@ -213,18 +225,20 @@ final class MovieExportTest
         catch (ExecutionException error) { expect(error.getCause() instanceof IOException, "missing encoder reported"); }
         expect(!Files.exists(folder.resolve("BadEncoder.mp4")), "no output from a failed encoder");
 
+        String blurArgs = "-f rawvideo -pix_fmt bgr24 -s %WIDTH%x%HEIGHT% -r %FPS% -i - -vf %FILTERS% -c:v libx264 -preset ultrafast -pix_fmt yuv420p %NAME%.mp4";
         var fast = new MovieWriter(folder, "Short", new MovieWriter.Format(
-            format.encoder(), format.arguments(), format.mux(), 24, 16, 60, 0));
+            format.encoder(), blurArgs, format.mux(), 24, 16, 60, 2));
         try
         {
             send(fast, initial, 2);
-            var shortShot = ExportShot.of(0, 1, 60, 1, instant, null);
+            var shortShot = new ExportShot.Timeline(2).plan(0, 1, 240, 1, instant, null);
             send(fast, shortShot, 1);
             fast.finish();
             Path path = fast.result.get(30, TimeUnit.SECONDS);
             byte[] data = decode("ffmpeg", "-v", "error", "-i", path.toString(), "-an",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-");
-            expect(data.length == 24 * 16 * 3 * 3 && (data[0] & 255) > 220, "one tick after a zero-time freeze");
+            expect(data.length == 24 * 16 * 3 * 3 && (data[0] & 255) > 200,
+                "motion-blur export preserves three output frames and freezes the previous red shot");
         }
         finally { fast.cancel(); }
         for (int retry = 0; retry < 8; retry++)

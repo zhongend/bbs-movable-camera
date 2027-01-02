@@ -80,6 +80,9 @@ final class MovieWriter
         args.add(format.encoder);
         args.add("-nostdin");
         String filters = "vflip" + ",tblend=all_mode=average,framestep=2".repeat(format.blur);
+        // tblend timestamps each group at its last sample. Rebase before CFR
+        // encoding or FFmpeg may duplicate the first group and shift the audio.
+        if (format.blur > 0) filters += ",setpts=PTS-STARTPTS";
         for (var token : tokens)
         {
             args.add(token.replace("%WIDTH%", "" + format.width).replace("%HEIGHT%", "" + format.height)
@@ -109,17 +112,25 @@ final class MovieWriter
         if (last && shot.outgoing() != null && shot.outgoing().effect() == WorldSwitchClip.FREEZE)
         {
             // Freeze the last clean image, including at a zero-length leading cut.
-            shot.compose(pixels, frozen, sample.index, format.fps);
+            shot.compose(pixels, frozen, sample.index);
             frozen = pixels.clone();
             for (int i = sample.index; i < end; i++) { check(); pipe.write(frozen); written++; progress++; }
             return;
         }
-        byte[] base = end > sample.index + 1 ? pixels.clone() : null;
+        // A long solid hold can reuse the composed frame directly. Re-blend
+        // only the tail of a fade that extends past the source footage.
+        int changingUntil = Math.min(shot.cut(), end);
+        byte[] base = changingUntil > sample.index + 1 ? pixels.clone() : null;
         for (int i = sample.index; i < end; i++)
         {
             check();
-            if (i > sample.index) System.arraycopy(base, 0, pixels, 0, pixels.length);
-            shot.compose(pixels, frozen, i, format.fps);
+            if (i < changingUntil)
+            {
+                if (i > sample.index) System.arraycopy(base, 0, pixels, 0, pixels.length);
+                shot.compose(pixels, frozen, i);
+            }
+            else if (i == shot.cut() && shot.fadeAt() == shot.cut())
+                shot.compose(pixels, frozen, i); // direct cut to a solid hold
             pipe.write(pixels);
             written++;
             progress++;

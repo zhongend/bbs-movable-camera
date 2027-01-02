@@ -55,7 +55,7 @@ public final class CrossFilmExport
     private final int width, height, fps, radius;
     private final boolean audio, sounds;
     private final long timeout;
-    private final ExportShot.Route route = new ExportShot.Route();
+    private final ExportShot.Route route;
     private final ByteBuffer readback;
     private final ExportFrames proof;
     private final MinecraftSoundCapture capture = new MinecraftSoundCapture();
@@ -195,6 +195,7 @@ public final class CrossFilmExport
             origin.getId(), width, height, fps, origin.camera.calculateDuration());
         var format = new MovieWriter.Format(FFMpegUtils.getFFMPEG(), BBSSettings.videoArguments.get(),
             BBSSettings.videoArgumentsMux.get(), width, height, fps, BBSRendering.getMotionBlur());
+        route = new ExportShot.Route(format.blur());
         writer = new MovieWriter(BBSRendering.getVideoFolder().toPath(), name, format);
     }
 
@@ -554,7 +555,7 @@ public final class CrossFilmExport
         boolean done = MinecraftSoundMixer.mixToFile(mix.toFile(), sounds ? capture.getSounds() : List.of(),
             sounds ? capture.getFrames() : List.of(), wave, 48000, fps, shot.frames());
         if (!done && wave != null) throw new IOException("Could not mix BBS audio");
-        writer.audio.append(done ? mix : null, shot.frames(), shot.total());
+        writer.audio.append(done ? mix : null, shot);
     }
 
     private void detach()

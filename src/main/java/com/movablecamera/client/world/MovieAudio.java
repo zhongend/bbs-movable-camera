@@ -18,12 +18,16 @@ final class MovieAudio
 
     static long samples(long frames, int fps) { return Math.round(frames * 48000D / fps); }
 
-    void append(Path mix, int actual, int total) throws IOException
+    void append(Path mix, ExportShot shot) throws IOException
     {
+        int total = shot.total();
         long end = samples(frames + total, fps);
         if (end > (Integer.MAX_VALUE - 44) / 4) throw new IOException("Export exceeds BBS WAV size limit");
         long start = samples(frames, fps);
-        long bytes = 4 * (samples(frames + Math.min(actual, total), fps) - start);
+        // A reference image for an immediate freeze is not a frame of sound.
+        long length = samples(frames + Math.min(shot.frames(), shot.cut()), fps) - start;
+        length = Math.min(length, (shot.end() - shot.start()) * 2400L);
+        long bytes = 4 * length;
         try (var out = new RandomAccessFile(file.toFile(), "rw"))
         {
             out.seek(44 + 4 * start);
@@ -34,10 +38,13 @@ final class MovieAudio
                     // Only accepts 48 kHz stereo PCM produced by MinecraftSoundMixer.
                     in.skipNBytes(44);
                     byte[] buf = new byte[65536];
+                    long fadeIn = samples(frames + shot.reveal(), fps) - start;
+                    long fadeOut = length - (samples(frames + shot.fadeAt(), fps) - start);
                     while (bytes > 0)
                     {
-                        int n = in.read(buf, 0, (int) Math.min(bytes, buf.length));
-                        if (n < 0) break;
+                        int n = in.readNBytes(buf, 0, (int) Math.min(bytes, buf.length));
+                        if (n == 0 || n % 4 != 0) throw new EOFException("Incomplete BBS stereo mix");
+                        envelope(buf, n, length - bytes / 4, length, shot, fadeIn, fadeOut);
                         out.write(buf, 0, n);
                         bytes -= n;
                     }
@@ -55,6 +62,35 @@ final class MovieAudio
             }
         }
         frames += total;
+    }
+
+    /** Apply the picture's easing to both channels. Even an instantaneous cut
+     * gets a 3 ms ramp to remove the discontinuity between unrelated waveforms. */
+    private static void envelope(byte[] data, int bytes, long at, long length, ExportShot shot,
+                                 long fadeIn, long fadeOut)
+    {
+        long left = shot.incoming() == null ? 0 : Math.min(length, Math.max(144, fadeIn));
+        long right = shot.outgoing() == null ? 0 : Math.min(length, Math.max(144, fadeOut));
+        if (at >= left && at + bytes / 4 <= length - right) return;
+        for (int i = 0; i < bytes; i += 4, at++)
+        {
+            float gain = 1;
+            if (at < left) gain = ramp(at, left, shot.incoming().smooth());
+            if (at >= length - right) gain *= ramp(length - at - 1, right, shot.outgoing().smooth());
+            if (gain == 1) continue;
+            for (int j = i; j < i + 4; j += 2)
+            {
+                int value = Math.round(((data[j] & 255) | data[j + 1] << 8) * gain);
+                data[j] = (byte) value;
+                data[j + 1] = (byte) (value >> 8);
+            }
+        }
+    }
+
+    private static float ramp(long sample, long length, boolean smooth)
+    {
+        float t = sample / (float) Math.max(1, length - 1);
+        return smooth ? t * t * (3F - 2F * t) : t;
     }
 
     boolean finish(long expected) throws IOException

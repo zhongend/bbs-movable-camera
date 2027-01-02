@@ -122,14 +122,24 @@ final class FilmCatalog
     /** Preflight the camera timeline without instantiating any replay entities or a second manager. */
     static boolean contains(MapType data, int start)
     {
-        if (start < 0) return false;
+        return start >= 0 && start < duration(data);
+    }
+
+    /** Same exclusive camera end for the picker, handoff and export preflight. */
+    static int duration(MapType data)
+    {
+        int end = 0;
         for (var item : data.getList("camera"))
         {
             if (!item.isMap()) continue;
-            var clip = item.asMap();
-            int at = clip.getInt("tick"), duration = clip.getInt("duration", 1);
-            if (duration > 0 && at >= 0 && (long) at + duration > start) return true;
+            end = Math.max(end, clipEnd(item.asMap()));
         }
-        return false;
+        return end;
+    }
+
+    static int clipEnd(MapType clip)
+    {
+        int at = clip.getInt("tick"), duration = clip.getInt("duration", 1);
+        return at < 0 || duration <= 0 || duration > Integer.MAX_VALUE - at ? 0 : at + duration;
     }
 }

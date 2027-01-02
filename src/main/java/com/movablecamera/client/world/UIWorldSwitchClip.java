@@ -28,12 +28,12 @@ import static com.movablecamera.client.world.WorldSwitchScreen.text;
 
 public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
 {
-    private final UIButton world, film, jump;
+    private final UIButton world, film, jump, pick;
     private String scanned;
     private CompletableFuture<List<String>> scan;
     private List<String> names = List.of();
     private String issue;
-    private static IKey key(String id) { return IKey.constant(text(id).getString()); }
+    static IKey key(String id) { return IKey.constant(text(id).getString()); }
 
     public static List<UIElement> settings()
     {
@@ -79,6 +79,7 @@ public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
         super(clip, editor);
         world = new UIButton(key("choose_world"), b -> chooseWorld());
         film = new UIButton(key("choose_film"), b -> chooseFilm());
+        pick = new UIButton(key("pick_start"), b -> chooseStart()).color(0x315978, 0x41779e);
         jump = new UIButton(key("edit_target"), b ->
         {
             if (editor instanceof UIClipsPanel panel)
@@ -113,7 +114,7 @@ public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
         UIButton time = new UIButton(IKey.EMPTY, null).background(false);
         bind(time, () -> time.label = IKey.constant(String.format(Locale.ROOT, "%.2f s", clip.start.get() / 20D)));
         panels.add(section(key("destination"), UI.row(world, preload.w(74)), UI.row(film, new UIButton(IKey.constant("↻"), b -> refresh()).w(24)),
-            status, UI.labelRow(key("start"), trackpad(clip.start)), time, toggle(key("autoplay"), clip.autoplay), jump));
+            status, pick, UI.labelRow(key("start"), trackpad(clip.start)), time, toggle(key("autoplay"), clip.autoplay), jump));
         panels.add(section(key("transition"), effect, UI.labelRow(key("fadeout"), trackpad(clip.out)),
             UI.labelRow(key("hold"), trackpad(clip.hold)), UI.labelRow(key("fadein"), trackpad(clip.in)),
             toggle(key("smooth"), clip.smooth), new UIButton(key("preview"), b -> FilmTransitionCoordinator.preview(clip))));
@@ -134,6 +135,7 @@ public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
         world.label = scanned.isEmpty() ? key("choose_world") : IKey.constant(scanned + "  ▾");
         film.label = clip.film.get().isEmpty() ? key("choose_film") : IKey.constant(clip.film.get() + "  ▾");
         film.setEnabled(scan == null && !names.isEmpty());
+        pick.setEnabled(scan == null && names.contains(clip.film.get()) && !FilmTransitionCoordinator.active());
         super.render(context);
     }
 
@@ -155,10 +157,40 @@ public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
         picker.addValues(names).setValue(clip.film.get()).callback(values ->
         {
             picker.close();
-            if (!values.isEmpty() && scanned.equals(clip.world.get()) && names.contains(values.get(0)))
-                BaseValue.edit(clip.film, v -> v.set(values.get(0)));
+            if (!values.isEmpty() && scanned.equals(clip.world.get()) && names.contains(values.get(0))
+                && !values.get(0).equals(clip.film.get()))
+                BaseValue.edit(clip, v -> { v.film.set(values.get(0)); v.start.set(0); });
         });
         UIOverlay.addOverlay(getContext(), picker, 354, 0.6F);
+    }
+
+    private void chooseStart()
+    {
+        var mc = MinecraftClient.getInstance();
+        var source = mc.getServer();
+        var menu = getContext().menu;
+        var origin = editor.getFilm();
+        String worldId = clip.world.get(), filmId = clip.film.get();
+        if (!WorldSwitcher.available(mc)) { getContext().notifyError(key("local")); return; }
+        if (!(editor instanceof UIClipsPanel clips) || clips.filmPanel.isRunning()
+            || FilmTransitionCoordinator.active() || FilmTransitionCoordinator.recording(clips.filmPanel))
+        { getContext().notifyError(key("busy")); return; }
+        var saves = mc.getLevelStorage().getSavesDirectory();
+        var loading = WorldSwitcher.task(Util.getIoWorkerExecutor(), () ->
+            FilmTimeline.read(FilmCatalog.read(FilmCatalog.root(saves, worldId), filmId)));
+        // The overlay owns the request. Closing it while the worker reads a large
+        // film cannot pop it back open, move the source playhead or commit an edit.
+        var picker = new UIEntryPoint(worldId, filmId, loading, clip.start.get(), tick ->
+        {
+            if (source != mc.getServer() || getContext() == null || getContext().menu != menu
+                || mchorse.bbs_mod.ui.framework.UIScreen.getCurrentMenu() != menu || editor.getFilm() != origin
+                || editor.getClip() != clip || !worldId.equals(clip.world.get()) || !filmId.equals(clip.film.get())
+                || clips.filmPanel.isRunning() || FilmTransitionCoordinator.active()
+                || FilmTransitionCoordinator.recording(clips.filmPanel)) return false;
+            if (tick != clip.start.get()) BaseValue.edit(clip.start, v -> v.set(tick));
+            return true;
+        });
+        UIOverlay.addOverlay(getContext(), picker, 0.88F, 0.76F);
     }
 
     private static String preloadLabel(WorldJob job)
@@ -273,7 +305,7 @@ public final class UIWorldSwitchClip extends UIClip<WorldSwitchClip>
                     picker.close();
                     if (values.isEmpty() || !worlds.containsKey(values.get(0)) || source != mc.getServer()) return;
                     if (!values.get(0).equals(clip.world.get()))
-                        BaseValue.edit(clip, v -> { v.world.set(values.get(0)); v.film.set(""); });
+                        BaseValue.edit(clip, v -> { v.world.set(values.get(0)); v.film.set(""); v.start.set(0); });
                     refresh();
                 });
                 UIOverlay.addOverlay(getContext(), picker, 400, 0.68F);

@@ -9,9 +9,48 @@ import java.util.Map;
 import java.util.Set;
 
 /** One half-open interval on a BBS camera timeline. Frame counts never use wall-clock time. */
-record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total,
+record ExportShot(int start, int end, int frames, int reveal, int fadeAt, int cut, int total,
                   TransitionPlan incoming, TransitionPlan outgoing)
 {
+    /** Quantize absolute boundaries once at the delivery frame rate. The render clock
+     * runs faster with motion blur, so each output frame owns a full group of samples
+     * from just one shot. Only the sub-second remainder affects the next rounding. */
+    static final class Timeline
+    {
+        private final int group;
+        private int offset;
+
+        Timeline(int blur) { group = 1 << blur; }
+
+        private int boundary(long ticks, int fps)
+        {
+            if (fps % group != 0) throw new IllegalArgumentException("Invalid motion blur rate");
+            int rate = fps / group;
+            return Math.multiplyExact(count(offset + ticks, rate) - count(offset, rate), group);
+        }
+
+        ExportShot plan(int start, int end, int fps, int cue, TransitionPlan incoming, TransitionPlan outgoing)
+        {
+            if (start < 0 || start >= end || outgoing != null && (cue < start || cue >= end))
+                throw new IllegalArgumentException("Invalid export range");
+            long fade = outgoing == null ? end - start : cue - start;
+            long cut = outgoing == null ? fade : fade + outgoing.out() / 50;
+            long total = outgoing == null ? cut : cut + outgoing.hold() / 50;
+            int limit = (int) Math.min(end, start + Math.max(1L, cut));
+            int cutFrame = boundary(cut, fps);
+            int fadeFrame = boundary(fade, fps);
+            // A short destination should become visible before fading out again.
+            int reveal = incoming == null ? 0 : Math.min(fadeFrame, boundary(incoming.in() / 50, fps));
+            // Never advance BBS past the end or into the hold. A zero-time freeze
+            // needs one reference image, but it must contribute no extra movie time.
+            int samples = Math.max(1, Math.min(cutFrame, count(limit - start, fps)));
+            var shot = new ExportShot(start, limit, samples, reveal, fadeFrame, cutFrame,
+                boundary(total, fps), incoming, outgoing);
+            offset = (int) ((offset + total) % 20);
+            return shot;
+        }
+    }
+
     /** A film can be revisited even at the same tick. Every jump must spend one
      * previously unused source cue. A fixed set of N cues therefore ends in at most
      * N + 1 shots. Never mark the BBS clip itself, or key by a reloaded Java object. */
@@ -19,7 +58,11 @@ record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total
     {
         private record Source(String folder, String film) {}
         private final Map<Source, Set<Integer>> used = new HashMap<>();
+        private final Timeline timeline;
         private int number;
+
+        Route() { this(0); }
+        Route(int blur) { timeline = new Timeline(blur); }
 
         int number() { return number; }
 
@@ -31,7 +74,7 @@ record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total
             var ticks = used.computeIfAbsent(new Source(folder, film.getId()), ignored -> new HashSet<>());
             var cue = next(film, start, end, incoming != null, ticks);
             int at = cue == null ? end : cue.tick.get();
-            var result = of(start, end, fps, at, incoming, cue == null ? null : TransitionPlan.from(cue, false));
+            var result = timeline.plan(start, end, fps, at, incoming, cue == null ? null : TransitionPlan.from(cue, false));
             if (cue != null) ticks.add(at);
             number++;
             return result;
@@ -68,18 +111,7 @@ record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total
 
     static ExportShot of(int start, int end, int fps, int cue, TransitionPlan incoming, TransitionPlan outgoing)
     {
-        if (start < 0 || start >= end || outgoing != null && (cue < start || cue >= end))
-            throw new IllegalArgumentException("Invalid export range");
-        long fade = outgoing == null ? end - start : cue - start;
-        long cut = outgoing == null ? fade : fade + outgoing.out() / 50;
-        long total = outgoing == null ? cut : cut + outgoing.hold() / 50;
-        // A freeze on the first tick needs one source sample even if the cut has zero length.
-        int limit = (int) Math.min(end, start + Math.max(1L, cut));
-        // An immediate cut has no outgoing duration. Capture one image for
-        // freeze only, even at >20 fps. It must never add time to the movie.
-        int samples = cut == 0 ? 1 : count(limit - start, fps);
-        return new ExportShot(start, limit, samples, count(fade, fps),
-            count(cut, fps), count(total, fps), incoming, outgoing);
+        return new Timeline(0).plan(start, end, fps, cue, incoming, outgoing);
     }
 
     int tick(int frame, int fps) { return start + (int) (frame * 20L / fps); }
@@ -91,13 +123,10 @@ record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total
     }
 
     /** Runs on the encoder thread. Freeze uses the previous clean film image, never a UI screenshot. */
-    void compose(byte[] pixels, byte[] frozen, int index, int fps)
+    void compose(byte[] pixels, byte[] frozen, int index)
     {
-        if (incoming != null)
-        {
-            int n = count(incoming.in() / 50, fps);
-            if (index < n) blend(pixels, frozen, incoming.effect(), 1 - progress(index, n, incoming.smooth()));
-        }
+        if (index < reveal)
+            blend(pixels, frozen, incoming.effect(), 1 - progress(index, reveal, incoming.smooth()));
         if (outgoing != null && index >= fadeAt && outgoing.effect() != WorldSwitchClip.FREEZE)
             blend(pixels, null, outgoing.effect(), progress(index - fadeAt, cut - fadeAt, outgoing.smooth()));
     }
@@ -108,6 +137,12 @@ record ExportShot(int start, int end, int frames, int fadeAt, int cut, int total
         if (weight == 0) return;
         int solid = effect == WorldSwitchClip.WHITE ? 255 : 0;
         boolean freeze = effect == WorldSwitchClip.FREEZE && frozen != null;
+        if (weight == 256)
+        {
+            if (freeze) System.arraycopy(frozen, 0, data, 0, data.length);
+            else java.util.Arrays.fill(data, (byte) solid);
+            return;
+        }
         for (int i = 0; i < data.length; i++)
         {
             int target = freeze ? frozen[i] & 255 : solid;

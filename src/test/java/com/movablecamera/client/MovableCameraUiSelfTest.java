@@ -375,6 +375,8 @@ public final class MovableCameraUiSelfTest
         check(view instanceof com.movablecamera.client.world.UIWorldSwitchClip, "production panel created");
         check(findButtonByLabel((UIElement) view, net.minecraft.text.Text.translatable(
             "movablecamera.worlds.preload").getString()) != null, "preload button in clip properties");
+        check(findButtonByLabel((UIElement) view, net.minecraft.text.Text.translatable(
+            "movablecamera.worlds.pick_start").getString()) != null, "target timeline button in clip properties");
         com.movablecamera.client.world.FilmTransitionTest.realFilm(film);
         var duplicate = (com.movablecamera.clip.WorldSwitchClip) cue.copy();
         check(duplicate.toData().equals(cue.toData()), "clipboard retains all properties");
