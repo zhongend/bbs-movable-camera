@@ -19,6 +19,7 @@ public final class VoxyHandoff
         .orElse(false);
 
     private static boolean restoring;
+    private static boolean releasingRenderer;
     private final IntegratedServer owner;
     private ClientWorld scene;
     private final StableFrames frames = new StableFrames();
@@ -39,7 +40,31 @@ public final class VoxyHandoff
 
     public static boolean switching()
     {
-        return SUPPORTED && LocalWorld.detaching();
+        return SUPPORTED && (LocalWorld.detaching() || releasingRenderer);
+    }
+
+    /** Only the optional GL renderer can retire in parallel with a foreground save.
+     * Session end, ingestion, database flush and close remain on the disconnect path.
+     * Never call during a draw or with an active shader pipeline. */
+    static boolean retireRenderer(MinecraftClient client)
+    {
+        if (!SUPPORTED || restoring || deferred(client) || client.getOverlay() != null) return false;
+        try
+        {
+            Class<?> hook = Class.forName("me.cortex.voxy.client.core.IGetVoxyRenderSystem");
+            if (!hook.isInstance(client.worldRenderer) || hook.getMethod("getNullable").invoke(null) == null) return false;
+            Class<?> iris = Class.forName("me.cortex.voxy.client.core.util.IrisUtil");
+            if ((boolean) iris.getMethod("irisShaderPackEnabled").invoke(null)) return false;
+            releasingRenderer = true;
+            hook.getMethod("voxy$shutdownRenderer").invoke(client.worldRenderer);
+            return true;
+        }
+        catch (ReflectiveOperationException | LinkageError | RuntimeException mismatch)
+        {
+            WorldSwitcher.LOG.warn("Using normal Voxy renderer teardown", mismatch);
+            return false;
+        }
+        finally { releasingRenderer = false; }
     }
 
     /** Only resolve the optional mod's public API when its session hook actually runs. */

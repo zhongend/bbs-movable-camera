@@ -27,6 +27,12 @@ public final class MovableCameraSettings
     private static ValueBoolean showGizmoLabels;
     private static ValueBoolean showGizmoDragValues;
 
+    public static final class WorldSettingsValue extends mchorse.bbs_mod.settings.values.core.ValueGroup
+    {
+        public WorldSettingsValue() { super("options"); }
+        @Override public boolean isDefault() { return true; }
+    }
+
     private MovableCameraSettings()
     {}
 
@@ -37,6 +43,9 @@ public final class MovableCameraSettings
         {
             builder.category(CATEGORY_LIBRARY, Icons.CAMERA);
             builder.register(new PresetLibraryValue());
+
+            builder.category("worlds", Icons.LINK);
+            builder.register(new WorldSettingsValue());
 
             builder.category(CATEGORY_PLACEMENT, Icons.SETTINGS);
 

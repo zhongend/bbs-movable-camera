@@ -23,7 +23,7 @@ public final class ExportGuard
 
     public static boolean suppressesEditingOverlays()
     {
-        if (hasPendingExportAction())
+        if (com.movablecamera.client.world.CrossFilmExport.holdsEditor() || hasPendingExportAction())
         {
             return true;
         }

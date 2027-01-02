@@ -1,5 +1,9 @@
 package com.movablecamera.client.world;
 
+import com.mojang.datafixers.DSL;
+import com.mojang.datafixers.DataFixer;
+import com.mojang.datafixers.schemas.Schema;
+import com.mojang.serialization.Dynamic;
 import com.sun.nio.file.ExtendedOpenOption;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.option.KeyBinding;
@@ -8,6 +12,7 @@ import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.NbtDouble;
 import net.minecraft.nbt.NbtList;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtString;
 import net.minecraft.util.Util;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.level.storage.LevelStorage;
@@ -41,12 +46,16 @@ public final class WorldProtectionSelfTest
         try
         {
             preloadWrites(temp);
+            preloadPacks(temp);
+            CheckpointWritesTest.run(temp);
+            FilmTransitionTest.run(temp);
             selectionAndLanding(temp);
             directKeys(temp);
             landingOrderAndPause();
             hotClientWork();
             stableRecovery();
             pauseCheckpoint(temp);
+            parallelReadback(temp);
             WorldSlot live = new WorldSlot();
             live.observe(CompletableFuture.completedFuture(null));
             live.checkStorage();
@@ -109,6 +118,61 @@ public final class WorldProtectionSelfTest
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
             }
         }
+    }
+
+    private static void preloadPacks(Path temp) throws Exception
+    {
+        Path saves = temp.resolve("pack-saves");
+        Path backups = Files.createDirectory(temp.resolve("pack-backups"));
+        // Same-version fixtures: use the real summary reader without initializing all game migrations.
+        LevelStorage storage = new LevelStorage(saves, backups, LevelStorage.createSymlinkFinder(temp.resolve("allowed")), new DataFixer()
+        {
+            public <T> Dynamic<T> update(DSL.TypeReference type, Dynamic<T> input, int from, int to)
+            {
+                require(from == to, "only current-version levels in pack fixtures");
+                return input;
+            }
+
+            public Schema getSchema(int versionKey) { throw new AssertionError("unexpected migration"); }
+        });
+        Path current = world(saves, "source");
+        Set<String> active = Set.of("vanilla", "fabric");
+        for (String id : List.of("external", "resources", "subset"))
+        {
+            Path path = world(saves, id);
+            Path file = path.resolve("level.dat");
+            NbtCompound root = NbtIo.readCompressed(file.toFile());
+            NbtCompound data = root.getCompound("Data");
+            data.putInt("version", 19133);
+            NbtList enabled = new NbtList();
+            enabled.add(NbtString.of("vanilla"));
+            if (id.equals("external")) enabled.add(NbtString.of("file/custom.zip"));
+            NbtCompound packs = new NbtCompound();
+            packs.put("Enabled", enabled);
+            packs.put("Disabled", new NbtList());
+            data.put("DataPacks", packs);
+            NbtIo.writeCompressed(root, file.toFile());
+            if (id.equals("resources")) Files.createFile(path.resolve("resources.zip"));
+            byte[] original = Files.readAllBytes(file);
+            if (!id.equals("subset"))
+            {
+                try (var unexpected = new WorldProtection.Target(storage, current, id, active,
+                    p -> { throw new AssertionError("started incompatible backup"); }))
+                {
+                    throw new AssertionError("accepted incompatible preload: " + id);
+                }
+                catch (WorldProtection.Blocked blocked) { require("packs".equals(blocked.getMessage()), "pack rejection reason"); }
+                require(!SessionLock.isLocked(path), "rejected preload releases session");
+                try (var children = Files.list(backups)) { require(children.findAny().isEmpty(), "rejected preload wrote backup"); }
+            }
+            try (var target = new WorldProtection.Target(storage, current, id, id.equals("subset") ? active : null, IGNORE))
+            {
+                require(WorldBackup.available(target.backup), "cold load and possible subset must retain backup");
+                Files.delete(target.backup);
+            }
+            require(!SessionLock.isLocked(path) && Arrays.equals(original, Files.readAllBytes(file)), "pack preflight leaves save intact");
+        }
+        System.out.println("Preload pack preflight, lock release and cold backup checks passed.");
     }
 
     private static void voxyBackup(Path world, Path backups, Path film) throws IOException
@@ -323,16 +387,15 @@ public final class WorldProtectionSelfTest
 
         WorldSlot slot = new WorldSlot();
         slot.armPause();
-        var earlyClick = slot.afterPause();
-        slot.finishedTick(false);
-        require(!earlyClick.isDone(), "early click waits for pause save");
+        var earlyClick = slot.holdForSwitch(Runnable::run);
+        require(slot.ownsHold(earlyClick) && slot.idleTick(null, () -> false), "early menu click does not wait a tick");
+        slot.releaseHold();
+        require(!slot.idleTick(null, () -> false), "cancelled click resumes normal pause handling");
+        var duringPause = slot.holdForSwitch(Runnable::run);
+        require(!duringPause.isDone() && !slot.needsPauseCatchup(true), "wait for active save, do not start a second one");
         slot.finishedTick(true);
-        require(earlyClick.isDone() && !earlyClick.isCompletedExceptionally(), "pause releases queued click");
-        require(slot.afterPause().isDone(), "no extra tick after verified pause");
-        slot.finishedTick(false);
-        var nextClick = slot.afterPause();
-        require(!nextClick.isDone(), "new pause cannot reuse a previous pause signal");
-        slot.finishedTick(true);
+        require(slot.ownsHold(duringPause) && !slot.ownsHold(earlyClick), "only current hold survives pause");
+        slot.releaseHold();
 
         int[] landed = {0};
         slot.suspend();
@@ -450,14 +513,107 @@ public final class WorldProtectionSelfTest
         player.putInt("XpLevel", 13);
         require(!proof.matches(10, player, root, file), "in-memory player mutation invalidates the checkpoint");
         player.putInt("XpLevel", 12);
-        slot.pausedSave = proof;
+        long revision = slot.startVerification();
+        slot.stage(null, new ChunkPos(0, 0), null);
+        rejected(() -> slot.verified(revision, proof));
+        rejected(() -> slot.beginLogout(false));
+        var write = new CompletableFuture<Void>();
+        slot.observe(write, true);
+        rejected(() -> slot.verified(slot.startVerification(), proof));
+        write.complete(null);
+        slot.verified(slot.startVerification(), proof);
         require(!slot.stage(null, new ChunkPos(0, 0), null) && slot.pausedSave == null, "region write invalidates the checkpoint");
-        slot.pausedSave = proof;
+        rejected(() -> slot.beginLogout(false));
+        slot.verified(slot.startVerification(), proof);
         slot.beginLogout(false);
         require(slot.pausedSave == null, "never reuse an earlier login");
+        rejected(() -> slot.beginLogout(false));
+        WorldSlot failed = new WorldSlot();
+        failed.verified(failed.startVerification(), proof);
+        failed.storageFailure();
+        rejected(() -> failed.beginLogout(false));
+        rejected(() -> failed.verified(failed.startVerification(), proof));
         Files.writeString(file, "partial");
         require(!proof.matches(10, player, root, file), "changed on-disk player invalidates the checkpoint");
         rejected(() -> proof.matches(10, player, root, root.resolve("missing.dat")));
+    }
+
+    private static void parallelReadback(Path temp) throws IOException
+    {
+        Path root = world(temp, "verify");
+        Path file = Files.createDirectories(root.resolve("playerdata")).resolve("player.dat");
+        Path level = root.resolve("level.dat");
+        NbtCompound player = new NbtCompound();
+        player.putUuid("UUID", java.util.UUID.randomUUID());
+        player.putInt("XpLevel", 7);
+        player.putByteArray("InventoryPayload", new byte[32768]);
+        NbtCompound data = NbtIo.readCompressed(level.toFile());
+        data.getCompound("Data").put("Player", player.copy());
+        data.getCompound("Data").putLong("LastPlayed", 1000L);
+        NbtIo.writeCompressed(data, level.toFile());
+        NbtIo.writeCompressed(player, file.toFile());
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try
+        {
+            var proof = WorldProtection.verifyFiles(root, file, 999, 16, player, executor);
+            require(proof.matches(16, player, root, file), "parallel verification");
+            rejected(() -> WorldProtection.verifyFiles(root, file, 1001, 16, player, executor));
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, null, executor));
+            // Saturated executor: the caller must claim the read and a later task must do nothing.
+            var queue = new java.util.ArrayDeque<Runnable>();
+            require(WorldProtection.verifyFiles(root, file, 999, 16, player, queue::add).equals(proof), "inline read fallback");
+            queue.remove().run();
+            try
+            {
+                rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, task -> {
+                    task.run();
+                    Thread.currentThread().interrupt();
+                }));
+            }
+            finally { require(Thread.interrupted(), "failed verification preserves interruption"); }
+            NbtCompound altered = player.copy();
+            altered.putInt("XpLevel", 8);
+            NbtIo.writeCompressed(altered, file.toFile());
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, executor));
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, altered, executor));
+            NbtCompound wrongId = player.copy();
+            wrongId.putUuid("UUID", java.util.UUID.randomUUID());
+            NbtIo.writeCompressed(wrongId, file.toFile());
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, executor));
+            wrongId.remove("UUID");
+            NbtIo.writeCompressed(wrongId, file.toFile());
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, executor));
+            NbtIo.writeCompressed(player, file.toFile());
+            for (Path changed : List.of(file, level))
+            {
+                rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, task ->
+                {
+                    task.run();
+                    try
+                    {
+                        var stamp = Files.getLastModifiedTime(changed);
+                        Files.setLastModifiedTime(changed, java.nio.file.attribute.FileTime.fromMillis(stamp.toMillis() + 5000));
+                    }
+                    catch (IOException failure) { throw new AssertionError(failure); }
+                }));
+            }
+            Files.writeString(file, "broken");
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, executor));
+            Files.writeString(level, "broken");
+            try
+            {
+                WorldProtection.verifyFiles(root, file, 999, 16, player, executor);
+                throw new AssertionError("accepted two corrupted files");
+            }
+            catch (IOException problem) { require(problem.getSuppressed().length == 1, "both failures recorded"); }
+            NbtIo.writeCompressed(player, file.toFile());
+            rejected(() -> WorldProtection.verifyFiles(root, file, 999, 16, player, executor));
+            NbtIo.writeCompressed(data, level.toFile());
+        }
+        finally { executor.shutdownNow(); }
+        require(WorldProtection.verifyFiles(root, file, 999, 16, player, executor).matches(16, player, root, file),
+            "rejected executor cannot skip verification");
+        System.out.println("Parallel player/level checks, file replacement, bad gzip and executor fallback passed.");
     }
 
     private static void snapshots(Path world, Path backups, Path film) throws IOException

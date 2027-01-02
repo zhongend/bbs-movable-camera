@@ -8,6 +8,7 @@ import net.minecraft.world.level.storage.LevelStorage;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 
@@ -106,8 +107,10 @@ final class WorldJob
     {
         this.state = State.BACKUP;
         Path current = WorldProtection.root(source);
+        // Freeze the foreground pack IDs here; the I/O worker must not inspect the live server.
+        Set<String> preloadPacks = this.direct ? null : Set.copyOf(source.getSaveProperties().getDataConfiguration().dataPacks().getEnabled());
         this.reserving = task(Util.getIoWorkerExecutor(), () ->
-            new WorldProtection.Target(storage, current, this.id, p -> this.progress(25 + p * 30 / 100)));
+            new WorldProtection.Target(storage, current, this.id, preloadPacks, p -> this.progress(25 + p * 30 / 100)));
     }
 
     /** Called once per client tick. Keep file reads off both the game and server threads. */
@@ -121,12 +124,34 @@ final class WorldJob
             if (this.sealing == null)
             {
                 var stage = this.seeding.join();
-                this.sealing = switcher.afterFilmPackets(source).thenCompose(ignored -> task(source, () ->
+                // A paused editor still owns a FILM_EDITOR action player. Stop it only
+                // for the checked seal, leaving the dashboard and its undo stack alive.
+                var panel = FilmTransitionCoordinator.currentPanel();
+                if (panel != null && (panel.isRunning() || panel.isFlying() || FilmTransitionCoordinator.recording(panel))) return;
+                var editor = EditorCheckpoint.pause(client, source);
+                try
                 {
-                    this.progress(24);
-                    WorldProtection.checkpoint(source, storage, stage);
-                    return null;
-                }));
+                    var barrier = switcher.afterFilmPackets(source);
+                    if (editor != null) barrier = CompletableFuture.allOf(barrier, task(Util.getIoWorkerExecutor(), () ->
+                    {
+                        editor.receipt().verify(editor.root());
+                        return null;
+                    }));
+                    this.sealing = barrier.thenCompose(ignored -> task(source, () ->
+                    {
+                        this.progress(24);
+                        WorldProtection.checkpoint(source, storage, stage);
+                        return null;
+                    }));
+                }
+                finally
+                {
+                    if (editor != null)
+                    {
+                        if (this.sealing == null) editor.resume(client);
+                        else this.sealing.whenComplete((v, failure) -> client.execute(() -> editor.resume(client)));
+                    }
+                }
             }
             if (!this.sealing.isDone()) return;
             this.sealing.join();

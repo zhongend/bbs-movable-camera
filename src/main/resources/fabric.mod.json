@@ -8,6 +8,7 @@
 	"environment": "*",
 	"entrypoints": {
 		"client": ["com.movablecamera.client.world.WorldSwitcher"],
+		"frex_flawless_frames": ["com.movablecamera.client.world.MovieRendering"],
 		"bbs-addon": ["com.movablecamera.MovableCameraAddon"],
 		"bbs-client-addon": ["com.movablecamera.client.MovableCameraClientAddon"]
 	},

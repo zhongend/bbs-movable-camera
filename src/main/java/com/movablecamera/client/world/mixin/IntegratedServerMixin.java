@@ -36,7 +36,9 @@ abstract class IntegratedServerMixin implements WorldSlot.Owner
     @Inject(method = "tick", at = @At("RETURN"))
     private void movablecamera$pauseComplete(BooleanSupplier keepTicking, CallbackInfo ci)
     {
+        this.movablecamera$slot.catchUpPause((IntegratedServer) (Object) this, this.paused);
         this.movablecamera$slot.finishedTick(this.paused);
+        com.movablecamera.client.world.CrossFilmExport.serverTickEnded((IntegratedServer) (Object) this);
     }
 
     /** Upgrade the single vanilla pause save when a ready-world picker opens. */
@@ -45,9 +47,11 @@ abstract class IntegratedServerMixin implements WorldSlot.Owner
     private boolean movablecamera$preparePause(IntegratedServer server, boolean quiet, boolean flush,
                                                 boolean force, Operation<Boolean> original)
     {
+        if (this.movablecamera$slot.consumeEarlyPause(server)) return true;
         if (!this.movablecamera$slot.takePauseRequest(server)) return original.call(server, quiet, flush, force);
         long started = Util.getEpochTimeMs();
-        boolean saved = original.call(server, quiet, true, true);
+        boolean saved = this.movablecamera$slot.flushCheckpoint(server.syncChunkWrites(),
+            () -> original.call(server, quiet, true, true));
         if (saved) this.movablecamera$slot.verifyPause(server, started);
         return saved;
     }

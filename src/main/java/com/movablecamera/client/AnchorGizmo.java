@@ -8,13 +8,12 @@ import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
 import com.movablecamera.preset.MovableCameraSettings;
-import mchorse.bbs_mod.BBSMod;
 import mchorse.bbs_mod.camera.Camera;
-import mchorse.bbs_mod.camera.data.Point;
 import mchorse.bbs_mod.film.Film;
 import mchorse.bbs_mod.film.replays.Replay;
+import mchorse.bbs_mod.graphics.window.Window;
+import mchorse.bbs_mod.settings.values.IValueListener;
 import mchorse.bbs_mod.settings.values.base.BaseValue;
-import mchorse.bbs_mod.ui.dashboard.UIDashboard;
 import mchorse.bbs_mod.ui.film.UIFilmPanel;
 import mchorse.bbs_mod.ui.film.UIFilmPreview;
 import mchorse.bbs_mod.ui.film.controller.UIFilmController;
@@ -22,6 +21,7 @@ import mchorse.bbs_mod.ui.framework.UIContext;
 import mchorse.bbs_mod.ui.framework.UIBaseMenu;
 import mchorse.bbs_mod.ui.utils.Area;
 import mchorse.bbs_mod.utils.clips.Clip;
+import mchorse.bbs_mod.utils.clips.ClipContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import org.joml.Vector2d;
 import org.joml.Vector3d;
@@ -41,10 +41,10 @@ import java.util.Locale;
  * film/clip/segment and starting world pose. Updates always solve against that snapshot, so a
  * changing live camera can never feed back into the drag; repeated updates at the same mouse
  * position are idempotent. Rotation uses the ray-plane intersection method in 3D (ellipse-correct,
- * multi-turn, no +/-180 jump). A failed character lookup pauses the drag and keeps the original
- * binding instead of silently converting it to world space.</p>
+ * multi-turn, no +/-180 jump). Only release writes the value tree; loss of the target or
+ * character, cancellation and a drag back to zero simply drop the transient pose.</p>
  */
-public class AnchorGizmo
+public class AnchorGizmo implements MovableCameraClip.AnchorPreview
 {
     private static final int RING_SEGMENTS = 48;
     private static final double[][] AXES = {{1D, 0D, 0D}, {0D, 1D, 0D}, {0D, 0D, 1D}};
@@ -57,9 +57,13 @@ public class AnchorGizmo
     private boolean dragPlane;
     private int dragButton = -1;
     private boolean dragMoved;
-    private boolean dragWrote;
-    private boolean dragAborted;
-    private boolean dragBlockedNotified;
+    private boolean precision, snapping;
+    private DragDelta primary, secondary;
+    private Draft draft;
+    private int dragClipTick;
+    private Replay dragReplay;
+    private boolean planeFallback;
+    private double planeScale;
     private int dragStartMouseX;
     private int dragStartMouseY;
 
@@ -98,8 +102,39 @@ public class AnchorGizmo
     private int savedSlot;
     private Rig savedOffset;
     private boolean savedFollow;
-    /* Uncommitted undo cache before this drag started, restored verbatim on cancel/no-op. */
-    private Object undoSnapshotBeforeDrag;
+    /** The copy used to draw a path is isolated from both the editor data and undo system. */
+    record Draft(AnchorSegment segment, Rig offset)
+    {
+        void applyToCopy(MovableCameraClip copy)
+        {
+            if (this.segment == null) copy.setBaseOffset(this.offset);
+            else
+            {
+                AnchorSegment target = copy.segmentAt(this.segment.start.get());
+                if (target != null && target.start.get().equals(this.segment.start.get())) target.setOffset(this.offset);
+            }
+        }
+    }
+
+    static Draft draftFor(MovableCameraClip clip)
+    {
+        AnchorGizmo gizmo = latest.get();
+        return gizmo != null && gizmo.dragClip == clip && gizmo.draft != null && gizmo.previewAllowed() ? gizmo.draft : null;
+    }
+
+    private boolean previewAllowed()
+    {
+        return this.dragClip != null && !PlacementStage.isActive() && this.activeGizmoClip() == this.dragClip
+            && this.panel().hasParent() && this.dragTargetStillValid();
+    }
+
+    @Override
+    public Rig offsetFor(ClipContext context, AnchorSegment segment)
+    {
+        if (this.draft == null || segment != this.dragSegment || this.panel() == null || this.panel().getRunner() == null
+            || context != this.panel().getRunner().getContext() || !this.previewAllowed()) return null;
+        return this.draft.offset();
+    }
 
     private final Vector2d project2 = new Vector2d();
     private final Vector2d tmp2 = new Vector2d();
@@ -216,7 +251,8 @@ public class AnchorGizmo
     {
         Film film = this.panel().getData();
 
-        return clip.anchorWorldAt(localTime, false, MovableCameraClip.curveFrames(film, clip.tick.get() + localTime));
+        return clip.anchorWorldAt(localTime, false, MovableCameraClip.curveFrames(film, clip.tick.get() + localTime),
+            this.panel().getRunner() == null ? null : this.panel().getRunner().getContext());
     }
 
     private Camera buildCamera(UIFilmPanel panel)
@@ -538,6 +574,7 @@ public class AnchorGizmo
 
     public boolean click(UIContext context)
     {
+        if (this.isDragging()) return true;
         if (context.mouseButton != 0 || !UIBaseMenu.shouldRenderAxes())
         {
             return false;
@@ -574,6 +611,8 @@ public class AnchorGizmo
         Camera snapCam = new Camera();
 
         snapCam.copy(cam);
+        snapCam.view.set(cam.view);
+        snapCam.projection.set(cam.projection);
 
         Area snapViewport = new Area();
 
@@ -588,9 +627,10 @@ public class AnchorGizmo
         this.dragStartMouseX = context.mouseX;
         this.dragStartMouseY = context.mouseY;
         this.dragMoved = false;
-        this.dragWrote = false;
-        this.dragAborted = false;
-        this.dragBlockedNotified = false;
+        this.primary = new DragDelta();
+        this.secondary = new DragDelta();
+        this.draft = null;
+        this.dragClipTick = clip.tick.get();
         this.dragFilm = panel.getData();
         this.dragClip = clip;
         this.dragSegment = clip.segmentAt(localTime);
@@ -610,7 +650,14 @@ public class AnchorGizmo
         this.hintDx = this.hintDy = this.hintDz = this.hintAngle = 0D;
 
         this.snapshotBinding(clip, this.dragSegment);
-        this.undoSnapshotBeforeDrag = PresetUi.snapshotPendingUndo(panel);
+        this.dragReplay = this.savedMode == MovableCameraClip.ANCHOR_ENTITY && !this.savedEntity.isEmpty()
+            ? this.dragFilm.replays.getById(this.savedEntity) : null;
+        if (this.savedMode == MovableCameraClip.ANCHOR_ENTITY && this.dragReplay == null)
+        {
+            this.endDragInternal();
+            PresetUi.notify(panel.getContext(), true, MCKeys.GIZMO_DRAG_BLOCKED.get());
+            return true;
+        }
 
         double ppw = WorldOverlayDraw.worldPerPixelAt(snapCam, p, snapViewport);
 
@@ -620,8 +667,11 @@ public class AnchorGizmo
             Vec3 dir = this.rayDirection(snapCam, context.mouseX, context.mouseY, snapViewport);
 
             this.startHit = PlacementMathRay.rayHorizontalPlane(origin, dir, anchor.y);
-
-            if (this.startHit == null)
+            // At eye height the horizon has no stable ray/ground intersection. Resolve
+            // screen right/forward at the captured depth instead of jumping to infinity.
+            this.planeFallback = this.startHit == null || Math.abs(dir.y) < 0.12D || Math.abs(origin.y - anchor.y) < ppw;
+            this.planeScale = ppw;
+            if (!(ppw > 0D) || !Double.isFinite(ppw))
             {
                 this.endDragInternal();
                 return false;
@@ -658,6 +708,7 @@ public class AnchorGizmo
         this.hoverRotate = hit.rotate;
         this.hoverPlane = hit.plane;
         latest = new java.lang.ref.WeakReference<>(this);
+        clip.beginAnchorPreview(this);
 
         return true;
     }
@@ -675,35 +726,33 @@ public class AnchorGizmo
             return true;
         }
 
-        UIFilmPanel panel = this.panel();
-        boolean targetValid = this.dragTargetIdentityValid();
-        boolean netChanged = this.bindingNetChangedFromSnapshot();
-
-        /* One complete undo only for an actual net change on the same live target; commit immediately
-         * and mark the NEW entry noMerging so future edits never merge into this drag. */
-        if (GizmoMath.shouldCommitDragUndo(this.dragMoved, this.dragWrote, netChanged, targetValid) && panel != null)
+        // Release may arrive between two render frames, even before the first update.
+        try
         {
+            this.update(context);
+            if (!this.isDragging() || this.draft == null || !this.previewAllowed()) return true;
+            UIFilmPanel panel = this.panel();
+            MovableCameraClip clip = this.dragClip;
+            AnchorSegment segment = this.dragSegment;
+            Rig offset = this.draft.offset();
+            // Never clear the editor's undo cache. Seal previous work and prevent merging
+            // on both sides of this edit, even for consecutive drags of the same axis.
             panel.flushUndo();
-
-            if (panel.cameraEditor != null)
+            if (!this.isDragging() || !this.previewAllowed()) return true;
+            panel.cameraEditor.markLastUndoNoMerging();
+            this.endDragInternal();
+            BaseValue.edit(clip, IValueListener.FLAG_UNMERGEABLE, c ->
             {
-                panel.cameraEditor.markLastUndoNoMerging();
-            }
+                if (segment == null) c.setBaseOffset(offset);
+                else segment.setOffset(offset);
+            });
+            panel.flushUndo();
+            panel.cameraEditor.markLastUndoNoMerging();
         }
-        else if (panel != null && (this.dragWrote || !targetValid))
+        finally
         {
-            /* No-op (moved then returned to start) or stale target: restore the pre-drag cache so
-             * unrelated pending edits are never discarded. */
-            PresetUi.restorePendingUndo(panel, this.undoSnapshotBeforeDrag);
-
-            if (this.undoSnapshotBeforeDrag == null)
-            {
-                PresetUi.discardPendingUndo(panel);
-            }
+            if (this.isDragging()) this.endDragInternal();
         }
-
-        this.endDragInternal();
-
         return true;
     }
 
@@ -733,28 +782,6 @@ public class AnchorGizmo
             return false;
         }
 
-        MovableCameraClip clip = this.dragClip;
-        AnchorSegment segment = this.dragSegment;
-
-        if (clip != null && !this.dragAborted && this.dragWrote && this.dragTargetIdentityValid())
-        {
-            applyBindingRestore(clip, segment, this.savedOffset, this.savedMode, this.savedEntity, this.savedSlot, this.savedFollow);
-        }
-
-        UIFilmPanel cancelPanel = this.panel();
-
-        if (cancelPanel != null)
-        {
-            /* Restore exactly the pre-drag cache: removes drag writes while preserving unrelated
-             * pending undo data that existed before this drag started. */
-            PresetUi.restorePendingUndo(cancelPanel, this.undoSnapshotBeforeDrag);
-
-            if (this.undoSnapshotBeforeDrag == null)
-            {
-                PresetUi.discardPendingUndo(cancelPanel);
-            }
-        }
-
         this.endDragInternal();
 
         return true;
@@ -762,14 +789,15 @@ public class AnchorGizmo
 
     private void endDragInternal()
     {
+        if (this.dragClip != null) this.dragClip.endAnchorPreview(this);
+        this.draft = null;
+        this.dragReplay = null;
+        this.primary = this.secondary = null;
         this.dragAxis = -1;
         this.dragRotate = false;
         this.dragPlane = false;
         this.dragButton = -1;
         this.dragMoved = false;
-        this.dragWrote = false;
-        this.dragAborted = false;
-        this.dragBlockedNotified = false;
         this.dragFilm = null;
         this.dragClip = null;
         this.dragSegment = null;
@@ -778,7 +806,6 @@ public class AnchorGizmo
         this.startWorld = null;
         this.startHit = null;
         this.axisWorld = null;
-        this.undoSnapshotBeforeDrag = null;
         this.lastRotateDir = null;
         this.rotateRefDir = null;
         this.lastRotateRayOrigin = null;
@@ -819,7 +846,7 @@ public class AnchorGizmo
             return;
         }
 
-        latest = new java.lang.ref.WeakReference<>(this);
+        if (latest.get() != this) latest = new java.lang.ref.WeakReference<>(this);
 
         if (!this.isDragging())
         {
@@ -844,15 +871,8 @@ public class AnchorGizmo
             return;
         }
 
-        if (this.dragAborted || !this.dragTargetStillValid())
+        if (!this.dragTargetStillValid())
         {
-            /* Target replaced/deleted: never write or restore into a new instance; clear stale cached undo. */
-            if (this.dragWrote && this.dragTargetIdentityValid())
-            {
-                this.restoreSavedBinding();
-            }
-
-            PresetUi.discardPendingUndo(panel);
             this.endDragInternal();
 
             return;
@@ -877,21 +897,34 @@ public class AnchorGizmo
             return;
         }
 
+        this.precision = Window.isShiftPressed();
+        this.snapping = Window.isCtrlPressed();
         Rig target;
 
         if (this.dragPlane)
         {
-            Vec3 origin = this.rayOrigin(cam, context.mouseX, context.mouseY, viewport);
-            Vec3 dir = this.rayDirection(cam, context.mouseX, context.mouseY, viewport);
-            Vec3 hit = PlacementMathRay.rayHorizontalPlane(origin, dir, start.y);
-
-            if (hit == null || this.startHit == null)
+            double dx, dz;
+            if (this.planeFallback)
             {
-                return;
+                double fx = -cam.view.m02(), fz = -cam.view.m22();
+                double len = Math.hypot(fx, fz);
+                if (!(len > 1E-6D)) return;
+                double right = (context.mouseX - this.dragStartMouseX) * this.planeScale / len;
+                double forward = (this.dragStartMouseY - context.mouseY) * this.planeScale / len;
+                dx = -fz * right + fx * forward;
+                dz = fx * right + fz * forward;
             }
-
-            double dx = hit.x - this.startHit.x;
-            double dz = hit.z - this.startHit.z;
+            else
+            {
+                Vec3 origin = rayOrigin(cam, context.mouseX, context.mouseY, viewport);
+                Vec3 dir = rayDirection(cam, context.mouseX, context.mouseY, viewport);
+                Vec3 hit = PlacementMathRay.rayHorizontalPlane(origin, dir, start.y);
+                if (hit == null || Math.abs(dir.y) < .04D) return;
+                dx = hit.x - this.startHit.x;
+                dz = hit.z - this.startHit.z;
+            }
+            dx = this.primary.sample(dx, this.precision, this.snapping, 1D);
+            dz = this.secondary.sample(dz, this.precision, this.snapping, 1D);
 
             target = start.translate(dx, 0D, dz);
             this.hintDx = dx;
@@ -926,7 +959,6 @@ public class AnchorGizmo
             /* Screen-tangent fallback (projection-calibrated) used near parallel plane views. */
             Vec3 uRef = curUnit != null ? curUnit : (this.rotateRefDir != null ? this.rotateRefDir
                 : GizmoMath.planeFallbackDirection(dir, this.axisWorld, null));
-            Vec3 tWorld = GizmoMath.rotationTangentWorld(this.axisWorld, uRef);
 
             double ringWorldR = GizmoMath.ringRadius(scaleFor(viewport)) * WorldOverlayDraw.worldPerPixelAt(cam, center, viewport);
             Vec3 pointA = new Vec3(center.x + uRef.x * ringWorldR, center.y + uRef.y * ringWorldR, center.z + uRef.z * ringWorldR);
@@ -961,8 +993,9 @@ public class AnchorGizmo
             this.lastRotateMouseY = context.mouseY;
 
             this.accumulatedTheta += delta;
-            target = rotateRigAroundWorldAxis(start, AXES[this.dragAxis], this.accumulatedTheta);
-            this.hintAngle = Math.toDegrees(this.accumulatedTheta);
+            this.hintAngle = this.primary.sample(Math.toDegrees(this.accumulatedTheta), this.precision, this.snapping, 15D);
+            target = Math.abs(Math.IEEEremainder(this.hintAngle, 360D)) < 1E-8D ? start
+                : rotateRigAroundWorldAxis(start, AXES[this.dragAxis], Math.toRadians(this.hintAngle));
             this.dragHintIsRotate = true;
         }
         else
@@ -986,6 +1019,7 @@ public class AnchorGizmo
 
             double[] u = AXES[this.dragAxis];
 
+            delta = this.primary.sample(delta, this.precision, this.snapping, 1D);
             target = start.translate(u[0] * delta, u[1] * delta, u[2] * delta);
             this.hintDx = target.x - start.x;
             this.hintDy = target.y - start.y;
@@ -993,31 +1027,10 @@ public class AnchorGizmo
             this.dragHintIsRotate = false;
         }
 
-        /* Only seal previous pending undo before an actual write, not on no-op mouse coordinates. */
-        int ok = this.applyWorldAnchor(this.dragClip, this.dragSegment, this.dragTime, target);
-
-        if (ok == APPLY_FAILED)
+        if (!this.previewWorldAnchor(this.dragClip, this.dragSegment, this.dragTime, target))
         {
-            this.dragAborted = true;
-
-            if (!this.dragBlockedNotified)
-            {
-                this.dragBlockedNotified = true;
-                PresetUi.notify(panel.getContext(), true, MCKeys.GIZMO_DRAG_BLOCKED.get());
-            }
-
-            /* Revert any partial writes from this drag and drop its pending undo snapshots. */
-            if (this.dragWrote && this.dragTargetIdentityValid())
-            {
-                this.restoreSavedBinding();
-            }
-
-            PresetUi.discardPendingUndo(panel);
             this.endDragInternal();
-        }
-        else if (ok == APPLY_CHANGED)
-        {
-            this.dragWrote = true;
+            PresetUi.notify(panel.getContext(), true, MCKeys.GIZMO_DRAG_BLOCKED.get());
         }
     }
 
@@ -1036,12 +1049,22 @@ public class AnchorGizmo
             return false;
         }
 
-        if (panel.cameraEditor == null || panel.cameraEditor.getClip() != this.dragClip)
+        Area viewport = panel.preview == null ? null : panel.preview.getViewport();
+        if (viewport == null || this.dragViewport == null || this.dragViewport.x != viewport.x || this.dragViewport.y != viewport.y
+            || this.dragViewport.w != viewport.w || this.dragViewport.h != viewport.h) return false;
+        if (this.dragClip == null || this.dragClip.tick.get() != this.dragClipTick
+            || this.localTimeAtCursor(this.dragClip) != this.dragTime || this.dragClip.segmentAt(this.dragTime) != this.dragSegment
+            || this.bindingNetChangedFromSnapshot())
         {
             return false;
         }
 
         if (!GizmoMath.containsIdentity(this.dragFilm.camera.get(), this.dragClip))
+        {
+            return false;
+        }
+
+        if (this.savedMode == MovableCameraClip.ANCHOR_ENTITY && this.dragFilm.replays.getById(this.savedEntity) != this.dragReplay)
         {
             return false;
         }
@@ -1189,15 +1212,6 @@ public class AnchorGizmo
         return new Rig(rig.x, rig.y, rig.z, angles[0], angles[1], angles[2]);
     }
 
-    /**
-     * Writes the desired world anchor pose into the drag's captured binding. A character binding that
-     * cannot be resolved leaves the original entity/slot/mode untouched and aborts this update so a
-     * single drag can never silently destroy the binding.
-     */
-    private static final int APPLY_FAILED = 0;
-    private static final int APPLY_CHANGED = 1;
-    private static final int APPLY_UNCHANGED = 2;
-
     private boolean bindingNetChangedFromSnapshot()
     {
         UIFilmPanel panel = this.panel();
@@ -1274,75 +1288,33 @@ public class AnchorGizmo
         });
     }
 
-    private int applyWorldAnchor(MovableCameraClip clip, AnchorSegment segment, float localTime, Rig targetWorld)
+    private boolean previewWorldAnchor(MovableCameraClip clip, AnchorSegment segment, float localTime, Rig targetWorld)
     {
-        if (clip == null || this.dragFilm == null || !this.dragTargetIdentityValid())
+        if (!this.dragTargetIdentityValid()) return false;
+        if (!GizmoMath.rigDiffers(this.startWorld, targetWorld, 1E-9D))
         {
-            return APPLY_FAILED;
+            this.draft = null;
+            return true;
         }
-
-        int mode = segment != null ? segment.mode.get() : clip.anchorMode.get();
-        String entityId = segment != null ? segment.entity.get() : clip.anchorEntity.get();
-        boolean follow = segment != null ? segment.followPitch.get() : clip.followPitch.get();
-        Rig reference = null;
-
-        if (segment != null && !GizmoMath.containsIdentity(clip.segments.all(), segment))
+        Rig raw = targetWorld;
+        if (this.savedMode == MovableCameraClip.ANCHOR_ENTITY)
         {
-            return APPLY_FAILED;
+            Replay replay = this.dragFilm.replays.getById(this.savedEntity);
+            if (replay == null || replay != this.dragReplay) return false;
+            Rig frame = MovableCameraClip.replayEntityFrame(replay, clip.tick.get() + localTime, this.savedFollow);
+            if (frame == null) return false;
+            raw = RigMath.relative(frame, targetWorld);
         }
-
-        if (mode == MovableCameraClip.ANCHOR_ENTITY)
-        {
-            if (entityId == null || entityId.isEmpty())
-            {
-                return APPLY_FAILED;
-            }
-
-            Replay replay = this.dragFilm.replays.getById(entityId);
-
-            if (replay == null)
-            {
-                return APPLY_FAILED;
-            }
-
-            reference = MovableCameraClip.replayEntityFrame(replay, clip.tick.get() + localTime, follow);
-
-            if (reference == null)
-            {
-                return APPLY_FAILED;
-            }
-        }
-
-        Rig offset = reference == null ? targetWorld : RigMath.relative(reference, targetWorld);
-        Rig currentOffset = segment != null ? segment.offset() : clip.anchorOffset();
-
-        if (!GizmoMath.rigDiffers(currentOffset, offset, 1E-9D))
-        {
-            /* Identical target value: skip redundant writes & notifications so 100 same-mouse updates don't drift. */
-            return APPLY_UNCHANGED;
-        }
-
-        UIFilmPanel panel = this.panel();
-
-        if (!this.dragWrote && panel != null)
-        {
-            /* First real write: seal previous unrelated undo first so it cannot merge with this drag. */
-            panel.flushUndo();
-        }
-
-        BaseValue.edit(clip, (c) ->
-        {
-            if (segment != null)
-            {
-                segment.setOffset(offset);
-            }
-            else
-            {
-                clip.setBaseOffset(offset);
-            }
-        });
-
-        return APPLY_CHANGED;
+        Rig base = this.savedOffset;
+        // A translation must not canonicalize the user's multi-turn Euler values; a rotation
+        // must not introduce a tiny position change through the character frame round-trip.
+        Rig offset = this.dragRotate ? new Rig(base.x, base.y, base.z, raw.yaw, raw.pitch, raw.roll)
+            : new Rig(raw.x, raw.y, raw.z, base.yaw, base.pitch, base.roll);
+        if (!Double.isFinite(offset.x) || !Double.isFinite(offset.y) || !Double.isFinite(offset.z)
+            || !Double.isFinite(offset.yaw) || !Double.isFinite(offset.pitch) || !Double.isFinite(offset.roll)) return false;
+        if (!GizmoMath.rigDiffers(base, offset, 1E-9D)) this.draft = null;
+        else if (this.draft == null || GizmoMath.rigDiffers(this.draft.offset(), offset, 1E-9D)) this.draft = new Draft(segment, offset);
+        return true;
     }
 
     /* ------------------------------------------------------------ rendering */
@@ -1380,7 +1352,7 @@ public class AnchorGizmo
             return;
         }
 
-        latest = new java.lang.ref.WeakReference<>(this);
+        if (latest.get() != this) latest = new java.lang.ref.WeakReference<>(this);
 
         double scale = scaleFor(viewport);
         int mode = gizmoMode(clip);
@@ -1598,7 +1570,31 @@ public class AnchorGizmo
                 hint = String.format(Locale.ROOT, MCKeys.GIZMO_DRAG_MOVE_FMT.get(), gizmo.hintDx, gizmo.hintDy, gizmo.hintDz);
             }
 
-            context.batcher.textShadow(hint, context.mouseX + 14, context.mouseY - 12, 0xFFFFFFFF);
+            String mode = gizmo.precision ? MCKeys.GIZMO_PRECISION.get() : "";
+            if (gizmo.snapping)
+            {
+                String grid = gizmo.dragRotate ? (gizmo.precision ? "1.5°" : "15°") : (gizmo.precision ? "0.1" : "1");
+                mode += (mode.isEmpty() ? "" : "  ·  ") + MCKeys.GIZMO_SNAP.get() + " " + grid;
+            }
+            var font = context.batcher.getFont();
+            if (viewport.w >= 64 && viewport.h >= font.getHeight() + 14)
+            {
+                int max = viewport.w - 20;
+                String info = mode.isEmpty() ? MCKeys.GIZMO_MODIFIERS.get() : mode;
+                if (font.getWidth(info) > max || viewport.h < 90) info = "";
+                hint = font.limitToWidth(hint, max);
+                int w = 12 + Math.max(font.getWidth(hint), font.getWidth(info));
+                int h = font.getHeight() + 8 + (info.isEmpty() ? 0 : font.getHeight() + 4);
+                int x = context.mouseX + 18, y = context.mouseY - h - 14;
+                if (x + w > viewport.ex() - 4) x = context.mouseX - w - 18;
+                if (y < viewport.y + 4) y = context.mouseY + 18;
+                x = Math.max(viewport.x + 4, Math.min(x, viewport.ex() - w - 4));
+                y = Math.max(viewport.y + 4, Math.min(y, viewport.ey() - h - 4));
+                context.batcher.box(x, y, x + w, y + h, 0xE8101924);
+                context.batcher.box(x, y, x + 2, y + h, gizmo.snapping ? 0xFFFFC64C : 0xFF58D6EF);
+                context.batcher.textShadow(hint, x + 6, y + 4, 0xFFFFFFFF);
+                if (!info.isEmpty()) context.batcher.textShadow(info, x + 6, y + font.getHeight() + 8, mode.isEmpty() ? 0xFFA5BED2 : 0xFFFFDF86);
+            }
         }
 
         if (!MovableCameraSettings.showGizmoLabels() || viewport.w < 280 || viewport.h < 160)

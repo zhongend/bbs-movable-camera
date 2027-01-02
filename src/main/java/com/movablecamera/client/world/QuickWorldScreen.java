@@ -132,7 +132,7 @@ final class QuickWorldScreen extends Screen
         if (this.ready.isEmpty())
             context.drawCenteredTextWithShadow(this.textRenderer, text("quick_empty"), center, this.height / 2 - 5, 0xCCCCCC);
         Text hint = this.pages > 1 ? text("quick_page", this.page + 1, this.pages) : text("quick_hint");
-        if (this.worlds.showSaving()) hint = text("saving");
+        if (this.worlds.showSaving()) hint = this.worlds.savingMessage();
         if (this.worlds.error != null) hint = this.worlds.error;
         context.drawCenteredTextWithShadow(this.textRenderer, hint, center, this.bottom + 8, this.worlds.error == null ? 0xCDCDCD : 0xFF8B80);
         super.render(context, mouseX, mouseY, delta);

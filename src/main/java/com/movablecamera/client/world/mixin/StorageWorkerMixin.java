@@ -1,14 +1,19 @@
 package com.movablecamera.client.world.mixin;
 
+import com.movablecamera.client.world.CheckpointWrites;
 import com.movablecamera.client.world.WorldSlot;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.scanner.NbtScanner;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.thread.TaskExecutor;
 import net.minecraft.world.storage.StorageIoWorker;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Optional;
@@ -17,8 +22,16 @@ import java.util.concurrent.CompletableFuture;
 @Mixin(StorageIoWorker.class)
 abstract class StorageWorkerMixin
 {
+    @Shadow @Final private TaskExecutor<?> executor;
     // Capture the constructing server once. A worker pool thread can serve multiple worlds.
     @Unique private final WorldSlot movablecamera$owner = WorldSlot.constructing();
+
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void movablecamera$bindStorageQueue(CallbackInfo ci)
+    {
+        if (this.movablecamera$owner != null && this.executor instanceof CheckpointWrites.Queue queue)
+            queue.movablecamera$storageOwner(this.movablecamera$owner);
+    }
 
     @Inject(method = "setResult", at = @At("HEAD"), cancellable = true)
     private void movablecamera$stage(ChunkPos pos, NbtCompound data, CallbackInfoReturnable<CompletableFuture<Void>> ci)
@@ -47,7 +60,13 @@ abstract class StorageWorkerMixin
         ci.setReturnValue(CompletableFuture.completedFuture(null));
     }
 
-    @Inject(method = {"setResult", "readChunkData", "completeAll"}, at = @At("RETURN"))
+    @Inject(method = "setResult", at = @At("RETURN"))
+    private void movablecamera$watchWrite(CallbackInfoReturnable<CompletableFuture<?>> ci)
+    {
+        if (this.movablecamera$owner != null) this.movablecamera$owner.observe(ci.getReturnValue(), true);
+    }
+
+    @Inject(method = {"readChunkData", "completeAll"}, at = @At("RETURN"))
     private void movablecamera$watchStorage(CallbackInfoReturnable<CompletableFuture<?>> ci)
     {
         if (this.movablecamera$owner != null) this.movablecamera$owner.observe(ci.getReturnValue());

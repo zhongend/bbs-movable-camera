@@ -39,7 +39,7 @@ public final class CameraTrajectory
     private static java.util.List<Float> cachedPathTimes;
     private static TreeSet<Float> cachedKeyTicks;
     private static java.util.Map<Float, Rig> cachedPoses;
-    private static float cachedDuration;
+    private static AnchorGizmo.Draft cachedDraft;
 
     private CameraTrajectory()
     {}
@@ -54,6 +54,7 @@ public final class CameraTrajectory
         cachedPathTimes = null;
         cachedKeyTicks = null;
         cachedPoses = null;
+        cachedDraft = null;
     }
 
     private static long signature(UIFilmPanel panel, Film film, MovableCameraClip clip, int duration)
@@ -135,7 +136,8 @@ public final class CameraTrajectory
         try
         {
             long sig = signature(panel, film, clip, duration);
-            boolean cacheHit = cachedFilm == film && cachedClip == clip && cachedSignature == sig
+            AnchorGizmo.Draft draft = AnchorGizmo.draftFor(clip);
+            boolean cacheHit = cachedFilm == film && cachedClip == clip && cachedSignature == sig && cachedDraft == draft
                 && cachedSnapshot != null && cachedSelfCopy != null && cachedCheck(cachedSelfCopy, clip);
 
             if (!cacheHit)
@@ -144,7 +146,7 @@ public final class CameraTrajectory
 
                 /* One sample per tick; very long shots capped at 240 samples. All path samples are
                  * evaluated once here on an isolated deep-copied pipeline snapshot. */
-                float step = Math.max(1F, duration / 240F);
+                float step = Math.max(1F, duration / (draft == null ? 240F : 96F));
                 java.util.List<Float> pathTimes = new java.util.ArrayList<>();
 
                 pathTimes.add(0F);
@@ -172,7 +174,24 @@ public final class CameraTrajectory
                 collect(keyTicks, clip.fov);
                 collect(keyTicks, clip.distance);
 
+                // Thin only the markers actually drawn. Dense keys need not all be passed
+                // through the full camera pipeline on every frame of a drag.
+                if (keyTicks.size() > 32)
+                {
+                    int stride = (int) Math.ceil(keyTicks.size() / 24D), index = 0;
+                    var it = keyTicks.iterator();
+                    while (it.hasNext())
+                    {
+                        float tick = it.next();
+                        if (index++ % stride != 0 && tick > 0 && tick < duration) it.remove();
+                    }
+                }
                 TreeSet<Float> allTimes = new TreeSet<>(pathTimes);
+                for (var segment : clip.segments.all())
+                {
+                    float tick = segment.start.get();
+                    if (tick > 0F && tick < duration) allTimes.add(tick);
+                }
 
                 for (float tick : keyTicks)
                 {
@@ -188,6 +207,7 @@ public final class CameraTrajectory
                 com.movablecamera.clip.CameraPipelineSnapshot snapshot =
                     new com.movablecamera.clip.CameraPipelineSnapshot(film.camera, film.camera.getFactory());
                 mchorse.bbs_mod.utils.clips.Clip selfCopy = snapshot.copyOf(clip);
+                if (draft != null && selfCopy instanceof MovableCameraClip copy && copy != clip) draft.applyToCopy(copy);
                 java.util.Map<Float, Rig> poses = new java.util.HashMap<>();
 
                 for (Float tObj : allTimes)
@@ -206,10 +226,10 @@ public final class CameraTrajectory
                 cachedSignature = sig;
                 cachedSnapshot = snapshot;
                 cachedSelfCopy = selfCopy;
-                cachedPathTimes = pathTimes;
+                cachedPathTimes = new java.util.ArrayList<>(allTimes);
                 cachedKeyTicks = keyTicks;
                 cachedPoses = poses;
-                cachedDuration = duration;
+                cachedDraft = draft;
             }
 
             java.util.List<Float> pathTimes = cachedPathTimes;
@@ -217,15 +237,14 @@ public final class CameraTrajectory
             java.util.Map<Float, Rig> poses = cachedPoses;
 
             /* Cursor-only change: one fresh evaluation instead of rebuilding the path cache. */
-            if (!poses.containsKey(current))
+            Rig now = poses.get(current);
+            if (now == null)
             {
                 float[] tf = com.movablecamera.clip.CameraPipelineSnapshot.ticksAndFraction(clip.tick.get(), duration, current);
                 float filmTime = clip.tick.get() + current;
                 mchorse.bbs_mod.camera.data.Position pos = cachedSnapshot.evaluate(
                     (int) tf[0], tf[1], null, MovableCameraClip.curveFrames(film, filmTime), clip.layer.get(), cachedSelfCopy);
-                Rig nowPose = MovableCameraClip.poseOf(pos);
-                Rig currentPose = nowPose;
-                poses.put(current, currentPose);
+                now = MovableCameraClip.poseOf(pos);
             }
 
             /* Sampled curve evaluated through the film camera pipeline (lower layers, additive,
@@ -239,7 +258,12 @@ public final class CameraTrajectory
                 Rig sample = poses.get(sampleT);
                 float[] color = previousT < current ? PAST : FUTURE;
 
-                batch.line(previous.x, previous.y, previous.z, sample.x, sample.y, sample.z, 2.6F, color[0], color[1], color[2], 0.95F);
+                if (previousT < current && current < sampleT)
+                {
+                    batch.line(previous.x, previous.y, previous.z, now.x, now.y, now.z, 2.6F, PAST[0], PAST[1], PAST[2], 0.95F);
+                    batch.line(now.x, now.y, now.z, sample.x, sample.y, sample.z, 2.6F, FUTURE[0], FUTURE[1], FUTURE[2], 0.95F);
+                }
+                else batch.line(previous.x, previous.y, previous.z, sample.x, sample.y, sample.z, 2.6F, color[0], color[1], color[2], 0.95F);
 
                 previous = sample;
                 previousT = sampleT;
@@ -247,21 +271,9 @@ public final class CameraTrajectory
 
             /* Keyframe markers: start/end take priority; dense ordinary keys are thinned, never
              * deleted from the actual data. */
-            int totalKeys = keyTicks.size();
-            int stride = totalKeys > 32 ? (int) Math.ceil(totalKeys / 24D) : 1;
-            int keyIndex = 0;
-
             for (float tick : keyTicks)
             {
                 boolean isEndpoint = tick <= 0F || tick >= duration;
-
-                if (!isEndpoint && keyIndex % stride != 0)
-                {
-                    keyIndex += 1;
-                    continue;
-                }
-
-                keyIndex += 1;
 
                 if (tick < 0F || tick > duration)
                 {
@@ -283,8 +295,6 @@ public final class CameraTrajectory
             batch.box(end.x, end.y, end.z, 9F, END[0], END[1], END[2], 1F);
 
             /* Camera position at the cursor tick. */
-            Rig now = poses.get(current);
-
             batch.box(now.x, now.y, now.z, 11F, CURRENT[0], CURRENT[1], CURRENT[2], 1F);
 
             /* In orbit/free inspection views the viewport is not looking through the film camera, so

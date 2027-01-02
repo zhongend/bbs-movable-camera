@@ -2,6 +2,9 @@ package com.movablecamera.client;
 
 import com.movablecamera.MovableCameraAddon;
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.clip.WorldSwitchClip;
+import com.movablecamera.client.world.UIWorldSwitchClip;
+import com.movablecamera.preset.MovableCameraSettings;
 import com.movablecamera.preset.PresetLibraryValue;
 import mchorse.bbs_mod.api.BBSAddonMod;
 import mchorse.bbs_mod.api.Subscribe;
@@ -22,8 +25,8 @@ import org.slf4j.LoggerFactory;
 import java.util.Collections;
 
 /**
- * Client entry point. Everything that touches BBS client classes is wired here so the dedicated
- * server never loads them. All hooks are the official addon API; nothing in BBS is patched.
+ * BBS client addon registration. The local-world lifecycle and playback hooks live
+ * separately in client.world and its client-only mixins.
  */
 public class MovableCameraClientAddon implements BBSAddonMod
 {
@@ -78,6 +81,7 @@ public class MovableCameraClientAddon implements BBSAddonMod
     @Subscribe
     public void onClipPanels(RegisterClipPanelsEvent event)
     {
+        event.register(WorldSwitchClip.class, UIWorldSwitchClip::new);
         event.register(MovableCameraClip.class, (clip, delegate) -> new UIMovableCameraClip(clip, delegate));
     }
 
@@ -92,6 +96,7 @@ public class MovableCameraClientAddon implements BBSAddonMod
     @Subscribe
     public void onValueWidgets(RegisterValueWidgetsEvent event)
     {
+        event.register(MovableCameraSettings.WorldSettingsValue.class, (value, element) -> UIWorldSwitchClip.settings());
         event.register(PresetLibraryValue.class, (value, element) ->
             Collections.<UIElement>singletonList(new UIPresetLibrarySettingsView()));
     }

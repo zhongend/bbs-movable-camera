@@ -81,7 +81,7 @@ final class DirectSwitchScreen extends Screen
         if (Util.getMeasuringTimeMs() - this.openedAt < 180) return;
         boolean waiting = this.worlds.phase == WorldSwitcher.Phase.IDLE;
         var detail = waiting ? WorldSwitchScreen.text("waiting_key", WorldSwitchScreen.label(this.job), this.job.progress() + "%")
-            : WorldSwitchScreen.text("saving");
+            : this.worlds.savingMessage();
         int x = this.width / 2;
         int y = this.height / 2;
         int half = Math.min(168, x - 6);

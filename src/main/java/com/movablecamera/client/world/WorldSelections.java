@@ -27,7 +27,24 @@ final class WorldSelections
     private boolean automatic = true;
     private boolean autoVoxy = true;
 
-    private record Preferences(boolean automatic, boolean autoVoxy, Set<String> worlds, Map<String, WorldKey> hotkeys) {}
+    private Map<String, Integer> options = Map.of();
+    private record Preferences(boolean automatic, boolean autoVoxy, Set<String> worlds, Map<String, WorldKey> hotkeys,
+                               Map<String, Integer> options) {}
+
+    int value(WorldOption option) { return options.getOrDefault(option.name(), option.initial); }
+    boolean enabled(WorldOption option) { return value(option) != 0; }
+    boolean background() { return enabled(WorldOption.SYSTEM) && enabled(WorldOption.BACKGROUND); }
+    boolean hot() { return background() && enabled(WorldOption.HOT); }
+    boolean transitions() { return hot() && enabled(WorldOption.TRANSITIONS); }
+
+    boolean export() { return transitions() && enabled(WorldOption.EXPORT); }
+
+    void cycle(WorldOption option) throws IOException
+    {
+        var next = new HashMap<>(options);
+        next.put(option.name(), option.next(value(option)));
+        write(new LinkedHashSet<>(selected), automatic, autoVoxy, hotkeys, Map.copyOf(next));
+    }
 
     WorldSelections(Path file)
     {
@@ -73,6 +90,23 @@ final class WorldSelections
                     catch (JsonParseException | IllegalArgumentException ignored) { /* Keep unrelated preferences. */ }
                 }
             }
+            Map<String, Integer> overrides = new HashMap<>();
+            if (data != null && data.has("options") && data.get("options").isJsonObject())
+            {
+                var values = data.getAsJsonObject("options");
+                for (var option : WorldOption.values())
+                {
+                    var node = values.get(option.name());
+                    if (node == null || !node.isJsonPrimitive() || !node.getAsJsonPrimitive().isNumber()) continue;
+                    try
+                    {
+                        int number = node.getAsBigDecimal().intValueExact();
+                        if (option.accepts(number)) overrides.put(option.name(), number);
+                    }
+                    catch (ArithmeticException | NumberFormatException ignored) {}
+                }
+            }
+            this.options = Map.copyOf(overrides);
             this.autoVoxy = data == null || !data.has("autoVoxy") || data.get("autoVoxy").getAsBoolean();
             this.automatic = automatic;
             this.selected.clear();
@@ -162,12 +196,19 @@ final class WorldSelections
 
     private void write(Set<String> next, boolean automatic, boolean autoVoxy, Map<String, WorldKey> keys) throws IOException
     {
+        write(next, automatic, autoVoxy, keys, this.options);
+    }
+
+    private void write(Set<String> next, boolean automatic, boolean autoVoxy, Map<String, WorldKey> keys,
+                       Map<String, Integer> options) throws IOException
+    {
         Files.createDirectories(this.file.getParent());
         Path temp = Files.createTempFile(this.file.getParent(), "worlds-", ".tmp");
         try
         {
-            Files.writeString(temp, JSON.toJson(new Preferences(automatic, autoVoxy, next, keys)));
+            Files.writeString(temp, JSON.toJson(new Preferences(automatic, autoVoxy, next, keys, options)));
             Files.move(temp, this.file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            this.options = options;
             this.automatic = automatic;
             this.autoVoxy = autoVoxy;
             this.selected.clear();

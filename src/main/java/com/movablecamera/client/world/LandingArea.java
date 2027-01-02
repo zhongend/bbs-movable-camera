@@ -37,7 +37,11 @@ public final class LandingArea
     private int releaseTicks;
     private int streamingDistance;
     private int requestedDistance;
+    private boolean rapidReturn;
     private long retainSpawnUntil;
+    private boolean spawnTicket;
+    private final DeferredStart spawn = new DeferredStart();
+    private boolean released;
 
     record Location(String dimension, int x, int z) {}
 
@@ -68,6 +72,7 @@ public final class LandingArea
         this.world.getChunkManager().addTicket(LANDING, this.center, radius + 1, this.center);
         if (!first)
         {
+            this.spawnTicket = keepSpawn;
             if (keepSpawn) this.retainSpawnUntil = Util.getMeasuringTimeMs() + 20000L;
             else overworld.getChunkManager().removeTicket(ChunkTicketType.START, new ChunkPos(spawn), 11, Unit.INSTANCE);
         }
@@ -79,28 +84,23 @@ public final class LandingArea
         if (Util.getMeasuringTimeMs() < this.retainSpawnUntil && WorldSelections.headroom() >= (768L << 20)) return false;
         var overworld = server.getOverworld();
         overworld.getChunkManager().removeTicket(ChunkTicketType.START, new ChunkPos(overworld.getSpawnPos()), 11, Unit.INSTANCE);
+        this.spawnTicket = false;
         this.retainSpawnUntil = 0;
         return true;
     }
 
-    /** A bound world may be entered and left again almost immediately. Start warming
-     * vanilla's spawn ticket only after the small landing area is already usable. */
+    /** Keep a paid-for START ticket warm. Do not turn an unvisited destination into
+     * hundreds of pending terrain writes just because it has a shortcut. */
     void primeSpawn(IntegratedServer server)
     {
-        var overworld = server.getOverworld();
-        if (this.retainSpawnUntil == 0)
-        {
-            var chunks = overworld.getChunkManager();
-            chunks.addTicket(ChunkTicketType.START, new ChunkPos(overworld.getSpawnPos()), 11, Unit.INSTANCE);
-            chunks.tick(() -> false, false);
-        }
-        this.retainSpawnUntil = Util.getMeasuringTimeMs() + 60000L;
+        if (this.spawnTicket) this.retainSpawnUntil = Util.getMeasuringTimeMs() + 60000L;
     }
 
     /** Limit the initial watch set only. GameJoin still advertises the real render distance,
      * so the client can keep a single renderer and a single worker pool. */
-    void prepareStream(int distance)
+    void prepareStream(int distance, boolean rapidReturn)
     {
+        this.rapidReturn = rapidReturn;
         this.requestedDistance = distance;
         this.streamingDistance = Math.min(2, distance);
         this.world.getChunkManager().applyViewDistance(this.streamingDistance);
@@ -109,6 +109,25 @@ public final class LandingArea
     static int nextDistance(int current, int target)
     {
         return Math.min(target, current + Math.max(1, current / 2));
+    }
+
+    static boolean rapidReturn(long departure, long now)
+    {
+        return departure != 0 && now >= departure && now - departure < 2000L;
+    }
+
+    /** Runs at ticks 20, 18, ... 2 of the landing ticket. Send already-warm chunks first.
+     * Under load or when bouncing between worlds, avoid building distant meshes just
+     * to discard them at logout. Preserve enough steps to restore the full view. */
+    static int streamStep(int current, int target, int warm, int remaining, boolean defer)
+    {
+        if (remaining == 20) return Math.min(target, Math.max(current, warm));
+        int next = nextDistance(current, target);
+        if (!defer || remaining <= 12) return next;
+        int reachable = current;
+        for (int step = remaining - 2; step > 0 && reachable < target; step -= 2)
+            reachable = nextDistance(reachable, target);
+        return reachable >= target ? current : next;
     }
 
     int warm(BooleanSupplier budget)
@@ -129,9 +148,6 @@ public final class LandingArea
 
     void resume(IntegratedServer server, boolean deferredSpawn)
     {
-        ServerWorld overworld = server.getOverworld();
-        if (this.retainSpawnUntil == 0)
-            overworld.getChunkManager().addTicket(ChunkTicketType.START, new ChunkPos(overworld.getSpawnPos()), 11, Unit.INSTANCE);
         this.retainSpawnUntil = 0;
         if (deferredSpawn)
         {
@@ -146,8 +162,37 @@ public final class LandingArea
         this.releaseTicks = 20;
     }
 
-    boolean tickActive()
+    boolean hasSpawnTicket() { return this.spawnTicket; }
+
+    boolean streamReady() { return this.released; }
+
+    /** Each temporary spawn ticket used to generate real dirty terrain, even if the
+     * player immediately returned to the picker. Do no speculative generation at all
+     * on short visits. The landing and explicit forced tickets are independent. */
+    static final class DeferredStart
     {
+        private int age;
+        private boolean issued;
+
+        boolean advance(boolean remote, boolean busy)
+        {
+            if (this.issued) return false;
+            if (!remote && ++this.age < (busy ? 60 : 38)) return false;
+            this.issued = true;
+            return true;
+        }
+    }
+
+    boolean tickActive(boolean storageBusy)
+    {
+        var server = this.world.getServer();
+        if (!this.spawnTicket && this.spawn.advance(server.isRemote(), storageBusy))
+        {
+            var overworld = server.getOverworld();
+            overworld.getChunkManager().addTicket(ChunkTicketType.START, new ChunkPos(overworld.getSpawnPos()), 11, Unit.INSTANCE);
+            this.spawnTicket = true;
+        }
+        if (this.released) return this.spawnTicket;
         if (this.streamingDistance > 0 && this.streamingDistance < this.requestedDistance)
         {
             // A settings change or opening to LAN takes priority over the short ramp.
@@ -157,21 +202,28 @@ public final class LandingArea
                 this.world.getChunkManager().applyViewDistance(current);
                 this.streamingDistance = 0;
             }
-            else if (this.releaseTicks % 2 == 0 && this.releaseTicks < 20)
+            else if (this.releaseTicks % 2 == 0)
             {
-                this.streamingDistance = nextDistance(this.streamingDistance, current);
-                this.world.getChunkManager().applyViewDistance(this.streamingDistance);
+                int next = streamStep(this.streamingDistance, current, this.radius, this.releaseTicks,
+                    storageBusy || this.rapidReturn);
+                if (next != this.streamingDistance)
+                {
+                    this.streamingDistance = next;
+                    this.world.getChunkManager().applyViewDistance(next);
+                }
             }
         }
         if (--this.releaseTicks > 0) return false;
         this.release();
-        return true;
+        return this.spawnTicket;
     }
 
     void release()
     {
+        if (this.released) return;
         if (this.streamingDistance > 0 && this.streamingDistance != this.requestedDistance)
             this.world.getChunkManager().applyViewDistance(this.world.getServer().getPlayerManager().getViewDistance());
         this.world.getChunkManager().removeTicket(LANDING, this.center, this.radius + 1, this.center);
+        this.released = true;
     }
 }

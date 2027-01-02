@@ -16,6 +16,10 @@ public final class MCKeys
 
     /* Clip panel */
     public static final IKey SECTION_ANCHOR = k("clip.section.anchor");
+    public static final IKey ACTIVE_SWITCH = k("clip.switch.active");
+    public static final IKey ACTIVE_SWITCH_TIP = k("clip.switch.active.tooltip");
+    public static final IKey BASE_ANCHOR_TIP = k("clip.base.tooltip");
+    public static final IKey RESET_SWITCH = k("clip.switch.reset");
     public static final IKey MODE_WORLD = k("clip.mode.world");
     public static final IKey MODE_ENTITY = k("clip.mode.entity");
     public static final IKey ANCHOR_POS_X = k("clip.anchor_pos.x");
@@ -339,6 +343,9 @@ public final class MCKeys
     public static final IKey PLACE_TOP_VIEW_BTN = k("place.top.view.btn");
     public static final IKey PLACE_TOP_VIEW_TIP = k("place.top.view.tip");
     public static final IKey CFG_MODULE_TITLE = k("config.title");
+    public static final IKey CFG_WORLDS_TITLE = k("config.worlds.title");
+    public static final IKey CFG_WORLDS_TOOLTIP = k("config.worlds.tooltip");
+    public static final IKey CFG_WORLDS_OPTIONS = k("config.worlds.options");
     public static final IKey CFG_LIBRARY_TITLE = k("config.library.title");
     public static final IKey CFG_LIBRARY_TOOLTIP = k("config.library.tooltip");
     public static final IKey CFG_LIBRARY_ITEM = k("config.library.preset_library");
@@ -364,6 +371,9 @@ public final class MCKeys
     public static final IKey GIZMO_MODE_MOVE = k("clip.gizmo_mode.move");
     public static final IKey GIZMO_MODE_ROTATE = k("clip.gizmo_mode.rotate");
     public static final IKey GIZMO_MODE_BOTH = k("clip.gizmo_mode.both");
+    public static final IKey GIZMO_PRECISION = k("gizmo.precision");
+    public static final IKey GIZMO_SNAP = k("gizmo.snap");
+    public static final IKey GIZMO_MODIFIERS = k("gizmo.modifiers");
     public static final IKey GIZMO_DRAG_MOVE_FMT = k("gizmo.drag.move_fmt");
     public static final IKey GIZMO_DRAG_ROT_FMT = k("gizmo.drag.rot_fmt");
     public static final IKey GIZMO_DRAG_TANGENT_FMT = k("gizmo.drag.tangent_fmt");

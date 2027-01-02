@@ -1,5 +1,6 @@
 package com.movablecamera.client.world;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.mojang.serialization.Lifecycle;
 import com.movablecamera.client.world.WorldBackup.Stamp;
 import com.movablecamera.client.world.mixin.LevelPropertiesAccess;
@@ -26,6 +27,10 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.IntConsumer;
 import java.util.zip.GZIPInputStream;
 
@@ -51,7 +56,7 @@ final class WorldProtection
     private static NbtCompound read(Path file) throws IOException
     {
         try (var bytes = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
-             var data = new DataInputStream(new BufferedInputStream(new GZIPInputStream(bytes))))
+             var data = new DataInputStream(new BufferedInputStream(new GZIPInputStream(bytes, 8192))))
         {
             NbtCompound root = NbtIo.read(data, new NbtTagSizeTracker(64L << 20));
             if (data.read() != -1) throw new IOException("Trailing data: " + file);
@@ -131,7 +136,7 @@ final class WorldProtection
         return Files.notExists(file, LinkOption.NOFOLLOW_LINKS) ? null : read(file);
     }
 
-    private static void validate(LevelStorage.Session session, Path path) throws IOException
+    private static LevelSummary validate(LevelStorage.Session session, Path path) throws IOException
     {
         if (!Files.isSameFile(path, session.getDirectory(WorldSavePath.ROOT))) throw new Blocked("invalid");
         level(path);
@@ -140,6 +145,7 @@ final class WorldProtection
         {
             throw new Blocked("version");
         }
+        return summary;
     }
 
     private static void checkLock(IntegratedServer server)
@@ -175,22 +181,85 @@ final class WorldProtection
     /** saveAll's boolean is not an I/O acknowledgement. LevelStorage logs and swallows write errors. */
     private static PausedSave verifySave(IntegratedServer server, Path path, long start) throws IOException
     {
-        WorldSlot.of(server).checkStorage();
-        Path file = playerFile(server, path);
+        WorldSlot slot = WorldSlot.of(server);
+        slot.checkStorage();
+        slot.readingSave = true;
+        long began = Util.getMeasuringTimeMs();
+        try
+        {
+            var manager = server.getPlayerManager();
+            var player = manager.getUserData();
+            if (manager.getPlayerList().size() != 1 || player == null || !player.containsUuid("UUID")
+                || !manager.getPlayerList().get(0).getUuid().equals(player.getUuid("UUID"))) throw new Blocked("save");
+            return verifyFiles(path, playerFile(server, path), start, server.getTicks(), player, Util.getIoWorkerExecutor());
+        }
+        finally
+        {
+            slot.readingSave = false;
+            WorldSwitcher.LOG.info("World and player readback took {} ms", Util.getMeasuringTimeMs() - began);
+        }
+    }
+
+    /** No server state goes to the worker. Both file stamps bracket both reads.
+     * A busy or stopped pool leaves the player read to the server thread. */
+    static PausedSave verifyFiles(Path path, Path file, long start, int tick, NbtCompound player, Executor executor)
+        throws IOException
+    {
+        if (player == null || player.isEmpty() || !player.containsUuid("UUID")) throw new Blocked("save");
         Stamp levelStamp = Stamp.read(path.resolve("level.dat"));
         Stamp playerStamp = Stamp.read(file);
-        NbtCompound player = server.getPlayerManager().getUserData();
-        NbtCompound saved = level(path);
-        if (player == null || player.isEmpty() || saved.getLong("LastPlayed") < start || !player.equals(saved.get("Player")))
+        var readPlayer = new FutureTask<>(() -> read(file));
+        try { executor.execute(readPlayer); }
+        catch (RejectedExecutionException rejected) { readPlayer.run(); }
+        NbtCompound saved;
+        try { saved = level(path); }
+        catch (IOException | RuntimeException problem)
+        {
+            try { finishRead(readPlayer); }
+            catch (IOException second) { problem.addSuppressed(second); }
+            throw problem;
+        }
+        NbtCompound disk = finishRead(readPlayer);
+        if (saved.getLong("LastPlayed") < start || !player.equals(saved.get("Player"))
+            || !disk.containsUuid("UUID") || !disk.getUuid("UUID").equals(player.getUuid("UUID")) || !player.equals(disk)
+            || !levelStamp.equals(Stamp.read(path.resolve("level.dat"))) || !playerStamp.equals(Stamp.read(file)))
         {
             throw new Blocked("save");
         }
-        NbtCompound disk = read(file);
-        if (!disk.getUuid("UUID").equals(player.getUuid("UUID")) || !disk.getList("Inventory", 10).equals(player.getList("Inventory", 10)))
+        return new PausedSave(tick, player.copy(), levelStamp, playerStamp);
+    }
+
+    private static NbtCompound finishRead(FutureTask<NbtCompound> readPlayer) throws IOException
+    {
+        // run() takes over an unstarted job. Always let an open file close before
+        // recovery on Windows. Preserve interrupts and refuse the interrupted save.
+        readPlayer.run();
+        try
         {
-            throw new Blocked("save");
+            var result = Uninterruptibles.getUninterruptibly(readPlayer);
+            if (Thread.currentThread().isInterrupted()) throw new IOException("Player verification interrupted");
+            return result;
         }
-        return new PausedSave(server.getTicks(), player.copy(), levelStamp, playerStamp);
+        catch (ExecutionException failure)
+        {
+            if (failure.getCause() instanceof IOException io) throw io;
+            throw new IOException("Player verification failed", failure.getCause());
+        }
+    }
+
+    static boolean matchesPause(IntegratedServer server, PausedSave proof) throws IOException
+    {
+        checkLock(server);
+        // A queued edit can mark a live chunk dirty while paused, before setResult
+        // has a write to invalidate the proof. Never race a future or wait on it here.
+        for (var world : server.getWorlds())
+        {
+            if (!(world.getChunkManager().threadedAnvilChunkStorage instanceof IdleChunkSaves.Inspection chunks)
+                || !chunks.movablecamera$terrainClean()) return false;
+        }
+        Path path = root(server);
+        NbtCompound now = server.getPlayerManager().getPlayerList().get(0).writeNbt(new NbtCompound());
+        return proof.matches(server.getTicks(), now, path, playerFile(server, path)) && proof == WorldSlot.of(server).pausedSave;
     }
 
     static boolean hotCheckpoint(IntegratedServer server, LevelStorage storage) throws IOException
@@ -198,15 +267,8 @@ final class WorldProtection
         checkActive(server);
         WorldSlot slot = WorldSlot.of(server);
         PausedSave proof = slot.pausedSave;
-        Path path = root(server);
         if (!WorldBackup.available(slot.backup)) throw new Blocked("save");
-        if (proof != null)
-        {
-            checkLock(server);
-            NbtCompound now = server.getPlayerManager().getPlayerList().get(0).writeNbt(new NbtCompound());
-            if (proof.matches(server.getTicks(), now, path, playerFile(server, path)) && proof == slot.pausedSave)
-                return true;
-        }
+        if (proof != null && matchesPause(server, proof)) return true;
         saveChecked(server, storage, null);
         return false;
     }
@@ -233,7 +295,10 @@ final class WorldProtection
         else validate(session, path);
         WorldBackup.checkSpace(path);
         long start = Util.getEpochTimeMs();
-        if (!server.saveAll(true, true, true)) throw new Blocked("save");
+        boolean saved = seed != null ? server.saveAll(true, true, true)
+            : slot.flushCheckpoint(server.syncChunkWrites(), () -> server.saveAll(true, true, true));
+        if (!saved) throw new Blocked("save");
+        long revision = slot.startVerification();
         PausedSave proof = verifySave(server, path, start);
         if (seed != null)
         {
@@ -242,7 +307,7 @@ final class WorldProtection
         }
         slot.checkStorage();
         if (!WorldBackup.available(slot.backup)) throw new Blocked("save");
-        slot.pausedSave = proof;
+        slot.verified(revision, proof);
     }
 
     static void compatible(IntegratedServer server) throws IOException
@@ -293,7 +358,7 @@ final class WorldProtection
         final Path backup;
         private boolean transferred;
 
-        Target(LevelStorage storage, Path current, String id, IntConsumer progress) throws Exception
+        Target(LevelStorage storage, Path current, String id, Set<String> preloadPacks, IntConsumer progress) throws Exception
         {
             Path path = WorldBackup.resolve(storage.getSavesDirectory(), id);
             if (Files.isSameFile(path, current) || SessionLock.isLocked(path)) throw new Blocked("locked");
@@ -301,7 +366,14 @@ final class WorldProtection
             this.session = storage.createSession(id);
             try
             {
-                validate(this.session, path);
+                LevelSummary summary = validate(this.session, path);
+                // Only reject certain mismatches. Vanilla can add packs during resolution;
+                // LocalWorld.checkPacks still checks the resolved order and features before loading.
+                if (preloadPacks != null && (Files.exists(path.resolve("resources.zip"))
+                    || !preloadPacks.containsAll(summary.getLevelInfo().getDataConfiguration().dataPacks().getEnabled())))
+                {
+                    throw new Blocked("packs");
+                }
                 this.backup = WorldBackup.create(path, storage.getBackupsDirectory(), progress);
                 WorldSwitcher.LOG.info("Protected {} in {}", path, this.backup);
             }

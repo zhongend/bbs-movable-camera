@@ -159,6 +159,24 @@ public class MovableCameraClip extends KeyframeClip
     /** Client-injected provider of live editor context (null on servers / headless). */
     private static volatile java.util.function.Supplier<mchorse.bbs_mod.camera.clips.CameraClipContext> liveContextProvider;
 
+    /** Editor-only overlay; never part of the value tree, copied presets or saved film. */
+    public interface AnchorPreview
+    {
+        Rig offsetFor(ClipContext context, AnchorSegment segment);
+    }
+
+    private transient java.lang.ref.WeakReference<AnchorPreview> preview;
+
+    public void beginAnchorPreview(AnchorPreview owner)
+    {
+        this.preview = new java.lang.ref.WeakReference<>(owner);
+    }
+
+    public void endAnchorPreview(AnchorPreview owner)
+    {
+        if (this.preview != null && this.preview.get() == owner) this.preview = null;
+    }
+
     /** Registers a provider for the active film editor's live clip context; null disables it. */
     public static void setLiveContextProvider(java.util.function.Supplier<mchorse.bbs_mod.camera.clips.CameraClipContext> supplier)
     {
@@ -327,14 +345,23 @@ public class MovableCameraClip extends KeyframeClip
      */
     public Rig anchorWorldAt(float time, boolean leftLimit, FrameLookup frames)
     {
+        return this.anchorWorldAt(time, leftLimit, frames, null);
+    }
+
+    /** Only an explicit editor evaluation can see a draft. Offline sampling stays authoritative. */
+    public Rig anchorWorldAt(float time, boolean leftLimit, FrameLookup frames, ClipContext editorContext)
+    {
         AnchorSegment segment = this.segments.activeAt(time, leftLimit);
+        AnchorPreview owner = editorContext == null || this.preview == null ? null : this.preview.get();
+        Rig draft = owner == null ? null : owner.offsetFor(editorContext, segment);
 
         if (segment != null)
         {
-            return resolveBinding(segment.mode.get(), segment.entity.get(), segment.offset(), segment.followPitch.get(), frames);
+            return resolveBinding(segment.mode.get(), segment.entity.get(), draft == null ? segment.offset() : draft, segment.followPitch.get(), frames);
         }
 
-        return this.baseAnchorWorldAt(frames);
+        return draft == null ? this.baseAnchorWorldAt(frames)
+            : resolveBinding(this.anchorMode.get(), this.anchorEntity.get(), draft, this.followPitch.get(), frames);
     }
 
     /** World pose of the base binding's anchor (ignores the schedule). */
@@ -707,7 +734,7 @@ public class MovableCameraClip extends KeyframeClip
     {
         float t = context == null ? 0F : context.relativeTick + context.transition;
         FrameLookup lookup = context == null ? null : curveFirstLookup(owningFilm(), context);
-        Rig anchor = this.anchorWorldAt(t, false, lookup);
+        Rig anchor = this.anchorWorldAt(t, false, lookup, context);
 
         if (this.additive.get())
         {

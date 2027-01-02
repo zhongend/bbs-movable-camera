@@ -205,7 +205,7 @@ final class WorldSwitchScreen extends Screen
         boolean idle = this.worlds.phase == WorldSwitcher.Phase.IDLE;
         boolean valid = idle && row != null && row.entry.issue() == null;
         this.primary.setMessage(text(ready ? "switch" : pending ? "cancel" : "preload"));
-        this.primary.active = valid && (job == null || job.state != WorldJob.State.STOPPING) && (!ready || this.worlds.canSwitch());
+        this.primary.active = valid && this.worlds.selections.background() && (job == null || job.state != WorldJob.State.STOPPING) && (!ready || this.worlds.canSwitch());
         this.secondary.setMessage(text(ready ? "release" : "load"));
         this.secondary.active = valid && (ready || (job == null || job.state == WorldJob.State.FAILED) && this.worlds.canLoad());
         this.stopAll.active = idle && this.worlds.pendingCount() > 0;
@@ -236,7 +236,7 @@ final class WorldSwitchScreen extends Screen
 
     private void select(String id, boolean remember)
     {
-        if (this.worlds.phase != WorldSwitcher.Phase.IDLE) return;
+        if (this.worlds.phase != WorldSwitcher.Phase.IDLE || !this.worlds.selections.background()) return;
         boolean removing = remember && this.worlds.selections.ids().contains(id);
         Runnable change = () ->
         {
@@ -319,7 +319,7 @@ final class WorldSwitchScreen extends Screen
             message = text("progress", job.id, label(job), job.progress() + "%");
             bar(context, this.left, this.height - 73, this.span, job.progress());
         }
-        if (this.worlds.showSaving()) message = text("saving");
+        if (this.worlds.showSaving()) message = this.worlds.savingMessage();
         this.line(context, message, this.height - 85, 0x9FE5C7);
         if (this.worlds.error != null) this.line(context, this.worlds.error, this.height - 64, 0xFF8B80);
         else this.line(context, job == null ? text("hold_hint", this.worlds.quickKey.getBoundKeyLocalizedText())

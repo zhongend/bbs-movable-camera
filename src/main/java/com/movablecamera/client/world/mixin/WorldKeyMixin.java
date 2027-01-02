@@ -26,7 +26,9 @@ abstract class WorldKeyMixin
             return;
         }
         if (action == GLFW.GLFW_PRESS)
-            this.movablecamera$consumed.set(key, WorldSwitcher.directKey(window, key, scan, mods));
+            this.movablecamera$consumed.set(key,
+                key == GLFW.GLFW_KEY_ESCAPE && com.movablecamera.client.world.FilmTransitionCoordinator.escape()
+                || WorldSwitcher.directKey(window, key, scan, mods));
         // Repeats must not reach the hotbar or V menu if a modifier is released first.
         if (this.movablecamera$consumed.get(key)) ci.cancel();
     }

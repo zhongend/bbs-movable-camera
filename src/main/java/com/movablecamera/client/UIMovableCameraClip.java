@@ -2,6 +2,7 @@ package com.movablecamera.client;
 
 import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.core.GizmoMath;
 import com.movablecamera.core.Rig;
 import com.movablecamera.core.RigMath;
 import com.movablecamera.core.Vec3;
@@ -60,7 +61,12 @@ public class UIMovableCameraClip extends UIKeyframeClip
     private UIButton resetButton;
     private UIToggle showPathToggle;
     private UIToggle showGizmoToggle;
-    private UICirculate gizmoMode;
+    private final UIButton[] gizmoModes = new UIButton[3];
+    private final UITrackpad[] anchorInputs = new UITrackpad[6];
+    private UIButton activeSwitchButton;
+    private AnchorSegment displayedSegment;
+    private Film displayedFilm;
+    private int displayedMode = -2;
     private UIButton importPresetButton;
 
     /* Layer-integrated preset browser (same store and placement flow as the BBS settings library). */
@@ -91,7 +97,10 @@ public class UIMovableCameraClip extends UIKeyframeClip
         super(clip, editor);
 
         this.anchorSection = this.buildAnchorSection();
-        this.panels.add(this.anchorSection);
+        // Keep the two stock metadata rows first, but put layer controls before the envelope.
+        if (this.panels.getChildren().size() > 2)
+            this.panels.addBefore(this.panels.getChildren().get(2), this.anchorSection);
+        else this.panels.add(this.anchorSection);
 
         this.switchesSection = this.buildSwitchesSection();
         this.panels.add(this.switchesSection);
@@ -150,8 +159,8 @@ public class UIMovableCameraClip extends UIKeyframeClip
             UI.row(this.presetSaveButton, this.presetLibraryButton)
         );
 
-        this.refreshPresetRows();
-
+        // UIClipsPanel.pickClip calls fillData immediately after construction. Only precheck
+        // the visible presets there, rather than twice on every layer selection.
         return section;
     }
 
@@ -167,22 +176,20 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.presetRowIds.clear();
 
         List<PresetEntry> entries = this.presetFilter.apply(this.presetStore);
-        boolean selectedStillThere = false;
-
-        for (PresetEntry entry : entries)
+        // Keep the selected row visible when a search is cleared or the recency order changes.
+        // If necessary, use the last visible slot for it instead of silently picking row zero.
+        if (entries.size() > 10)
         {
-            if (entry.id.equals(this.selectedPresetId))
+            for (int i = 10; i < entries.size(); i++)
             {
-                selectedStillThere = true;
-                break;
+                if (entries.get(i).id.equals(this.selectedPresetId))
+                {
+                    entries = new ArrayList<>(entries);
+                    Collections.swap(entries, 9, i);
+                    break;
+                }
             }
         }
-
-        if (!selectedStillThere)
-        {
-            this.selectedPresetId = entries.isEmpty() ? "" : entries.get(0).id;
-        }
-
         int shown = 0;
 
         for (PresetEntry entry : entries)
@@ -195,16 +202,10 @@ public class UIMovableCameraClip extends UIKeyframeClip
             PresetPrecheck.Result pre = PresetPrecheck.check(entry);
             UIButton row = new UIButton(PresetUi.key(PresetUi.rowTitle(entry) + "  ·  " + PresetUi.kindLabel(entry)), (b) ->
             {
-                this.selectedPresetId = entry.id;
-                this.refreshPresetRows();
+                if (this.presetRowButtons.contains(b)) this.selectVisiblePreset(entry.id);
             });
 
             row.tooltip(PresetUi.key(PresetUi.rowSubtitle(entry, pre)));
-
-            if (entry.id.equals(this.selectedPresetId))
-            {
-                row.color(0x2b4b66, 0x38607f);
-            }
 
             this.presetRowsBox.add(row);
             this.presetRowButtons.add(row);
@@ -225,12 +226,27 @@ public class UIMovableCameraClip extends UIKeyframeClip
             this.presetRowsBox.add(more);
         }
 
+        this.selectVisiblePreset(this.selectedPresetId);
         this.presetRowsBox.resize();
 
         if (this.panels != null && this.panels.hasParent())
         {
             this.panels.resize();
         }
+    }
+
+    /** Never place an invisible eleventh match. Selection alone must not rebuild the list,
+     * rerun validation, or change scroll position while a row is handling a click. */
+    private void selectVisiblePreset(String id)
+    {
+        this.selectedPresetId = this.presetRowIds.contains(id) ? id
+            : this.presetRowIds.isEmpty() ? "" : this.presetRowIds.get(0);
+        for (int i = 0; i < this.presetRowButtons.size(); i++)
+        {
+            boolean selected = this.presetRowIds.get(i).equals(this.selectedPresetId);
+            this.presetRowButtons.get(i).color(selected ? 0x2b4b66 : 0x383838, selected ? 0x38607f : 0x505050);
+        }
+        this.presetPlaceButton.setEnabled(!this.selectedPresetId.isEmpty());
     }
 
     private UIFilmPanel filmPanelForPreset()
@@ -245,21 +261,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
     private PresetEntry selectedPresetEntry()
     {
-        PresetEntry entry = this.selectedPresetId == null || this.selectedPresetId.isEmpty()
-            ? null : this.presetStore.get(this.selectedPresetId);
-
-        if (entry == null)
-        {
-            List<PresetEntry> entries = this.presetFilter.apply(this.presetStore);
-
-            if (!entries.isEmpty())
-            {
-                entry = entries.get(0);
-                this.selectedPresetId = entry.id;
-            }
-        }
-
-        return entry;
+        return this.presetRowIds.contains(this.selectedPresetId) ? this.presetStore.get(this.selectedPresetId) : null;
     }
 
     private void placeSelectedPreset()
@@ -269,6 +271,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
         if (entry == null)
         {
+            this.refreshPresetRows();
             this.notify(MCKeys.EMPTY_SELECTION.get(), true);
 
             return;
@@ -408,6 +411,13 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.mode = new UICirculate((b) -> this.onModeChanged(b.getValue()));
         this.mode.addLabel(MCKeys.MODE_WORLD);
         this.mode.addLabel(MCKeys.MODE_ENTITY);
+        this.mode.tooltip(MCKeys.BASE_ANCHOR_TIP);
+        this.activeSwitchButton = new UIButton(MCKeys.ACTIVE_SWITCH, b ->
+        {
+            if (this.displayedSegment != null && this.targetCurrent()) this.openSegmentEditor(this.displayedSegment);
+        });
+        this.activeSwitchButton.color(0x2b4b66, 0x38607f);
+        this.activeSwitchButton.tooltip(MCKeys.ACTIVE_SWITCH_TIP);
 
         this.entityButton = new UIButton(MCKeys.ENTITY_NONE, (b) -> this.openEntityPicker());
         this.entityButton.tooltip(MCKeys.ENTITY_SELECT_TOOLTIP);
@@ -415,20 +425,14 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.followPitch = this.toggle(MCKeys.FOLLOW_PITCH, clip.followPitch);
         this.followPitch.tooltip(MCKeys.FOLLOW_PITCH_TOOLTIP);
 
-        UITrackpad x = this.pointTrackpad(clip.anchorPos, 0);
-        UITrackpad y = this.pointTrackpad(clip.anchorPos, 1);
-        UITrackpad z = this.pointTrackpad(clip.anchorPos, 2);
-
-        x.tooltip(MCKeys.ANCHOR_POS_X);
-        y.tooltip(MCKeys.ANCHOR_POS_Y);
-        z.tooltip(MCKeys.ANCHOR_POS_Z);
-        UITrackpad yaw = this.trackpad(clip.anchorYaw);
-        UITrackpad pitch = this.trackpad(clip.anchorPitch);
-        UITrackpad roll = this.trackpad(clip.anchorRoll);
-
-        yaw.tooltip(MCKeys.ANCHOR_YAW);
-        pitch.tooltip(MCKeys.ANCHOR_PITCH);
-        roll.tooltip(MCKeys.ANCHOR_ROLL);
+        IKey[] labels = {MCKeys.ANCHOR_POS_X, MCKeys.ANCHOR_POS_Y, MCKeys.ANCHOR_POS_Z,
+            MCKeys.ANCHOR_YAW, MCKeys.ANCHOR_PITCH, MCKeys.ANCHOR_ROLL};
+        for (int i = 0; i < this.anchorInputs.length; i++)
+        {
+            int axis = i;
+            this.anchorInputs[i] = new UITrackpad(v -> this.editAnchorComponent(axis, v));
+            this.anchorInputs[i].tooltip(labels[i]);
+        }
 
         this.rebaseButton = new UIButton(MCKeys.BTN_REBASE, (b) -> this.rebaseToCamera());
         this.rebaseButton.tooltip(MCKeys.BTN_REBASE_TOOLTIP);
@@ -442,12 +446,13 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.showGizmoToggle = this.toggle(MCKeys.SHOW_GIZMO, clip.showGizmo);
         this.showGizmoToggle.tooltip(MCKeys.SHOW_GIZMO_TOOLTIP);
 
-        /* Compact Gizmo mode selector (move only by default; rotate or both on demand). */
-        this.gizmoMode = new UICirculate((b) -> BaseValue.edit(clip, (c) -> clip.gizmoMode.set(b.getValue())));
-        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_MOVE);
-        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_ROTATE);
-        this.gizmoMode.addLabel(MCKeys.GIZMO_MODE_BOTH);
-        this.gizmoMode.tooltip(MCKeys.GIZMO_MODE_LABEL);
+        IKey[] modes = {MCKeys.GIZMO_MODE_MOVE, MCKeys.GIZMO_MODE_ROTATE, MCKeys.GIZMO_MODE_BOTH};
+        for (int i = 0; i < this.gizmoModes.length; i++)
+        {
+            int choice = i;
+            this.gizmoModes[i] = new UIButton(modes[i], b -> this.chooseGizmoMode(choice));
+            this.gizmoModes[i].tooltip(MCKeys.GIZMO_MODE_LABEL);
+        }
 
         /* Layer-level preset import entry: opens the addon's library section; the chosen preset
          * still goes through the non-committal placement preview before touching the film. */
@@ -461,18 +466,19 @@ public class UIMovableCameraClip extends UIKeyframeClip
         this.entityButton.setVisible(entityMode);
         this.followPitch.setVisible(entityMode);
         this.rebaseButton.setVisible(!entityMode);
+        this.activeSwitchButton.setVisible(false);
 
         return this.section(
             MCKeys.SECTION_ANCHOR,
+            UI.row(this.gizmoModes[0], this.gizmoModes[1], this.gizmoModes[2]),
+            UI.row(this.showPathToggle, this.showGizmoToggle),
             this.mode,
+            this.activeSwitchButton,
             this.entityButton,
             this.followPitch,
-            UI.row(x, y, z),
-            UI.row(yaw, pitch, roll),
+            UI.row(this.anchorInputs[0], this.anchorInputs[1], this.anchorInputs[2]),
+            UI.row(this.anchorInputs[3], this.anchorInputs[4], this.anchorInputs[5]),
             UI.row(this.rebaseButton, this.resetButton),
-            this.gizmoMode,
-            this.showPathToggle,
-            this.showGizmoToggle,
             this.importPresetButton
         );
     }
@@ -545,37 +551,80 @@ public class UIMovableCameraClip extends UIKeyframeClip
         return "@" + tick + "  →  " + binding;
     }
 
-    /** A trackpad editing one component of a {@link ValuePoint}, undo/selection aware. */
-    private UITrackpad pointTrackpad(ValuePoint point, int axis)
+    private void chooseGizmoMode(int choice)
     {
-        UITrackpad trackpad = new UITrackpad((v) ->
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        if (this.editor.getClip() != clip || (clip.gizmoMode.get() == choice && clip.showGizmo.get())) return;
+        BaseValue.edit(clip, c ->
         {
-            if (this.editor.getClip() != this.clip)
-            {
-                return;
-            }
-
-            /* BBS editMultiple iterates UIClips.selection: if selection ever desyncs from the open
-             * properties clip (undo, programmatic pick), fall back to editing this layer directly. */
-            boolean inSelection = !(this.editor instanceof UIClipsPanel panel)
-                || panel.clips.getClipsFromSelection().contains(this.clip);
-
-            if (inSelection)
-            {
-                this.editor.editMultiple(point, (value) -> setPointAxis(value, axis, v));
-            }
-            else
-            {
-                BaseValue.edit(point, (value) -> setPointAxis(value, axis, v));
-            }
+            clip.gizmoMode.set(choice);
+            clip.showGizmo.set(true);
         });
+        this.refreshModes(clip);
+    }
 
-        return this.bind(trackpad, () ->
+    private void refreshModes(MovableCameraClip clip)
+    {
+        int mode = clip.showGizmo.get() ? clip.gizmoMode.get() : -1;
+        if (this.displayedMode == mode) return;
+        this.displayedMode = mode;
+        this.showGizmoToggle.setValue(clip.showGizmo.get());
+        for (int i = 0; i < this.gizmoModes.length; i++)
+            this.gizmoModes[i].color(i == mode ? 0x2b6581 : 0x383838, i == mode ? 0x367b99 : 0x505050);
+    }
+
+    /** The rendered target is a capability, not a path into a mutable segment list. An old
+     * field losing focus after a seek/undo must never commit its value to a new segment. */
+    private boolean targetCurrent()
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        return this.editor.getClip() == clip && this.displayedFilm != null && this.editor.getFilm() == this.displayedFilm
+            && GizmoMath.containsIdentity(this.displayedFilm.camera.get(), clip)
+            && clip.segmentAt(this.cursorLocalTime(clip)) == this.displayedSegment;
+    }
+
+    private void editAnchorComponent(int axis, double v)
+    {
+        if (!Double.isFinite(v) || !this.targetCurrent()) return;
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        AnchorSegment segment = this.displayedSegment;
+        if (segment != null)
         {
-            Point p = point.get();
+            // A switch's list index has no shared meaning across different layers.
+            Point p = segment.pos.get();
+            double before = switch (axis)
+            {
+                case 0 -> p.x;
+                case 1 -> p.y;
+                case 2 -> p.z;
+                case 3 -> segment.yaw.get();
+                case 4 -> segment.pitch.get();
+                default -> segment.roll.get();
+            };
+            if (v == before) return;
+            BaseValue.edit(clip, c ->
+            {
+                if (axis < 3) setPointAxis(segment.pos, axis, v);
+                else (axis == 3 ? segment.yaw : axis == 4 ? segment.pitch : segment.roll).set(v);
+            });
+            return;
+        }
 
-            trackpad.setValue(axis == 0 ? p.x : axis == 1 ? p.y : p.z);
-        });
+        // Preserve native multi-selection for base anchors. Programmatic pickClip and undo
+        // can leave the open layer outside UIClips.selection; never edit a stale selection.
+        boolean multi = !(this.editor instanceof UIClipsPanel panel)
+            || GizmoMath.containsIdentity(panel.clips.getClipsFromSelection(), clip);
+        if (axis < 3)
+        {
+            if (multi) this.editor.editMultiple(clip.anchorPos, p -> setPointAxis(p, axis, v));
+            else BaseValue.edit(clip.anchorPos, p -> setPointAxis(p, axis, v));
+        }
+        else
+        {
+            var angle = axis == 3 ? clip.anchorYaw : axis == 4 ? clip.anchorPitch : clip.anchorRoll;
+            if (multi) this.editor.editMultiple(angle, a -> a.set(v));
+            else BaseValue.edit(angle, a -> a.set(v));
+        }
     }
 
     private static void setPointAxis(ValuePoint value, int axis, double v)
@@ -593,19 +642,72 @@ public class UIMovableCameraClip extends UIKeyframeClip
     public void fillData()
     {
         super.fillData();
-
-        MovableCameraClip clip = (MovableCameraClip) this.clip;
-        boolean entityMode = clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY;
-
-        this.mode.setValue(entityMode ? MovableCameraClip.ANCHOR_ENTITY : MovableCameraClip.ANCHOR_WORLD);
-        this.entityButton.label = IKey.constant(this.entityLabel(clip.anchorEntity.get()));
-        this.entityButton.setVisible(entityMode);
-        this.followPitch.setVisible(entityMode);
-        this.rebaseButton.setVisible(!entityMode);
-        this.gizmoMode.setValue(clip.gizmoMode.get());
-
+        this.refreshAnchor(true);
         this.refreshSwitchRows();
         this.refreshPresetRows();
+    }
+
+    @Override
+    public void render(UIContext context)
+    {
+        this.refreshAnchor(false);
+        super.render(context);
+    }
+
+    private void refreshAnchor(boolean force)
+    {
+        MovableCameraClip clip = (MovableCameraClip) this.clip;
+        this.refreshModes(clip);
+        AnchorSegment segment = clip.segmentAt(this.cursorLocalTime(clip));
+        Film film = this.editor.getFilm();
+        boolean changed = segment != this.displayedSegment || film != this.displayedFilm;
+        if (changed)
+        {
+            for (UITrackpad input : this.anchorInputs) if (input.isUserEditing()) return;
+        }
+        if (changed || force)
+        {
+            this.displayedSegment = segment;
+            this.displayedFilm = film;
+            boolean entityMode = clip.anchorMode.get() == MovableCameraClip.ANCHOR_ENTITY;
+            this.mode.setVisible(segment == null);
+            this.activeSwitchButton.setVisible(segment != null);
+            if (segment != null)
+                this.activeSwitchButton.label = IKey.constant(MCKeys.ACTIVE_SWITCH.get() + " " + this.switchLabel(segment));
+            this.mode.setValue(entityMode ? MovableCameraClip.ANCHOR_ENTITY : MovableCameraClip.ANCHOR_WORLD);
+            this.entityButton.label = IKey.constant(this.entityLabel(clip.anchorEntity.get()));
+            this.entityButton.setVisible(segment == null && entityMode);
+            this.followPitch.setVisible(segment == null && entityMode);
+            this.rebaseButton.setVisible(segment == null && !entityMode);
+            this.resetButton.label = segment == null ? MCKeys.BTN_RESET : MCKeys.RESET_SWITCH;
+            if (changed && !force && this.panels.hasParent()) this.panels.resize();
+        }
+
+        AnchorGizmo.Draft draft = AnchorGizmo.draftFor(clip);
+        if (draft != null && draft.segment() == segment)
+        {
+            Rig r = draft.offset();
+            this.syncInput(0, r.x);
+            this.syncInput(1, r.y);
+            this.syncInput(2, r.z);
+            this.syncInput(3, r.yaw);
+            this.syncInput(4, r.pitch);
+            this.syncInput(5, r.roll);
+            return;
+        }
+        Point p = (segment == null ? clip.anchorPos : segment.pos).get();
+        this.syncInput(0, p.x);
+        this.syncInput(1, p.y);
+        this.syncInput(2, p.z);
+        this.syncInput(3, (segment == null ? clip.anchorYaw : segment.yaw).get());
+        this.syncInput(4, (segment == null ? clip.anchorPitch : segment.pitch).get());
+        this.syncInput(5, (segment == null ? clip.anchorRoll : segment.roll).get());
+    }
+
+    private void syncInput(int index, double value)
+    {
+        UITrackpad input = this.anchorInputs[index];
+        if (!input.isUserEditing() && Double.compare(input.getValue(), value) != 0) input.setValue(value);
     }
 
     private String entityLabel(String id)
@@ -832,6 +934,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
     private void openEntityPicker()
     {
+        if (!this.targetCurrent() || this.displayedSegment != null) return;
         UIContext context = this.getContext();
         Film film = this.editor.getFilm();
 
@@ -849,7 +952,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
             picker.close();
 
-            if (id != null)
+            if (id != null && film == this.editor.getFilm() && this.targetCurrent() && this.displayedSegment == null)
             {
                 /* Picking a character switches the reference while keeping the layer's world
                  * anchor pose at the cursor tick — the camera does not jump. */
@@ -895,6 +998,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
      */
     private void rebaseToCamera()
     {
+        if (!this.targetCurrent() || this.displayedSegment != null) return;
         Camera camera = this.editor.getCamera();
 
         if (camera == null)
@@ -961,6 +1065,7 @@ public class UIMovableCameraClip extends UIKeyframeClip
      */
     private void onModeChanged(int newMode)
     {
+        if (!this.targetCurrent() || this.displayedSegment != null) return;
         MovableCameraClip clip = (MovableCameraClip) this.clip;
         int oldMode = clip.anchorMode.get();
 
@@ -1004,17 +1109,20 @@ public class UIMovableCameraClip extends UIKeyframeClip
 
     private void resetAnchor()
     {
+        if (!this.targetCurrent()) return;
         MovableCameraClip clip = (MovableCameraClip) this.clip;
+        AnchorSegment segment = this.displayedSegment;
+        Rig before = segment == null ? clip.anchorOffset() : segment.offset();
+        if (before.x == 0 && before.y == 0 && before.z == 0 && before.yaw == 0 && before.pitch == 0 && before.roll == 0) return;
 
         BaseValue.edit(clip, (c) ->
         {
-            clip.anchorPos.set(new Point(0, 0, 0));
-            clip.anchorYaw.set(0D);
-            clip.anchorPitch.set(0D);
-            clip.anchorRoll.set(0D);
+            Rig zero = new Rig(0, 0, 0, 0, 0, 0);
+            if (segment == null) clip.setBaseOffset(zero);
+            else segment.setOffset(zero);
         });
 
-        this.fillData();
+        this.refreshAnchor(true);
         this.notify(MCKeys.MSG_RESET.get(), false);
     }
 

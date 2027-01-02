@@ -28,6 +28,10 @@ public final class JarContractCheck
 
         try (JarFile jar = new JarFile(jarPath))
         {
+            verifyTransitionHooks(jar);
+            passed++;
+            System.out.println("  PASS  packaged transition mixins, cue purity and BBS playback entrypoints");
+
             byte[] clipBytes = read(jar, "com/movablecamera/client/UIMovableCameraClip.class");
             require(clipBytes != null, "UIMovableCameraClip.class present in jar");
 
@@ -216,6 +220,47 @@ public final class JarContractCheck
         }
 
         System.out.println("Jar bytecode contract check passed (" + passed + " checks) for " + jarPath);
+    }
+
+    private static void verifyTransitionHooks(JarFile jar) throws Exception
+    {
+        String config = new String(read(jar, "movablecamera.worlds.mixins.json"), java.nio.charset.StandardCharsets.UTF_8);
+        String pkg = "com/movablecamera/client/world/";
+        for (String name : java.util.List.of("FilmPanelMixin", "FilmRunnerMixin", "FilmPlaybackMixin", "FilmClientMixin",
+            "FilmTerrainAccess", "FilmChunkInfo", "FilmBuilderMixin",
+            "FilmExportMixin", "FilmTextureMixin", "FilmClockMixin", "FilmTimelineMixin", "FilmKeyMixin", "FilmRootAccess", "FilmSaveMixin", "JoinScreenMixin", "WorldKeyMixin"))
+        {
+            require(config.contains("\"" + name + "\"") && read(jar, pkg + "mixin/" + name + ".class") != null,
+                "Missing transition mixin " + name);
+        }
+        String fabric = new String(read(jar, "fabric.mod.json"), java.nio.charset.StandardCharsets.UTF_8);
+        require(fabric.contains("frex_flawless_frames") && fabric.contains("com.movablecamera.client.world.MovieRendering")
+            && read(jar, pkg + "MovieRendering.class") != null, "missing Flawless Frames entrypoint");
+        var node = new org.objectweb.asm.tree.ClassNode();
+        new ClassReader(read(jar, "com/movablecamera/clip/WorldSwitchClip.class")).accept(node, 0);
+        var apply = node.methods.stream().filter(m -> m.name.equals("applyClip")).findFirst().orElseThrow();
+        for (var insn : apply.instructions)
+            require(insn.getOpcode() < 0 || insn.getOpcode() == Opcodes.RETURN, "cue sampling must stay inert");
+        for (String member : java.util.List.of("ui/film/UIFilmPanel#leaveEditing()V", "camera/controller/RunnerCameraController#update()V",
+            "camera/controller/RunnerCameraController#setCursor(F)V", "camera/controller/RunnerCameraController#setPlaying(Z)V",
+            "ui/film/UIClips#handleLeftClick(Lmchorse/bbs_mod/ui/framework/UIContext;IIZZZ)Z",
+            "film/Films#playFilm(Ljava/lang/String;Z)V", "film/Films#playFilm(Lmchorse/bbs_mod/film/Film;Z)V",
+            "ui/film/UIFilmRecorder#startRecording(IIII)V", "ui/film/UIFilmRecorder#isExporting()Z",
+            "ui/film/UIFilmRecorder#cancel()V", "ui/film/UIFilmRecorder#stop()V",
+            "client/BBSRendering#onRenderBeforeScreen()V", "BBSModClient#getVideoRecorder()Lmchorse/bbs_mod/utils/VideoRecorder;",
+            "ui/film/UIFilmPanel#updateLogic(Lmchorse/bbs_mod/ui/framework/UIContext;)V",
+            "BBSModClient#keyPlayFilm()V", "BBSModClient#keyPauseFilm()V"))
+        {
+            int split = member.indexOf('#');
+            try (var input = JarContractCheck.class.getClassLoader().getResourceAsStream("mchorse/bbs_mod/"
+                + member.substring(0, split) + ".class"))
+            {
+                var bbs = new org.objectweb.asm.tree.ClassNode();
+                new ClassReader(input).accept(bbs, ClassReader.SKIP_CODE);
+                require(bbs.methods.stream().anyMatch(m -> (m.name + m.desc).equals(member.substring(split + 1))),
+                    "BBS hook mismatch " + member);
+            }
+        }
     }
 
     private static byte[] read(JarFile jar, String entryName) throws Exception

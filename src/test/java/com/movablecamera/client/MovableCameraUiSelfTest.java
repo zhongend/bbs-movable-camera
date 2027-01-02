@@ -17,6 +17,7 @@ import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
+import com.movablecamera.clip.AnchorSegment;
 import com.movablecamera.clip.MovableCameraClip;
 import com.movablecamera.core.Vec3;
 import com.movablecamera.preset.PresetEntry;
@@ -75,7 +76,11 @@ public final class MovableCameraUiSelfTest
     {
         HeadlessBbsEnvironment.ensureInitialized();
 
+        test("worldSwitchClipRoundTrip", MovableCameraUiSelfTest::worldSwitchClipRoundTrip);
         test("clipPanelConstructsThroughPickClipWithAllSections", MovableCameraUiSelfTest::clipPanelConstructsThroughPickClipWithAllSections);
+        test("layerAnchorInputsFollowSwitchAndRejectStaleEdits", MovableCameraUiSelfTest::layerAnchorInputsFollowSwitchAndRejectStaleEdits);
+        test("anchorPrecisionAndSnap", MovableCameraUiSelfTest::anchorPrecisionAndSnap);
+        test("anchorDraftReleaseCancelAndUndo", MovableCameraUiSelfTest::anchorDraftReleaseCancelAndUndo);
         test("layerEntrySurvivesReleaseAndButtonsAndConfirmsOnce", MovableCameraUiSelfTest::layerEntrySurvivesReleaseAndButtonsAndConfirmsOnce);
         test("cancelAndEscRestoreFilmLayoutAndPropertiesPanel", MovableCameraUiSelfTest::cancelAndEscRestoreFilmLayoutAndPropertiesPanel);
         test("dockHiddenOrInactiveStillShowsDockAndRestores", MovableCameraUiSelfTest::dockHiddenOrInactiveStillShowsDockAndRestores);
@@ -349,6 +354,47 @@ public final class MovableCameraUiSelfTest
 
     /* ------------------------------------------------------------ tests */
 
+    private static void worldSwitchClipRoundTrip() throws Exception
+    {
+        var film = HeadlessBbsEnvironment.openFreshFilm("world_switch_test");
+        var cue = new com.movablecamera.clip.WorldSwitchClip();
+        cue.world.set("City_B");
+        cue.film.set("第二幕/镜头");
+        cue.tick.set(123);
+        cue.duration.set(8);
+        cue.start.set(51);
+        cue.effect.set(2);
+        cue.hold.set(5);
+        cue.in.set(16);
+        cue.autoplay.set(false);
+        film.camera.addClip(cue);
+        var panel = HeadlessBbsEnvironment.filmPanel();
+        panel.cameraEditor.pickClip(cue);
+        check(panel.cameraEditor.getClip() == cue, "BBS registered world switch panel");
+        var view = HeadlessBbsEnvironment.get(panel.cameraEditor, "panel");
+        check(view instanceof com.movablecamera.client.world.UIWorldSwitchClip, "production panel created");
+        check(findButtonByLabel((UIElement) view, net.minecraft.text.Text.translatable(
+            "movablecamera.worlds.preload").getString()) != null, "preload button in clip properties");
+        com.movablecamera.client.world.FilmTransitionTest.realFilm(film);
+        var duplicate = (com.movablecamera.clip.WorldSwitchClip) cue.copy();
+        check(duplicate.toData().equals(cue.toData()), "clipboard retains all properties");
+        var loaded = new Film();
+        loaded.fromData(film.toData());
+        var result = loaded.camera.getClips(com.movablecamera.clip.WorldSwitchClip.class);
+        check(result.size() == 1 && result.get(0).toData().equals(cue.toData()), "BBS film round trip");
+        var runner = panel.getRunner();
+        var context = runner.getContext();
+        context.setup(123, 0);
+        var position = new mchorse.bbs_mod.camera.data.Position();
+        position.point.x = 111;
+        position.angle.yaw = 43;
+        context.apply(cue, position);
+        check(position.point.x == 111 && position.angle.yaw == 43, "sampling never alters position");
+        panel.setCursor(130);
+        panel.setCursor(123);
+        check(!panel.isRunning() && panel.getCursor() == 123, "scrub remains stopped");
+    }
+
     private static void clipPanelConstructsThroughPickClipWithAllSections() throws Exception
     {
         Film film = HeadlessBbsEnvironment.openFreshFilm("ui_clip_sections");
@@ -419,6 +465,7 @@ public final class MovableCameraUiSelfTest
         List<UIButton> rows = (List<UIButton>) HeadlessBbsEnvironment.get(ui, "presetRowButtons");
         check(rows.size() >= 2, "presetRowButtons populated after fillData");
 
+        UIButton priorRow = rows.get(1);
         UIContext ctx = HeadlessBbsEnvironment.filmPanel().dashboard.context;
         ctx.setMouse(rows.get(1).area.mx(), rows.get(1).area.my(), 0);
         rows.get(1).subMouseClicked(ctx);
@@ -426,6 +473,7 @@ public final class MovableCameraUiSelfTest
         String expectedRowId = (String) getFieldFromList(ui, "presetRowIds", 1);
         check(expectedRowId != null && expectedRowId.equals(selectedId), "clicking preset row selects its preset id (" + selectedId + " vs " + expectedRowId + ")");
         check(!selectedId.isEmpty(), "selected preset id non-empty");
+        check(rows.get(1) == priorRow, "selecting one row never rebuilds the preset list");
 
         /* Verify non-zero area and visible row heights after real resize. */
         UIFilmPanel fp = HeadlessBbsEnvironment.filmPanel();
@@ -442,6 +490,143 @@ public final class MovableCameraUiSelfTest
         }
 
         fp.cameraEditor.pickClip(null);
+    }
+
+    private static void anchorPrecisionAndSnap()
+    {
+        DragDelta axis = new DragDelta();
+        check(axis.sample(4D, false, false, 1D) == 4D, "normal motion");
+        check(axis.sample(4D, true, false, 1D) == 4D, "holding Shift cannot move a stationary handle");
+        check(axis.sample(9D, true, false, 1D) == 4.5D, "only new movement slows down");
+        check(axis.sample(9D, false, false, 1D) == 4.5D, "releasing Shift cannot jump");
+        check(axis.sample(9D, false, true, 1D) == 5D, "snap relative to press");
+        check(axis.sample(9D, false, false, 1D) == 5D, "releasing Ctrl preserves snapped position");
+        check(axis.sample(10D, false, false, 1D) == 6D, "continue from last displayed value");
+        check(axis.sample(Double.NaN, false, false, 1D) == 6D, "invalid sample cannot poison state");
+        DragDelta angle = new DragDelta();
+        check(angle.sample(-7.5D, false, true, 15D) == -15D, "negative half-steps round away from zero");
+        check(angle.sample(378D, false, true, 15D) == 375D, "rotation snap preserves accumulated turns");
+        check(new DragDelta().sample(18D, true, true, 15D) == 1.5D, "fine rotation");
+        check(Math.abs(new DragDelta().sample(-2.6D, true, true, 1D) + .3D) < 1E-10D, "fine translation");
+    }
+
+    private static void anchorDraftReleaseCancelAndUndo() throws Exception
+    {
+        Film film = HeadlessBbsEnvironment.openFreshFilm("anchor_preview_transaction");
+        UIFilmPanel fp = HeadlessBbsEnvironment.filmPanel();
+        MovableCameraClip layer = addMovableLayer(film, "Drag", 0D, 10D);
+        fp.setFlight(false);
+        fp.setCursor(0);
+        fp.cameraEditor.pickClip(layer);
+        layout(fp);
+        UIContext ctx = fp.dashboard.context;
+        AnchorGizmo gizmo = new AnchorGizmo(fp.getController());
+        UIMovableCameraClip ui = findClipUiPanel(fp.cameraEditor, layer);
+        UITrackpad[] values = (UITrackpad[]) HeadlessBbsEnvironment.get(ui, "anchorInputs");
+        var viewport = fp.preview.getViewport();
+        int x = viewport.mx(), y = viewport.my();
+        var eye = fp.getWorldCamera().position;
+        var start = new com.movablecamera.core.Rig(eye.x, eye.y, eye.z - 10D, 725D, 4D, -2D);
+        layer.setBaseOffset(start);
+        fp.lastView.identity();
+        fp.lastProjection.setPerspective((float) Math.toRadians(60D), (float) viewport.w / viewport.h, .1F, 500F);
+        fp.flushUndo();
+        var history = fp.getUndoHandler().getUndoManager();
+        var prior = history.getCurrentUndo();
+        var initial = layer.toData();
+        check(gizmo.activeClip() == layer, "layer is an editable preview");
+        ctx.setMouse(x, y, 0);
+        check(gizmo.click(ctx), "horizontal center handle works even at eye height");
+        ctx.setMouse(x + 45, y - 17, 0);
+        gizmo.update(ctx);
+        AnchorGizmo.Draft draft = AnchorGizmo.draftFor(layer);
+        check(draft != null && draft.offset().x > start.x && draft.offset().z < start.z, "screen-right and forward XZ preview");
+        check(draft.offset().yaw == 725D && draft.offset().y == start.y, "translation preserves multi-turn angles and height");
+        check(layer.toData().equals(initial) && layer.anchorOffset().x == start.x, "preview is not film data");
+        check(layer.anchorWorldAt(0, false, null, fp.getRunner().getContext()).x == draft.offset().x, "live editor sees the preview");
+        check(layer.anchorWorldAt(0, false, null, new mchorse.bbs_mod.camera.clips.CameraClipContext()).x == start.x,
+            "unrelated camera context ignores preview");
+        MovableCameraClip copy = (MovableCameraClip) layer.copy();
+        check(copy.anchorOffset().x == start.x, "copy cannot bake a pending drag");
+        draft.applyToCopy(copy);
+        check(copy.anchorOffset().x == draft.offset().x && layer.anchorOffset().x == start.x, "only isolated trajectory uses draft");
+        invoke(ui, "refreshAnchor", new Class<?>[] {boolean.class}, false);
+        check(Math.abs(values[0].getValue() - draft.offset().x) < .0001, "inline fields match the overlay");
+        for (int i = 0; i < 10; i++) { gizmo.update(ctx); fp.flushUndo(); }
+        check(AnchorGizmo.draftFor(layer) == draft && history.getCurrentUndo() == prior, "stationary frames produce neither drift nor history");
+        ctx.setMouse(x + 45, y, 1);
+        check(gizmo.click(ctx) && gizmo.release(ctx) && gizmo.isDragging(), "a second button cannot steal or restart the drag");
+        check(gizmo.cancelDragRestore() && AnchorGizmo.draftFor(layer) == null && layer.toData().equals(initial), "Esc drops the draft");
+        ctx.setMouse(x, y, 0);
+        check(gizmo.click(ctx), "new drag after cancel");
+        ctx.setMouse(x + 60, y, 0);
+        gizmo.update(ctx);
+        ctx.setMouse(x, y, 0);
+        check(gizmo.release(ctx) && layer.toData().equals(initial) && history.getCurrentUndo() == prior, "drag back, no phantom undo");
+        check(gizmo.click(ctx), "start quick drag");
+        ctx.setMouse(x + 28, y, 0);
+        check(gizmo.release(ctx) && layer.anchorOffset().x > start.x, "release captures movement before a render update");
+        double finalX = layer.anchorOffset().x;
+        check(history.getCurrentUndo() != prior && history.undo(film), "move creates one undo");
+        check(layer.anchorOffset().x == start.x && history.getCurrentUndo() == prior, "one undo restores the entire drag");
+        check(history.redo(film) && layer.anchorOffset().x == finalX, "redo restores final sample");
+        fp.cameraEditor.pickClip(null);
+    }
+
+    private static void layerAnchorInputsFollowSwitchAndRejectStaleEdits() throws Exception
+    {
+        Film film = HeadlessBbsEnvironment.openFreshFilm("ui_layer_anchor_target");
+        UIFilmPanel fp = HeadlessBbsEnvironment.filmPanel();
+        MovableCameraClip layer = addMovableLayer(film, "Anchor target", 0D, 12D);
+        layer.anchorYaw.set(13D);
+        layer.showGizmo.set(false);
+        AnchorSegment segment = new AnchorSegment("");
+        segment.start.set(12F);
+        segment.mode.set(MovableCameraClip.ANCHOR_WORLD);
+        segment.yaw.set(51D);
+        layer.segments.addSegment(segment);
+        fp.setCursor(0);
+        fp.cameraEditor.pickClip(layer);
+        UIMovableCameraClip ui = findClipUiPanel(fp.cameraEditor, layer);
+        check(ui != null, "open panel for mixed base and switched bindings");
+        UITrackpad[] inputs = (UITrackpad[]) HeadlessBbsEnvironment.get(ui, "anchorInputs");
+        UIButton[] modes = (UIButton[]) HeadlessBbsEnvironment.get(ui, "gizmoModes");
+        UIButton current = (UIButton) HeadlessBbsEnvironment.get(ui, "activeSwitchButton");
+        UIButton reset = (UIButton) HeadlessBbsEnvironment.get(ui, "resetButton");
+        check(ui.panels.getChildren().get(2) == HeadlessBbsEnvironment.get(ui, "anchorSection"), "anchor controls immediately after metadata");
+        check(!current.isVisible() && inputs[3].getValue() == 13D, "before first switch the fields show the base");
+        UIContext ctx = fp.dashboard.context;
+        modes[2].area.set(40, 50, 80, 20);
+        ctx.setMouse(80, 60, 0);
+        modes[2].subMouseClicked(ctx);
+        check(layer.gizmoMode.get() == 2 && layer.showGizmo.get(), "one click picks Both and reveals a hidden manipulator");
+        inputs[0].setValueAndNotify(4D);
+        inputs[4].setValueAndNotify(8D);
+        check(layer.anchorPos.get().x == 4D && layer.anchorPitch.get() == 8D, "programmatic selection edits position and angle consistently");
+        fp.setCursor(12);
+        invoke(ui, "refreshAnchor", new Class<?>[] {boolean.class}, false);
+        check(current.isVisible() && current.label.get().contains("@12") && inputs[3].getValue() == 51D, "exact switch boundary presents the active segment");
+        check(!((UIButton) HeadlessBbsEnvironment.get(ui, "rebaseButton")).isVisible(), "no whole-layer rebase when editing a segment");
+        inputs[0].setValueAndNotify(-7.25D);
+        inputs[3].setValueAndNotify(23D);
+        check(segment.pos.get().x == -7.25D && segment.yaw.get() == 23D, "inline edits address precisely the active segment");
+        check(layer.anchorPos.get().x == 4D && layer.anchorYaw.get() == 13D, "segment edits leave the base alone");
+        segment.roll.set(33D);
+        invoke(ui, "refreshAnchor", new Class<?>[] {boolean.class}, false);
+        check(inputs[5].getValue() == 33D, "external gizmo movement appears without rebuilding the panel");
+        reset.area.set(40, 80, 80, 20);
+        ctx.setMouse(80, 90, 0);
+        reset.subMouseClicked(ctx);
+        check(segment.pos.get().x == 0D && segment.yaw.get() == 0D && segment.roll.get() == 0D
+            && layer.anchorPos.get().x == 4D && segment.start.get() == 12F, "reset affects only segment offsets");
+        layer.segments.clearSegments();
+        inputs[0].setValueAndNotify(309D);
+        check(layer.anchorPos.get().x == 4D && segment.pos.get().x == 0D, "an obsolete callback cannot edit the base or a detached segment");
+        invoke(ui, "refreshAnchor", new Class<?>[] {boolean.class}, false);
+        check(!current.isVisible() && inputs[0].getValue() == 4D, "base controls return after removal");
+        fp.cameraEditor.pickClip(null);
+        inputs[0].setValueAndNotify(78D);
+        check(layer.anchorPos.get().x == 4D, "a closed panel cannot write through its old field");
     }
 
     private static boolean isDescendantOf(UIElement child, UIElement ancestor)

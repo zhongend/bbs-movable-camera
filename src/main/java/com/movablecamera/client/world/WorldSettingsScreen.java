@@ -108,8 +108,11 @@ final class WorldSettingsScreen extends Screen
                 next += 24;
             }
         }
+        this.addDrawableChild(ButtonWidget.builder(text("options"), b ->
+            this.client.setScreen(new WorldOptionsScreen(this, this.worlds)))
+            .dimensions(left, next + 3, width - 72, 20).build());
         this.addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, button -> this.close())
-            .dimensions(left, next + 3, width, 20).build());
+            .dimensions(left + width - 68, next + 3, 68, 20).build());
     }
 
     @Override

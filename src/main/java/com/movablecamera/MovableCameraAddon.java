@@ -1,6 +1,7 @@
 package com.movablecamera;
 
 import com.movablecamera.clip.MovableCameraClip;
+import com.movablecamera.clip.WorldSwitchClip;
 import mchorse.bbs_mod.api.BBSAddonMod;
 import mchorse.bbs_mod.api.BBSApi;
 import mchorse.bbs_mod.api.Subscribe;
@@ -28,6 +29,7 @@ public class MovableCameraAddon implements BBSAddonMod
     public void onCameraClips(RegisterCameraClipsEvent event)
     {
         event.factory.register(MovableCameraClip.LINK, MovableCameraClip.class, new ClipFactoryData(Icons.CAMERA, 0x10a8c8));
+        event.factory.register(WorldSwitchClip.LINK, WorldSwitchClip.class, new ClipFactoryData(Icons.LINK, 0xb36ce1));
     }
 
     /**

@@ -14,16 +14,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 @Pseudo
-@Mixin(targets = "me.cortex.voxy.commonImpl.VoxyInstance", remap = false)
+@Mixin(targets = {"me.cortex.voxy.commonImpl.VoxyInstance", "me.cortex.voxy.client.core.model.ModelBakerySubsystem"}, remap = false)
 abstract class VoxyCleanerMixin
 {
     @Unique private final CountDownLatch movablecamera$stop = new CountDownLatch(1);
 
-    // Only the idle one-second sleep is wakeable. Never interrupt a thread performing I/O.
-    @WrapOperation(method = "lambda$new$1()V", at = @At(value = "INVOKE", target = "Ljava/lang/Thread;sleep(J)V"), require = 0)
+    // The world cleaner and model processor both clear their running flag before join.
+    // Wake only the idle sleep, never interrupt processing or shorten join itself.
+    @WrapOperation(method = {"lambda$new$1()V", "lambda$new$0()V"},
+        at = @At(value = "INVOKE", target = "Ljava/lang/Thread;sleep(J)V"), require = 0)
     private void movablecamera$wait(long millis, Operation<Void> original) throws InterruptedException
     {
-        if (millis == 1000L && this.movablecamera$stop != null && VoxyHandoff.supported())
+        if ((millis == 1000L || millis == 10L) && this.movablecamera$stop != null && VoxyHandoff.supported())
             this.movablecamera$stop.await(millis, TimeUnit.MILLISECONDS);
         else original.call(millis);
     }
