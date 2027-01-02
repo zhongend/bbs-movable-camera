@@ -101,6 +101,10 @@ public final class FilmTransitionTest
     private static void entryPicker()
     {
         var target = source("other", "A", 12);
+        var runway = new mchorse.bbs_mod.camera.clips.overwrite.IdleClip();
+        runway.tick.set(100);
+        runway.duration.set(80);
+        target.camera.addClip(runway);
         var shot = new mchorse.bbs_mod.camera.clips.overwrite.IdleClip();
         shot.layer.set(3);
         shot.duration.set(100);
@@ -110,14 +114,21 @@ public final class FilmTransitionTest
         target.markers.addMarker(63).title.set("换景");
         var actor = target.replays.addReplay();
         actor.label.set("夏");
-        actor.keyframes.x.insert(15F, 1D);
-        actor.keyframes.x.insert(150F, 2D);
+        actor.keyframes.x.insert(15.25F, 1D);
+        actor.keyframes.x.insert(40.75F, 2D);
+        actor.keyframes.x.putLoop(new mchorse.bbs_mod.utils.keyframes.KeyframeLoop(
+            "timeline-loop", 30.25F, 40.75F, 150.75F));
         var action = new mchorse.bbs_mod.actions.types.SwipeActionClip();
         action.tick.set(17);
         actor.actions.addClip(action);
+        var fractional = target.replays.addReplay();
+        fractional.label.set("小数帧");
+        fractional.keyframes.x.insert(70.25F, 1D);
+        fractional.keyframes.x.insert(80.75F, 2D);
         var before = target.toData();
         var film = FilmTimeline.read(before.asMap());
-        check(film.duration() == target.camera.calculateDuration() && film.tracks().size() == 4, "saved camera and actor tracks");
+        check(film.duration() == target.camera.calculateDuration() && film.duration() == 180 && film.tracks().size() == 5,
+            "saved camera and actor tracks");
         var layer = film.tracks().get(0);
         var block = layer.blocks().get(0);
         check(layer.layer() == 3 && block.title().equals("远景") && !block.enabled() && block.end() == 100,
@@ -126,8 +137,11 @@ public final class FilmTransitionTest
             && film.markers().get(0).title().equals("换景") && film.stops().higher(20) == 63, "cue and marker");
         var actorRow = film.tracks().get(2);
         check(actorRow.actor().contains("夏") && actorRow.blocks().get(0).start() == 15
-            && actorRow.blocks().get(0).end() == 100 && film.tracks().get(3).blocks().get(0).start() == 17,
-            "actor keyframe extent and actions clipped to the camera end");
+            && actorRow.blocks().get(0).end() == 152 && film.tracks().get(3).blocks().get(0).start() == 17,
+            "fractional keyframes and repeated channel extent appear on the actor timeline");
+        var fractionalRow = film.tracks().get(4);
+        check(fractionalRow.blocks().get(0).start() == 70 && fractionalRow.blocks().get(0).end() == 82,
+            "fractional keyframes cover every intersecting integer tick");
         var panel = HeadlessBbsEnvironment.filmPanel();
         var ctx = panel.dashboard.context;
         int original = panel.getCursor();
@@ -149,7 +163,7 @@ public final class FilmTransitionTest
         ctx.setKeyEvent(GLFW.GLFW_KEY_RIGHT, 0, GLFW.GLFW_PRESS);
         check(picker.subKeyPressed(ctx), "step one tick");
         ctx.setKeyEvent(GLFW.GLFW_KEY_ENTER, 0, GLFW.GLFW_PRESS);
-        check(picker.subKeyPressed(ctx) && edits.equals(List.of(53)) && !picker.hasParent(), "Enter commits exactly once");
+        check(picker.subKeyPressed(ctx) && edits.equals(List.of(95)) && !picker.hasParent(), "Enter commits exactly once");
         picker.confirm();
         check(edits.size() == 1 && panel.getCursor() == original && before.equals(target.toData()), "no source seek or target mutation");
         for (boolean cancel : new boolean[]{true, false})
@@ -170,7 +184,7 @@ public final class FilmTransitionTest
             }
             else again.confirm();
         }
-        check(edits.equals(List.of(53, 99)), "right edge stops at last legal tick");
+        check(edits.equals(List.of(95, 179)), "right edge stops at last legal tick");
         var late = new CompletableFuture<FilmTimeline>();
         var cancelled = new UIEntryPoint("X", "late", late, 7, edits::add);
         UIOverlay.addOverlay(ctx, cancelled, 510, 240);

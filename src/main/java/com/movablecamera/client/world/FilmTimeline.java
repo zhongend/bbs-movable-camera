@@ -48,24 +48,50 @@ record FilmTimeline(int duration, List<Track> tracks, List<Marker> markers, Navi
             if (name.isBlank()) name = replay.getString("name_tag");
             name = "#" + (++index) + (name.isBlank() ? "" : " " + name);
             boolean enabled = replay.getBool("enabled", true);
-            int first = duration, last = -1;
+            int first = duration, afterLast = 0;
             for (var channel : replay.getMap("keyframes"))
             {
                 if (!channel.getValue().isMap()) continue;
-                for (var key : channel.getValue().asMap().getList("keyframes"))
+                MapType dataChannel = channel.getValue().asMap();
+                for (var key : dataChannel.getList("keyframes"))
                 {
-                    if (!key.isMap()) continue;
-                    int tick = key.asMap().getInt("tick");
-                    first = Math.min(first, Math.max(0, tick));
-                    last = Math.max(last, Math.min(duration - 1, tick));
+                    if (!key.isMap() || !key.asMap().has("tick")) continue;
+                    float tick = key.asMap().getFloat("tick");
+                    if (!Float.isFinite(tick)) continue;
+                    first = Math.min(first, frameAtOrBefore(tick, duration));
+                    afterLast = Math.max(afterLast, frameAfter(tick, duration));
+                }
+                // Keyframe loops keep evaluating the channel after its last authored key.
+                // Include the repeated range so the target track remains useful for long loops.
+                for (var loop : dataChannel.getList("loops"))
+                {
+                    if (!loop.isMap()) continue;
+                    MapType range = loop.asMap();
+                    float start = range.getFloat("start"), sourceEnd = range.getFloat("source_end");
+                    float end = range.getFloat("end");
+                    if (!Float.isFinite(start) || !Float.isFinite(sourceEnd) || !Float.isFinite(end)
+                        || sourceEnd <= start || end < sourceEnd) continue;
+                    first = Math.min(first, frameAtOrBefore(start, duration));
+                    afterLast = Math.max(afterLast, frameAfter(end, duration));
                 }
             }
-            if (last >= first)
-                tracks.add(new Track(-1, name, List.of(new Block(first, last + 1, "", name, enabled))));
+            if (afterLast > first)
+                tracks.add(new Track(-1, name, List.of(new Block(first, afterLast, "", name, enabled))));
             addTracks(tracks, replay.getList("actions"), name, enabled, duration);
         }
         return new FilmTimeline(duration, List.copyOf(tracks), List.copyOf(markers),
             Collections.unmodifiableNavigableSet(stops));
+    }
+
+    /** Integer playheads can intersect either neighboring frame of a fractional BBS key. */
+    private static int frameAtOrBefore(float tick, int duration)
+    {
+        return (int) Math.max(0D, Math.min(duration, Math.floor((double) tick)));
+    }
+
+    private static int frameAfter(float tick, int duration)
+    {
+        return (int) Math.max(0D, Math.min(duration, Math.ceil((double) tick) + 1D));
     }
 
     private static void addTracks(List<Track> result, ListType clips, String actor, boolean enabled, int duration)
